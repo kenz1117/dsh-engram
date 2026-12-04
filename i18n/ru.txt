@@ -51,6 +51,7 @@ embedding vector contains a non-finite component (NaN/∞); the write is refused
 [dsh-engram] Automatic ingest of this turn failed (skipped, conversation unaffected):	[dsh-engram] Автоматическое извлечение этого хода не удалось (пропущено, диалог не затронут):
 [dsh-engram] History backfill failed:	[dsh-engram] Заполнение истории не удалось:
 [dsh-engram] Session-end finalisation threw (conversation unaffected):	[dsh-engram] Ошибка завершающей обработки при закрытии сессии (диалог не затронут):
+[dsh-engram] Timed out waiting for in-flight ingests before shutdown ({count} job(s) unfinished; closing stores anyway — a final ingest that never wrote its done key stays pending and is replayed next session):	[dsh-engram] Истекло ожидание незавершённых извлечений перед выгрузкой (незавершённых задач: {count}; базы закрываются — финальное извлечение, не записавшее ключ done, останется в pending и будет повторено в следующей сессии):
 [dsh-engram] Could not persist the injection snapshot (conversation unaffected):	[dsh-engram] Не удалось сохранить снимок внедрения (диалог не затронут):
 [dsh-engram] Belief consolidation at session end threw ({scope}, conversation unaffected):	[dsh-engram] Ошибка закрепления убеждений при закрытии сессии ({scope}, диалог не затронут):
 [dsh-engram] Startup decay scheduling failed (skipped):	[dsh-engram] Не удалось запустить затухание при старте (пропущено):

@@ -36,6 +36,7 @@ import { existsSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { createEmbedder } from './backfill-embedder.mjs'
 
 /** 插件默认模型；与 src/embedder/local.ts 的 ENGRAM_MODEL_ID 保持一致。 */
 const DEFAULT_MODEL_ID = 'Xenova/paraphrase-multilingual-MiniLM-L12-v2'
@@ -174,30 +175,6 @@ function findDatabases(dbDir) {
     .filter(name => DB_FILE_PATTERN.test(name))
     .sort()
     .map(name => join(dbDir, name))
-}
-
-/**
- * 建本地嵌入器：随包 WASM 引擎 + q8 量化权重，与插件默认路径一致。
- * @param {{model: string, pooling: 'mean' | 'cls', cacheDir: string}} options 嵌入参数。
- * @returns {Promise<(texts: string[]) => Promise<Float32Array[]>>} 批量取向量。
- */
-async function createEmbedder(options) {
-  // 动态 import：--help 与参数错误不加载引擎运行时。
-  // 0.13.11 引擎出树：装载器随包在 lib/local.js（插件入口的导出面是宿主契约，
-  // 嵌入器不在其上）。引擎目录缺失/不完整时 createLocalEmbedder 抛
-  // EMBEDDER_DOWNLOAD_FAILED（人话文案指引用户重装插件）；这里只补构建产物
-  // 缺失（源码安装没跑 pnpm bundle）的情形。
-  let embedder
-  try {
-    ({ createLocalEmbedder } = await import(new URL('../lib/local.js', import.meta.url)))
-  } catch {
-    throw new Error('嵌入器装载器 lib/local.js 缺失——从源码安装请先运行 pnpm bundle，或直接重装插件')
-  }
-  return await createLocalEmbedder(options.cacheDir, process.env.HF_ENDPOINT, {
-    id: options.model,
-    pooling: options.pooling,
-    dtype: 'q8',
-  })
 }
 
 /**
