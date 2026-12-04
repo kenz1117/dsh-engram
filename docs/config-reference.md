@@ -1,6 +1,6 @@
 # 配置速查表（Config Reference）
 
-> `@kenz1117/dsh-engram` **v0.13.17**（commit `main`）的**全部 54 个配置键**，逐条说明。
+> `@kenz1117/dsh-engram` **v0.13.18**（commit `main`）的**全部 54 个配置键**，逐条说明。
 > 配套文档：[术语表](./glossary.md)
 >
 > 所有默认值取自 `src/config.ts` 的 `resolveConfig()`（唯一默认值落地处），所有行号可自行复核。

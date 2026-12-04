@@ -24,7 +24,7 @@ import HttpServer from '@deepseek-ai/dsh-host-webserver'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { openEngramStore } from '../src/store/sqlite.ts'
-import { markPendingIngest } from '../src/ingest/hook.ts'
+import { INGEST_DONE_OP, INGEST_PENDING_OP, encodeTurnKey, markPendingIngest } from '../src/ingest/hook.ts'
 import { openJobQueue } from '../src/jobs/queue.ts'
 import { readMigrationPointer, resolveProjectIdentity } from '../src/project/identity.ts'
 import * as Engram from '../src/index.ts'
@@ -55,6 +55,12 @@ afterEach(async () => {
 /** 记录 llm 替身收到的调用参数（断言辅助调用的路由归属）。 */
 const llmCalls: { route?: unknown }[] = []
 
+/**
+ * 替身的可切换行为：设置后 stream 先等 delayMs 再返回一段文本；不设置时仍是
+ * 「离线即抛」（现有用例依赖这个默认）。#70 用例靠它制造「卸载先关库」的窗口。
+ */
+let llmBehavior: { delayMs: number, text: string } | undefined
+
 /** llm 服务替身：辅助调用端点存在但不可用（摄取/蒸馏运行时失败路径不属于本测试）。 */
 const llmDouble = {
   name: 'test-engram-llm',
@@ -62,9 +68,18 @@ const llmDouble = {
     ctx.provide('llm', {
       stream: async function* (params: { route?: unknown }) {
         llmCalls.push(params)
-        throw new Error('llm offline in test')
-        // biome-ignore lint/correctness/noUnreachable: 离线桩故意首拍即抛；yield 只为满足生成器签名
-        yield params
+        const behavior = llmBehavior
+        if (behavior === undefined) {
+          throw new Error('llm offline in test')
+          // biome-ignore lint/correctness/noUnreachable: 离线桩故意首拍即抛；yield 只为满足生成器签名
+          yield params
+        }
+        await new Promise(resolve => setTimeout(resolve, behavior.delayMs))
+        // 最小合法流：block-start → text-delta → block-end → finish(stop)。
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: behavior.text }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: behavior.text } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
       },
       // 模型清单（面板「辅助模型」下拉的数据源）。
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
@@ -812,6 +827,40 @@ describe('dsh-engram real Loader composition', () => {
     loaded.emit('session/disposed', fakeSession as never)
     // 给 fire-and-forget 摄取一个跑完的窗口；若产生未处理 rejection，vitest 会判定本用例失败。
     await new Promise(resolve => setTimeout(resolve, 300))
+  })
+
+  it('卸载前等在飞末轮摄取收尾（#70）：fiber.dispose 之后 done 键仍落库', { timeout: 60_000 }, async () => {
+    // 回归：末轮摄取是 fire-and-forget，卸载清理器若直接 closeStores()，辅助 LLM 调用
+    // 回来后写 done 键会撞上已 finalize 的语句（statement has been finalized），
+    // 末轮记忆进不了库。清理器必须先 drain 在飞摄取再关库。
+    const loaded = await loadComposition(["    ingest: 'light'"])
+    llmBehavior = { delayMs: 400, text: JSON.stringify([{ content: '会议室在 5 楼东侧', kind: 'fact', importance: 0.8 }]) }
+    try {
+      const fakeSession = {
+        id: 'sess-drain',
+        snapshotEvents: () => [
+          { type: 'turn/start', data: { turn: 1 }, seq: 1, time: Date.now() },
+          { type: 'user/message', data: { content: [{ type: 'text', text: '请记住：会议室在 5 楼东侧。' }] }, seq: 2, time: Date.now() },
+          { type: 'request/header', data: { header: { config: { provider: 'deepseek', model: 'deepseek-v4' } } }, seq: 3, time: Date.now() },
+        ],
+      }
+      loaded.emit('session/disposed', fakeSession as never)
+      // 立刻卸载：此刻摄取正卡在 LLM 调用上，库还没关。
+      await loaded.fiber.dispose()
+      context = undefined // afterEach 不再二次卸载
+      const { DatabaseSync } = await import('node:sqlite')
+      const db = new DatabaseSync(join(root!, 'engram', 'user.db'))
+      try {
+        const done = db.prepare('SELECT COUNT(*) AS n FROM op_log WHERE op = ? AND detail = ?').get(INGEST_DONE_OP, encodeTurnKey('sess-drain', 1)) as { n: number }
+        const pending = db.prepare('SELECT COUNT(*) AS n FROM op_log WHERE op = ? AND detail = ?').get(INGEST_PENDING_OP, encodeTurnKey('sess-drain', 1)) as { n: number }
+        expect(done.n).toBe(1)
+        expect(pending.n).toBe(0)
+      } finally {
+        db.close()
+      }
+    } finally {
+      llmBehavior = undefined
+    }
   })
 
   it('历史回填 HTTP 链路：估算 → 启动 → 轮询到结束（LLM 失败只计数不中断）', { timeout: 60_000 }, async () => {

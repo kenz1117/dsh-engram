@@ -8,6 +8,25 @@
 
 > **v0.x 阶段的版本约定**：`0.MINOR.PATCH` 里的 `MINOR` 是**功能批次**而不是稳定性刻度——0.7.x 整批是「记忆宫殿信息架构」，0.8.x 整批是「面板重构」，0.9.x 整批是「稳定性与可审计」，0.10.x 整批是「多语言与数据驱动」。同一批次内的 `PATCH` 位通常是修复与加固。
 
+## [0.13.18] - 2026-12-04
+
+### Fixed
+
+- **headless：末轮摄取不再被卸载关库打断（#70）**：会话结束报 `statement has been finalized`（`ERR_INVALID_STATE`），`op_log` 里只有 `ingest-pending`、从来没有对应的 `ingest-done`——末轮记忆进不了库，而且每个新会话都重试一次、再失败一次。
+  - **根因**：末轮摄取、pending 重放与上一轮自动摄取都是 fire-and-forget（宿主不等待 `session/disposed` 观察器）。headless 会话秒退，插件清理器先跑 `closeStores()`，`db.close()` 把预编译语句全部 finalize；摄取里的辅助 LLM 调用回来后写 done 键，撞上已 finalize 的语句。
+  - **为什么 pending 反而写得进去**：`ingestFinalTurn` 的 `persistPending` 重新 `await deps.openAuditStore()`，而 `closeStores()` 已清空分库缓存，等于重开一条新连接——于是「done 永远失败、pending 永远成功」，pending 永不清空。
+  - **修法**：新增在飞作业登记簿 `src/ingest/inflight.ts`；三处 fire-and-forget 摄取全部登记入册，卸载清理器在 `closeStores()` **之前**先 `drain`，上限 = `FINAL_INGEST_TIMEOUT_MS`（5 秒）。超时照旧关库（不把卸载拖死），没写完 done 的末轮摄取仍留 pending，由下个会话重放补做。
+  - **回答报告人的第 3 问**：幂等键确实共用同一份 `sessionId#turn`（实时 / 重放 / 历史回填都落 user 库），但幂等靠的是 **done 键**——done 没写就等于没摄取过，重放会整轮重跑。内容层面有第二道防线：写入前按向量相似度把重复内容 MERGE 进既有条目；嵌入器降级（无向量）时只剩字面重叠兜底，重复插入的风险是真实的。
+  - **本批未做**：报告人建议的「done 键与正文同事务 / 审计失败降级为告警」没有做——按「退出前等在飞摄取」这一取向只修治本那一层。因此若宿主不等待插件卸载、或 5 秒上限不够，旧失败模式仍会回来（pending 兜底仍在，不会丢键）。
+  - **验证口径**：三层——登记簿单测；hook 层「先 drain 再关库 → done 落库 / 不等就关库 → done 丢失」对照；真实 cordis Loader 组合测试（`tests/composition.spec.ts`）里 `fiber.dispose()` 之后 done 键仍在（把 drain 摘掉该用例即红，done = 0）。**未在真实 headless DSH 上实测**（本机没有 headless 复现环境，且需要报告人的提供商配置），需要报告人复测。
+
+- **backfill 脚本在发布包里跑不起来（#71）**：按文档跑 `node scripts/backfill-embeddings.mjs …` 报「嵌入器装载器 lib/local.js 缺失——从源码安装请先运行 pnpm bundle，或直接重装插件」，而 `lib/local.js` 就在包里（151,873 字节）。嵌入器降级期间写入的记忆没有向量，回填是唯一补救路径，报错文案还把排查方向引向「重装插件」。
+  - **缺陷 1**：`createLocalEmbedder` 从未声明（`let embedder` 声明了却没用到）。`.mjs` 是严格模式，给未声明标识符赋值抛 `ReferenceError`，而无参 `catch` 把它吞掉、替换成「文件缺失」。
+  - **缺陷 2**：`createLocalEmbedder` 返回的是 `EngramEmbedder` 对象 `{ model, embed, close }`，脚本却按函数调用 → `embed is not a function`。
+  - **修法**：装载段抽到 `scripts/backfill-embedder.mjs`（入口脚本一 import 就跑主流程，不可测）；补上声明；按对象形状包成「批量取向量」的可调用函数（约定只有对象形状一条）；`catch (cause)` 保留原始错误；模块缺 `createLocalEmbedder` 导出、返回值不含 `embed()` 各给明确报错。
+  - **回归测试**：`tests/backfill-embedder.spec.ts`——注入假装载器验证形状适配与错误透传（不联网、不下载模型），并断言打包产物 `lib/local.js` 确实导出 `createLocalEmbedder`。
+  - **本批未做**：报告人建议的「把 `pnpm backfill` 加进发布前自检（在 `npm pack` 后的目录里跑一次）」没有接入 CI。现有 `scripts/engine-smoke.mjs` 覆盖的是「打包后从安装形态 import `createLocalEmbedder` 并真实 embed」，没有覆盖 backfill 脚本本身。
+
 ## [0.13.17] - 2026-11-24
 
 ### Added

@@ -44,6 +44,7 @@ import { createEmbedder, resolveBaseTarget, resolveLocalModel } from './embedder
 import type { LocalModelChoice } from './embedder/select.ts'
 import type { EmbedderHandle, EngramEmbedder } from './embedder/interface.ts'
 import { FINAL_INGEST_TIMEOUT_MS, ensureSessionSummary, ingestFinalTurn, ingestPreviousTurn, ingestWriteRouting, lastTurnNumber, replayPendingIngests, userTexts } from './ingest/hook.ts'
+import { createInFlightTracker } from './ingest/inflight.ts'
 import { estimateHistoryBackfill, runHistoryBackfill } from './ingest/history.ts'
 import type {
   HistoryBackfillDeps, HistoryBackfillRules, HistoryEstimate, HistoryLogSource, HistoryRunProgress, HistoryRunResult,
@@ -364,6 +365,7 @@ async function preStep(
   resolved: ResolvedEngramConfig,
   availability: ToolAvailability,
   embedder: EmbedderHandle,
+  trackIngest: <T>(job: Promise<T>) => Promise<T>,
   state: PreStepState,
   logRequest: (data: IngestRequestEventData) => void,
   onDialogueLanguage: (language: EngramLanguage) => void,
@@ -395,7 +397,9 @@ async function preStep(
     // 重放待补做的末轮摄取（上次会话 disposed 失败/超时的 pending 键）。
     if (!state.pendingReplayed) {
       state.pendingReplayed = true
-      void replayPendingIngests({
+      // 登记进在飞登记簿（issue #70）：重放是 fire-and-forget，headless 秒退时
+      // 卸载会先关库，drain 让它有机会把 done 键写完。
+      void trackIngest(replayPendingIngests({
         openStore: () => openStore('user'),
         resolveSession: makeSessionResolver(ctx, agent),
         resolveStore: openStoreForProjectCwd,
@@ -409,11 +413,11 @@ async function preStep(
         signal,
       }).catch((error: unknown) => {
         console.warn(message('core.warnReplayPendingFailed'), error)
-      })
+      }))
     }
     // 自动摄取：新一轮第一步读上一轮日志。异步执行，失败仅告警计数。
     if (turn > 1) {
-      void ingestPreviousTurn({
+      void trackIngest(ingestPreviousTurn({
         events: agent.session.snapshotEvents() as unknown as readonly SessionEventLike[],
         sessionId: String(agent.id),
         turn,
@@ -430,7 +434,7 @@ async function preStep(
         signal,
       }).catch((error: unknown) => {
         console.warn(message('core.warnIngestPreviousFailed'), error)
-      })
+      }))
     }
   }
   if (step !== 1 && resolved.assessReminder) {
@@ -1125,6 +1129,14 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
   )
 
   /**
+   * 在飞摄取登记簿（issue #70）：末轮摄取、pending 重放与上一轮自动摄取都是
+   * fire-and-forget，headless 会话秒退时 `closeStores()` 会把库关在辅助 LLM 调用
+   * 回来之前——预编译语句已 finalize，done 键写不进去，pending 永远排不掉。
+   * 卸载时先 drain 再关库。
+   */
+  const ingests = createInFlightTracker()
+
+  /**
    * 关闭并清空全部分库缓存。两个用途：
    *  - 卸载/重启时释放连接（不关会在 Windows 上锁住 .db 文件，目录删不掉）；
    *  - 审计 F16：restore 备份后 rename 换掉了 .db 的 inode，缓存连接仍指向旧文件——
@@ -1146,6 +1158,11 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
   let reflectJobs: HostedReflectWorker | undefined
   ctx.effect(() => async () => {
     await stopReflectJobs?.()
+    // issue #70：关库前等在飞摄取收尾。有界——超时就照旧关库，不把卸载拖死；
+    // 没写完 done 的末轮摄取仍会留下 pending，由下个会话重放补做。
+    await ingests.drain(FINAL_INGEST_TIMEOUT_MS, remaining => {
+      console.warn(message('core.warnIngestDrainTimeout', { count: remaining }))
+    })
     await closeStores()
   }, 'dsh-engram: close stores')
 
@@ -1933,7 +1950,7 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
   })
 
   if (resolved.injectProfile || resolved.ingest !== 'off' || resolved.assessReminder) {
-    ctx.on('agent/pre-step', (payload, next) => preStep(ctx, openStore, openStoreForProjectCwd, resolved, availability, embedder, preStepState, logIngestRequest, observeDialogueLanguage, payload, next), { prepend: true })
+    ctx.on('agent/pre-step', (payload, next) => preStep(ctx, openStore, openStoreForProjectCwd, resolved, availability, embedder, ingests.track, preStepState, logIngestRequest, observeDialogueLanguage, payload, next), { prepend: true })
   }
 
   // 会话结束即释放该会话的证据批次（进程内注册表，避免长驻进程累积）。
@@ -1955,7 +1972,9 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
       const events = session.snapshotEvents() as unknown as readonly SessionEventLike[]
       const sessionId = String(session.id)
       const cwd = sessionCwd(session)
-      void ingestFinalTurn({
+      // 登记进在飞登记簿（issue #70）：宿主不等待本观察器，headless 秒退时卸载会先
+      // 关库；drain 让末轮摄取有机会在关库前把 done 键写完。
+      void ingests.track(ingestFinalTurn({
         events,
         sessionId,
         turn: 0,
@@ -1991,7 +2010,7 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
         })
         .catch((error: unknown) => {
           console.warn(message('core.warnDisposeFinalFailed'), error)
-        })
+        }))
     })
   }
 
