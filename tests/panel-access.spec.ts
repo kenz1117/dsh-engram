@@ -11,7 +11,11 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { describe, expect, it } from 'vitest'
+import { normalizeTrustedHosts, resolveConfig } from '../src/config.ts'
 import { guardLoopback, guardWrite } from '../src/routes.ts'
+
+/** 空名单常量：用于断言「不传名单」与「传空集」两种写法行为一致。 */
+const EMPTY_TRUSTED: ReadonlySet<string> = new Set<string>()
 
 /** 守卫只读 method / headers / socket.remoteAddress 三处，fake 到位即可，无需真请求。 */
 function fakeReq(method: string, remoteAddress: string | undefined, headers: Record<string, string | undefined> = {}): IncomingMessage {
@@ -215,5 +219,94 @@ describe('guardWrite', () => {
         expectAllowed(run.ok, run.res, `content-type='${contentType}' lan=${String(lan)}`)
       }
     }
+  })
+})
+
+describe('trustedHosts（反向代理场景）', () => {
+  const LOOPBACK_ONLY = 'forbidden: loopback only'
+  const LAN_ONLY = 'forbidden: loopback or private LAN only'
+  const TRUSTED = normalizeTrustedHosts(['dash.example.com'])
+
+  it('归一化：去空白、去端口、转小写，丢弃空项与非字符串', () => {
+    const set = normalizeTrustedHosts(['  Dash.Example.COM  ', 'dash.example.com:443', '', '   ', 'nas.local'])
+    expect([...set]).toEqual(['dash.example.com', 'nas.local'])
+    // IPv6 字面量带方括号：去括号后与请求侧 hostNameOf 同口径。
+    expect([...normalizeTrustedHosts(['[::1]:5655'])]).toEqual(['::1'])
+    expect([...normalizeTrustedHosts(undefined)]).toEqual([])
+  })
+
+  it('loopback 模式下已信任域名的 Host 放行，且加点端口/换大小写仍匹配', () => {
+    for (const host of ['dash.example.com', 'dash.example.com:443', 'DASH.Example.com', 'Dash.Example.Com:8443']) {
+      const res = fakeRes()
+      expectAllowed(guardLoopback(fakeReq('GET', '127.0.0.1', { host }), res.res, false, TRUSTED), res, `host='${host}'`)
+    }
+  })
+
+  it('未列入名单的域名在两种档位下仍 403 loud 失败（精确匹配，不支持后缀/通配）', () => {
+    const others = ['evil.com', 'sub.dash.example.com', 'dash.example.com.evil.com', 'xdash.example.com']
+    for (const host of others) {
+      const loopback = fakeRes()
+      expectRejected(guardLoopback(fakeReq('GET', '127.0.0.1', { host }), loopback.res, false, TRUSTED), loopback, 403, LOOPBACK_ONLY, `host='${host}' lan=false`)
+      const lan = fakeRes()
+      expectRejected(guardLoopback(fakeReq('GET', '192.168.1.10', { host }), lan.res, true, TRUSTED), lan, 403, LAN_ONLY, `host='${host}' lan=true`)
+    }
+  })
+
+  it('trustedHosts 不放宽 peer socket：公网 peer 带已信任 Host 依旧 403', () => {
+    // 名单只放宽 Host 那一层。公网 peer 说明请求没经过回环反代，放行等于把面板
+    // 直接开到公网——这是本字段绝不能碰的边界。
+    for (const peer of ['8.8.8.8', '11.12.13.14']) {
+      const res = fakeRes()
+      expectRejected(
+        guardLoopback(fakeReq('GET', peer, { host: 'dash.example.com' }), res.res, false, TRUSTED),
+        res,
+        403,
+        LOOPBACK_ONLY,
+        `peer=${peer}`,
+      )
+    }
+  })
+
+  it('缺省名单（不传/空集）行为与历史版本完全一致', () => {
+    for (const trusted of [undefined, EMPTY_TRUSTED]) {
+      const res = fakeRes()
+      const req = fakeReq('GET', '127.0.0.1', { host: 'dash.example.com' })
+      const ok = trusted === undefined ? guardLoopback(req, res.res) : guardLoopback(req, res.res, false, trusted)
+      expectRejected(ok, res, 403, LOOPBACK_ONLY, `trusted=${String(trusted)}`)
+    }
+  })
+
+  it('写操作 Origin 与 Host 共用同一份名单（反代下面板能保存/整理/答题）', () => {
+    for (const origin of ['https://dash.example.com', 'https://DASH.example.com:8443']) {
+      const res = fakeRes()
+      const req = fakeReq('POST', '127.0.0.1', { origin, 'content-type': 'application/json' })
+      expectAllowed(guardWrite(req, res.res, false, TRUSTED), res, `origin='${origin}'`)
+    }
+  })
+
+  it('写操作 Origin 未列入名单仍 403 loud 失败', () => {
+    for (const origin of ['https://evil.com', 'https://sub.dash.example.com']) {
+      const res = fakeRes()
+      const req = fakeReq('POST', '127.0.0.1', { origin, 'content-type': 'application/json' })
+      expectRejected(guardWrite(req, res.res, false, TRUSTED), res, 403, LOOPBACK_ONLY, `origin='${origin}'`)
+    }
+  })
+})
+
+describe('resolveConfig 的 trustedHosts 校验', () => {
+  it('缺省等价于空集（不改变历史行为）', () => {
+    expect([...resolveConfig({}).trustedHosts]).toEqual([])
+  })
+
+  it('接受字符串数组并归一化', () => {
+    const resolved = resolveConfig({ trustedHosts: [' Dash.Example.com:443 '] })
+    expect([...resolved.trustedHosts]).toEqual(['dash.example.com'])
+  })
+
+  it('非数组与空串条目 loud 失败（拼错了不能静默当没配）', () => {
+    expect(() => resolveConfig({ trustedHosts: 'dash.example.com' as unknown as string[] })).toThrow(/trustedHosts must be an array/)
+    expect(() => resolveConfig({ trustedHosts: [''] })).toThrow(/non-empty strings/)
+    expect(() => resolveConfig({ trustedHosts: ['   '] })).toThrow(/non-empty strings/)
+    expect(() => resolveConfig({ trustedHosts: [42 as unknown as string] })).toThrow(/non-empty strings/)
   })
 })
