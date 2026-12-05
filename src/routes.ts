@@ -110,20 +110,28 @@ function isLanHostName(name: string): boolean {
   return name.toLowerCase().endsWith('.local')
 }
 
-/** Host 头校验：缺省放行（同旧版）；loopback 模式要回环名，lan 模式再放行私网名字面量。 */
-function isAllowedHost(req: IncomingMessage, lan: boolean): boolean {
+/** 空的可信主机名集合：守卫的默认值，代表「不额外放行任何域名」（历史行为）。 */
+const EMPTY_HOSTS: ReadonlySet<string> = new Set<string>()
+
+/** Host 头校验：缺省放行（同旧版）；loopback 模式要回环名，lan 模式再放行私网名字面量。
+ *  两种档位都额外接受显式可信主机名（反代场景）：名单只放宽纵深防御的 Host 那一层，
+ *  peer socket 校验始终强制，公网直连后端依旧被拒。 */
+function isAllowedHost(req: IncomingMessage, lan: boolean, trustedHosts: ReadonlySet<string> = EMPTY_HOSTS): boolean {
   const host = req.headers.host
   if (host === undefined || host === '') return true
   const name = hostNameOf(host)
-  return lan ? isLanHostName(name) : isLoopbackHostName(name)
+  if (lan ? isLanHostName(name) : isLoopbackHostName(name)) return true
+  return trustedHosts.has(name.toLowerCase())
 }
 
-/** 写操作的 Origin 校验（防跨站表单/fetch）。缺失视为放行，由 Content-Type 兜底。 */
-function isAllowedOrigin(origin: string | undefined, lan: boolean): boolean {
+/** 写操作的 Origin 校验（防跨站表单/fetch）。缺失视为放行，由 Content-Type 兜底。
+ *  已显式信任的主机与 Host 共用同一份名单：反代下面板能打开、保存/整理/答题也必须能用。 */
+function isAllowedOrigin(origin: string | undefined, lan: boolean, trustedHosts: ReadonlySet<string> = EMPTY_HOSTS): boolean {
   if (origin === undefined || origin === '') return true
   try {
     const host = new URL(origin).hostname
-    return lan ? isLanHostName(host) : isLoopbackHostName(host)
+    if (lan ? isLanHostName(host) : isLoopbackHostName(host)) return true
+    return trustedHosts.has(host.toLowerCase())
   } catch {
     return false
   }
@@ -137,11 +145,12 @@ function forbiddenReason(lan: boolean): string {
 /**
  * 访问面守卫：GET/POST + peer + Host 同时校验。
  * @param lan - 是否已开启局域网访问（config.panelAccess = 'lan'）。
+ * @param trustedHosts - 反代场景的显式可信主机名；缺省空集 = 与历史版本行为一致。
  * @returns 是否放行；false = 已拒绝并结束响应。
  */
-export function guardLoopback(req: IncomingMessage, res: ServerResponse, lan = false): boolean {
+export function guardLoopback(req: IncomingMessage, res: ServerResponse, lan = false, trustedHosts: ReadonlySet<string> = EMPTY_HOSTS): boolean {
   const methodOk = req.method === 'GET' || req.method === 'POST'
-  if (!methodOk || !isAllowedPeer(req, lan) || !isAllowedHost(req, lan)) {
+  if (!methodOk || !isAllowedPeer(req, lan) || !isAllowedHost(req, lan, trustedHosts)) {
     res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' })
     res.end(JSON.stringify({ error: forbiddenReason(lan) }))
     return false
@@ -150,8 +159,8 @@ export function guardLoopback(req: IncomingMessage, res: ServerResponse, lan = f
 }
 
 /** 写操作守卫：Origin 访问面 + Content-Type JSON（导出仅供守卫单元测试，#49）。 */
-export function guardWrite(req: IncomingMessage, res: ServerResponse, lan: boolean): boolean {
-  if (!isAllowedOrigin(req.headers.origin, lan)) {
+export function guardWrite(req: IncomingMessage, res: ServerResponse, lan: boolean, trustedHosts: ReadonlySet<string> = EMPTY_HOSTS): boolean {
+  if (!isAllowedOrigin(req.headers.origin, lan, trustedHosts)) {
     res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' })
     res.end(JSON.stringify({ error: forbiddenReason(lan) }))
     return false
@@ -607,6 +616,13 @@ export interface RouteDeps {
    */
   readonly panelAccess: PanelAccessConfig
   /**
+   * 反代场景的显式可信主机名（已归一化）；默认空集 = 行为与历史版本完全一致。
+   *
+   * 代理原样保留浏览器 Host 时，peer 已是回环但 Host 是公网域名——本名单只放宽
+   * Host/Origin 那一层，peer socket 校验不受影响。
+   */
+  readonly trustedHosts: ReadonlySet<string>
+  /**
    * Обслуживание: выбранная модель и прочитанные словари.
    *
    * Функция, а не готовое значение: снимок собирается там, где известны и конфиг,
@@ -762,12 +778,15 @@ export interface RouteDeps {
  * @param ctx - 携带 webServer 服务的宿主上下文。
  */
 export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
+  // 访问面在注册时算一次：档位与可信名单都不随请求变化，逐请求重算只是浪费。
+  const lan = deps.panelAccess === 'lan'
+  const trustedHosts = deps.trustedHosts
   ctx.effect(
     () => ctx.webServer.register({
       kind: 'prefix',
       path: '/api/engram',
       handler: async (req, res) => {
-        if (!guardLoopback(req, res, deps.panelAccess === 'lan')) return
+        if (!guardLoopback(req, res, lan, trustedHosts)) return
         const url = new URL(req.url ?? '/', 'http://127.0.0.1')
         const route = url.pathname.slice('/api/engram/'.length)
         // 项目宫殿选择器：GET 从 query 取，POST 在读 body 后覆盖（body.project）。
@@ -912,7 +931,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             return
           }
           if (req.method === 'POST' && route === 'governance') {
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             if (body === null) return
             // 治理写操作同样按 body.project 落到选中工作区（#56：漏接导致 100% 落到进程默认库）。
@@ -965,7 +984,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
           }
           if (req.method === 'POST' && route === 'observation-status') {
             // 人工更正信念状态（#48）：面板三态按钮 → 复核原语（active=确认维持、refuted=否定、stale=标待复核）。
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             if (body === null) return
             adoptBodySelector(body)
@@ -1122,7 +1141,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
           if ((req.method === 'GET' && route === 'log-info') || (req.method === 'POST' && route === 'log-clear')) {
             const clear = req.method === 'POST'
             if (clear) {
-              if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+              if (!guardWrite(req, res, lan, trustedHosts)) return
               const body = await readBody(req, res, deps.language)
               if (body === null) return
               adoptBodySelector(body)
@@ -1206,7 +1225,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
           }
           if (req.method === 'POST' && route === 'review-answer') {
             // 检索练习自评：面板 记得/模糊/忘了 三档映射 SM-2 grade 5/3/1，推进调度。
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             if (body === null) return
             if (typeof body.id !== 'string' || body.id === '') { json(res, 400, { error: 'id required' }); return }
@@ -1273,7 +1292,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
           if (req.method === 'POST' && route === 'import') {
             // 面板导入（#33）：body = { data, scope?, format?: 'json'|'markdown', dryRun?, keepDuplicates?, selectedIds? }。
             // format=markdown 时 data 是导出 MD 原文（有损恢复，见 parseMarkdownExport）；dryRun=true 只分类不写库。
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             // 导入 payload 是整份导出（实测 165 KB 量级），不能沿用普通接口的 64 KiB 上限——
             // 沿用会把合法导出件当成坏 body 拒掉，还报成「不是 JSON 对象」（issue #34）。
             const bodyResult = await readJsonBody(req, IMPORT_BODY_LIMIT_BYTES)
@@ -1571,7 +1590,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             // { set, entries: [[английская строка, перевод], ...] } — только изменённые
             // клетки: пустое значение снимает правку, отсутствие строки оставляет прежнюю.
             // Наложение на текущий слой — в deps.dictionary.write (applyDictionaryPatch).
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             // null = тело не прочиталось (битый JSON или больше 64 КиБ). Продолжать нельзя:
             // пустой список правок — это «снять всё», то есть молчаливая потеря слоя.
@@ -1588,7 +1607,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             // Заведение пустого словаря для языка, которого в плагине ещё нет. Тело:
             // { language }. Заводятся оба набора сразу и только в пользовательском
             // слое: поставка принадлежит выпуску, и дописывать в неё новый язык нельзя.
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             if (body === null) return
             const language = languageOf(body.language)
@@ -1602,7 +1621,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
           if (req.method === 'POST' && route === 'dictionary-fill') {
             // Заполнение словаря моделью. Тело: { set, terms: [английская строка, ...] }.
             // Пишем только в черновик панели: файл словаря меняет «Сохранить», а не модель.
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             if (body === null) return
             const set = body.set
@@ -1619,7 +1638,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             // Обслуживание: поставить метку модели. Метка — единственное, что мы пишем
             // в чужую базу (решение 20.10); подтверждение одно на все базы, поэтому
             // тела у запроса нет: набор баз определяет состояние, а не клиент.
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             json(res, 200, await deps.writeBaseLabels())
             return
           }
@@ -1627,7 +1646,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             // Обслуживание: пересчитать векторы тем базам, которые стоят не на целевой
             // модели или растеряли векторы. Тела нет по той же причине, что у метки:
             // что делать — следует из состояния баз, а не из того, что прислал браузер.
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             json(res, 200, await deps.convertBases())
             return
           }
@@ -1636,7 +1655,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             // его начало и язык, на котором стояли базы в этот момент. Панель после этого
             // только показывает отсчёт — но отсчёт считается по серверному началу, а не по
             // её собственному таймеру (решение 24.10).
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const language = await deps.palaceCurrentLanguage()
             const window = deps.palaceGuard.open(language, Date.now())
             json(res, 200, {
@@ -1659,7 +1678,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             // его открытия сервер запомнил сам), а язык, от которого уходят, сервер знает
             // тоже сам. Присланные панелью `from` и `startedAt` не входят в решение:
             // иначе условие выполнялось бы по построению у любого клиента (ревью #36).
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             if (body === null) return
             const verdict = deps.palaceGuard.check(
@@ -1697,7 +1716,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             // «Язык должен отличаться» здесь не требуется: этот маршрут записывает
             // выбранный язык (первая настройка), и «язык тот же» здесь — не ошибка, а
             // отсутствие изменений. Проверка на отличие живёт в palace-change.
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             if (body === null) return
             const wanted = body.language
@@ -1742,7 +1761,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             return
           }
           if (req.method === 'POST' && route === 'history-backfill/start') {
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             if (body === null) return
             const started = deps.history.start(historyRulesOf(body))
@@ -1751,7 +1770,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             return
           }
           if (req.method === 'POST' && route === 'history-backfill/cancel') {
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             deps.history.cancel()
             json(res, 200, { ok: true, status: deps.history.status() })
             return
@@ -1770,7 +1789,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
           if (req.method === 'POST' && route === 'jev-config') {
             // Панель сохраняет выбор: негодная правка отвергается целиком (400),
             // годная — перезаписывает файл перекрытия и возвращает новый вид.
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             if (body === null) return
             const parsed = parseJevPatch(loadJevOverride(deps.jev.dbDir), body)
@@ -1787,7 +1806,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             // Проверка связи: адрес и ключ собирает хост по выбранному провайдеру,
             // запрос — минимальный ping. Он же подтверждает, что модель отвечает
             // протоколом System One, то есть действительно является Jev.
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             if (body === null) return
             const base = effectiveJevConfig(deps.jev.base, loadJevOverride(deps.jev.dbDir))
@@ -1834,7 +1853,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             // Живой список моделей провайдера (`GET {baseURL}/models` его ключом):
             // панель берёт его как подсказки к полю модели; для systemone список
             // сужается до Jev-моделей, для chat отдаётся целиком.
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             if (body === null) return
             const provider = typeof body.provider === 'string' ? body.provider.trim() : ''
@@ -1860,7 +1879,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
           if (req.method === 'POST' && route === 'consolidate') {
             // 闭馆整理手动触发：面板「管家整理」按钮；嵌入不可用时仅归档 + 启发式去重。
             // 可选 candidates：仅把指定 ids 当作合并阶段种子（其它条目仅在与种子相似时被并入）。
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             if (body === null) return
             adoptBodySelector(body)
@@ -1877,13 +1896,13 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             return
           }
           if (req.method === 'POST' && route === 'backup') {
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const result = await createBackup(deps.dbDir, deps.pluginVersion)
             json(res, 200, { archivePath: result.archivePath, bytes: result.bytes, meta: result.meta, schemaVersion: BACKUP_SCHEMA_VERSION })
             return
           }
           if (req.method === 'POST' && route === 'restore-backup') {
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             if (body === null) return
             if (typeof body.archivePath !== 'string' || body.archivePath === '') {
@@ -1912,7 +1931,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             return
           }
           if (req.method === 'POST' && (route === 'update' || route === 'forget' || route === 'restore')) {
-            if (!guardWrite(req, res, deps.panelAccess === 'lan')) return
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             if (body === null) return
             if (typeof body.id !== 'string' || body.id === '') { json(res, 400, { error: 'id required' }); return }

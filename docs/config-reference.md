@@ -1,6 +1,6 @@
 # 配置速查表（Config Reference）
 
-> `@kenz1117/dsh-engram` **v0.13.18**（commit `main`）的**全部 54 个配置键**，逐条说明。
+> `@kenz1117/dsh-engram` **v0.13.18**（commit `main`）的**全部 55 个配置键**，逐条说明。
 > 配套文档：[术语表](./glossary.md)
 >
 > 所有默认值取自 `src/config.ts` 的 `resolveConfig()`（唯一默认值落地处），所有行号可自行复核。
@@ -118,6 +118,7 @@
 | 键 | 类型 / 默认 | 大白话 |
 |----|-----------|--------|
 | `panelAccess` | `loopback` \| `lan`，默认 `loopback` | 管理面板的访问面。`loopback` = 只有本机能连（**默认，安全**）。`lan` = 放行局域网内的其它设备（手机、无头服务器场景）。⚠️ 这就是"把面板开到局域网"，改之前想清楚 |
+| `trustedHosts` | 字符串数组，默认 `[]` | 反向代理场景下额外信任的**精确主机名**（如 `['dsh.example.com']`）。代理原样保留浏览器 `Host` 时，peer 是回环但 Host 是公网域名，只认回环字面量的守卫会让面板 API 整片 403——把域名写进这里即可。Host 与写操作的 Origin 共用同一份名单；不支持通配/后缀，`evil.com` 永远满足不了 `trusted.com`。peer socket 校验不受影响（公网直连后端仍拒）。⚠️ 面板 API 没有鉴权，反代层必须保留登录校验 |
 
 ### 1.9 裁决 Jev（9 个）
 
@@ -251,6 +252,19 @@ panelAccess: lan
 ```
 
 ⚠️ 这就是"把面板开到局域网"。改之前想清楚。
+
+### 2.7 面板放在反向代理之后（域名看）
+
+```yaml
+trustedHosts:
+  - dsh.example.com
+```
+
+代理原样保留浏览器 `Host` 时，peer socket 已是回环、Host 却是公网域名，只认回环字面量的守卫会让 `/api/engram/*` 整片 403（面板看起来一片空白）。把域名写进 `trustedHosts` 即可，Host 与写操作 Origin 共用这份名单。
+
+- 匹配是**精确主机名**（忽略大小写与端口），不支持通配/后缀。
+- **peer socket 校验不受影响**：公网直连后端依旧被拒，本项只放宽 Host/Origin 那一层。
+- ⚠️ 面板 API 没有鉴权——反代层必须保留登录校验（如 Caddy `forward_auth`），否则任何能访问该域名的人都能读写记忆库。
 
 ---
 

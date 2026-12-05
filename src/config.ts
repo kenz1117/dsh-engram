@@ -38,6 +38,42 @@ export type ReflectModeConfig = 'off' | 'suggest' | 'auto'
 export type PanelAccessConfig = 'loopback' | 'lan'
 
 /**
+ * 可信主机名条目的主机名部分：IPv6 字面量带方括号时整体去括号，裸 IPv6（多冒号、
+ * 无方括号）整体是字面量，其余在「末冒号后是纯数字端口」时才去端口。
+ *
+ * 与 `routes.ts` 的 `hostNameOf` 同口径——配置侧与请求侧必须用同一套解析，
+ * 否则 `[::1]:3080` 这类条目在名单里匹配不上请求头。
+ */
+export function stripHostPort(entry: string): string {
+  if (entry.startsWith('[')) {
+    const end = entry.indexOf(']')
+    return end === -1 ? entry.slice(1) : entry.slice(1, end)
+  }
+  const colon = entry.lastIndexOf(':')
+  if (colon === -1) return entry
+  return /^\d+$/.test(entry.slice(colon + 1)) ? entry.slice(0, colon) : entry
+}
+
+/**
+ * 归一化反代场景的可信主机名名单：去空白、去端口、转小写，丢弃空项与非字符串。
+ *
+ * 返回 `ReadonlySet`：守卫每请求都要查一次，集合比逐项比较快，也杜绝调用方误改。
+ * 匹配为**精确主机名**，不支持后缀或通配——`evil.com` 永远满足不了 `trusted.com`。
+ * @param hosts - 配置里声明的原始名单；`undefined` / 非数组 → 空集（与历史版本行为一致）。
+ * @returns 归一化后的主机名集合。
+ */
+export function normalizeTrustedHosts(hosts: readonly string[] | undefined): ReadonlySet<string> {
+  const set = new Set<string>()
+  if (!Array.isArray(hosts)) return set
+  for (const raw of hosts) {
+    if (typeof raw !== 'string') continue
+    const name = stripHostPort(raw.trim()).toLowerCase()
+    if (name !== '') set.add(name)
+  }
+  return set
+}
+
+/**
  * 嵌入后端。
  *
  * `local` — 包内模型，离线推理，数据不出机。
@@ -203,6 +239,14 @@ export interface EngramConfig {
   historyBackfillIncludeNoCwd?: boolean
   /** 管理面板 API 的访问面：默认 loopback（行为不变）；lan 放行私网 peer（手机/无头服务器场景，#49）。 */
   panelAccess?: PanelAccessConfig
+  /**
+   * 反向代理场景下额外信任的精确主机名（如 `['dsh.example.com']`），默认空。
+   *
+   * 代理原样保留浏览器 `Host` 时，peer socket 已是回环，但 Host 是公网域名——
+   * 只认回环字面量的守卫会让面板 API 整片 403。本名单只放宽「纵深防御」的
+   * Host/Origin 那一层：peer socket 校验是强制的，不受本字段影响。
+   */
+  trustedHosts?: readonly string[]
   /** 闭馆整理子配置：启动轮延后多少毫秒跑、要不要跑（#64）。 */
   consolidation?: ConsolidationConfig
   /** Jev System One 裁决子配置；默认关闭（纯规则四态判定，行为与旧版一致）。 */
@@ -323,6 +367,11 @@ export interface ResolvedEngramConfig {
   readonly reviewScheduling: boolean
   /** 管理面板 API 的访问面（默认 loopback；lan 放行私网 peer 与字面 IP Host/Origin）。 */
   readonly panelAccess: PanelAccessConfig
+  /**
+   * 已归一化的可信主机名集合（反代场景）；默认空集 = 行为与历史版本完全一致。
+   * 与 {@link panelAccess} 正交：两种档位都叠加这份名单，peer socket 校验始终强制。
+   */
+  readonly trustedHosts: ReadonlySet<string>
   /** 闭馆整理子配置（默认已落地；启动轮默认延后 60s，#64）。 */
   readonly consolidation: ResolvedConsolidationConfig
   /**
@@ -359,7 +408,7 @@ const CONFIG_KEYS: ReadonlySet<string> = new Set([
   'ingest', 'reflect', 'provider', 'model', 'decayAfterDays', 'decayImportanceBelow',
   'injectTokenBudget', 'injectItemBudgetStart', 'injectItemBudgetDecay', 'injectItemBudgetFloor',
   'rankRecencyWeight', 'rankProofWeight', 'queryRewrite',
-  'autoSlot', 'reviewScheduling', 'assessReminder', 'reflectReminder', 'palaceChangeWindowSec', 'panelAccess',
+  'autoSlot', 'reviewScheduling', 'assessReminder', 'reflectReminder', 'palaceChangeWindowSec', 'panelAccess', 'trustedHosts',
   'consolidation',
   'historyBackfillDays', 'historyBackfillMaxTurnsPerSession', 'historyBackfillMaxTotalTurns',
   'historyBackfillIncludeSubagents', 'historyBackfillIncludeSeeded', 'historyBackfillIncludeNoCwd',
@@ -401,6 +450,7 @@ export const Config: z<EngramConfig> = z.object({
   autoSlot: z.boolean(),
   reviewScheduling: z.boolean(),
   panelAccess: z.string() as unknown as z<PanelAccessConfig>,
+  trustedHosts: z.array(z.string()) as unknown as z<readonly string[]>,
   consolidation: z.object({
     enabled: z.boolean(),
     startupDelayMs: z.number().step(1).min(0).max(86_400_000),
@@ -483,6 +533,18 @@ export function resolveConfig(config: EngramConfig = {}): ResolvedEngramConfig {
   }
   if (config.panelAccess !== undefined && config.panelAccess !== 'loopback' && config.panelAccess !== 'lan') {
     throw new Error(`dsh-engram: panelAccess must be one of loopback|lan, got "${String(config.panelAccess)}"`)
+  }
+  // 可信主机名（反代场景）：必须是字符串数组，且每项归一化后非空——写个空串或纯空白
+  // 行等于「什么都没放行」，用户却以为配好了，所以 loud 失败比静默忽略好。
+  if (config.trustedHosts !== undefined) {
+    if (!Array.isArray(config.trustedHosts)) {
+      throw new Error('dsh-engram: trustedHosts must be an array of host names')
+    }
+    for (const entry of config.trustedHosts) {
+      if (typeof entry !== 'string' || entry.trim() === '') {
+        throw new Error(`dsh-engram: trustedHosts entries must be non-empty strings, got ${JSON.stringify(entry)}`)
+      }
+    }
   }
   // 工具白名单（#65）：三态语义——未写 = 全开（存量用户零影响）、空数组 = 全关、
   // 列表 = 只注册列出的。名字拼错必须 loud 失败：白名单少一个工具等于那个能力
@@ -696,6 +758,7 @@ export function resolveConfig(config: EngramConfig = {}): ResolvedEngramConfig {
     autoSlot: config.autoSlot ?? true,
     reviewScheduling: config.reviewScheduling ?? true,
     panelAccess: config.panelAccess ?? 'loopback',
+    trustedHosts: normalizeTrustedHosts(config.trustedHosts),
     consolidation: {
       enabled: consolidationConfig?.enabled ?? true,
       startupDelayMs: consolidationConfig?.startupDelayMs ?? 60_000,
