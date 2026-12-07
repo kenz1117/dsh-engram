@@ -100,6 +100,15 @@ export const INGEST_PENDING_OP = 'ingest-pending'
 export const INGEST_SKIP_OP = 'ingest-skip'
 /** disposed 末轮摄取的超时（fire-and-forget 观察器，进程退出可能打断，必须限时）。 */
 export const FINAL_INGEST_TIMEOUT_MS = 5000
+/**
+ * 清理器 drain 预算（#70 方案 B）：必须严格小于宿主的关停宽限期（PROCESS_SHUTDOWN_TIMEOUT_MS
+ * = 5s）。0.13.18 的 drain=5s 与宿主同秒到点，drain 永远等不到摄取 settle（它等的是
+ * 「卸载收尾」本身），宿主 5s 宽限到点强杀——正文没写、done 没有、pending 也没有。
+ * 降到 3s：drain 超时后插件先关库收完（3s < 5s，宿主宽限期内干净退出，不再吃满宽限期
+ * 被强杀）；在飞摄取的写入撞上已关的库会失败，但方案 A 的 pending 已在盘上，重放路
+ * 「下个会话补做」依然成立。
+ */
+export const INGEST_DRAIN_TIMEOUT_MS = 3000
 
 /** 幂等键编码：`${sessionId}#${turn}`。 */
 export function encodeTurnKey(sessionId: string, turn: number): string {
@@ -712,51 +721,87 @@ export async function ingestPreviousTurn(deps: IngestDeps): Promise<IngestOutcom
   if (failedDrops > 0 && written === 0 && merged === 0 && deferred === 0) {
     return { scannedEvents: slice.length, candidates: parsed.length, written, merged, deferred, dropped, skipped: 'all-candidates-failed' }
   }
-  await auditStore.audit(INGEST_DONE_OP, deps.sessionId, doneKey)
+  // done 键落库前重新解析审计连接（#70 实测补丁）：清理器 drain 超时关库后 stores 缓存已
+  // 清空，ingest 开头捕获的 auditStore 句柄已 finalize——正文写入走逐候选 resolveStore
+  // 拿的是重开后的新连接，done 键若仍用旧句柄就会撞 finalized 语句，把「实际已成功」
+  // 误判成失败、留 pending 白跑一趟重放。未关库时重解析返回同一缓存连接，行为不变。
+  const auditStoreAtEnd = deps.openAuditStore === undefined ? store : await deps.openAuditStore()
+  await auditStoreAtEnd.audit(INGEST_DONE_OP, deps.sessionId, doneKey)
   return { scannedEvents: slice.length, candidates: parsed.length, written, merged, deferred, dropped, skipped: null }
 }
 
 /**
- * 写入 pending 键（done 或 pending 已存在时不重复写）。仅在末轮摄取失败/超时后调用。
+ * 写入 pending 键（done / skip / pending 任一已存在时不重复写）。
+ *
+ * #70 方案 A「先落 pending 再干活」：pending 键的语义从「失败过，等补做」扩展为
+ * 「已承诺要做」——辅助 LLM 调用发出之前就落库，猝死（宿主强杀、断电、OOM）后一定
+ * 留有可重放凭据，把「彻底丢失」降级为「下个会话补做」。确定性已判定的轮次（skip 键
+ * 在）不再承诺——那种轮次重放也不会摄取，写 pending 只是诱导重放白跑一趟。
  */
 export async function markPendingIngest(store: EngramStore, sessionId: string, turn: number): Promise<void> {
   const key = encodeTurnKey(sessionId, turn)
   if (await store.hasAudit(INGEST_DONE_OP, key)) return
+  if (await store.hasAudit(INGEST_SKIP_OP, key)) return
   if (await store.hasAudit(INGEST_PENDING_OP, key)) return
   await store.audit(INGEST_PENDING_OP, sessionId, key)
 }
 
 /**
  * 会话结束时的末轮摄取：切片为最后一个 turn/start 到日志末尾，复用提炼管线。
- * 失败/超时只告警并把 (sessionId, turn) pending 键写入 op_log（下次会话首次
- * pre-step 重放补做），绝不影响对话。
- * 本函数不 reject：从取轮次到摄取全程在 try 内，异常一律降级为告警 + pending 键
+ *
+ * #70 方案 A「先落 pending 再干活」：辅助 LLM 调用发出之前就把 (sessionId, turn) 的
+ * pending 键写进 op_log，成功（done 落）或确定性 skip（skip 键落）后收回。猝死（宿主
+ * 强杀、断电、OOM）后一定留有可重放凭据——把「彻底丢失」降级为「下个会话补做」，
+ * 与 drain 修不修无关都成立。
+ *
+ * 失败/超时只告警（pending 已在），绝不影响对话。
+ * 本函数不 reject：从取轮次到摄取全程在 try 内，异常一律降级为告警
  * （dispose 观察器是 fire-and-forget，逃逸的 rejection 会被宿主的 fail-loud 当作致命错误）。
  * @returns 摄取结果；无末轮或异常失败（已尝试落 pending）时返回 null，结果型失败原样返回。
  */
 export async function ingestFinalTurn(deps: IngestDeps): Promise<IngestOutcome | null> {
   /** 末轮轮次号；取不到（无 turn/start 或事件源不可用）时不落 pending——键需要轮次。 */
   let round: number | undefined
+  const openAudit = async (): Promise<EngramStore> => await (deps.openAuditStore ?? deps.openStore)()
   const persistPending = async (): Promise<void> => {
     if (round === undefined) return
     try {
-      await markPendingIngest(await (deps.openAuditStore ?? deps.openStore)(), deps.sessionId, round)
+      await markPendingIngest(await openAudit(), deps.sessionId, round)
     } catch {
       // pending 落库失败：摄取本就尽力而为，不再升级。
+    }
+  }
+  /**
+   * 终局后收回承诺凭据：done（成功）或 skip 键（确定性跳过）已落，pending 不应留存——
+   * 留存会诱导下个会话白跑一趟重放。失败静默：重放侧见到 done/skip 键会自行出队
+   * （replayPendingIngests 的首条分支），这里只是尽力而为的提前收队。
+   */
+  const revokePending = async (): Promise<void> => {
+    if (round === undefined) return
+    try {
+      await (await openAudit()).clearAudit(INGEST_PENDING_OP, encodeTurnKey(deps.sessionId, round))
+    } catch {
+      // 清理失败无补救：重放侧的 done/skip 检查兜底，不升级。
     }
   }
   try {
     round = lastTurnNumber(deps.events)
     if (round === undefined) return null
+    // 方案 A：先把 pending 落库再起辅助调用。幂等：markPendingIngest 见 done/skip/pending 即早退。
+    await persistPending()
     const outcome = await ingestPreviousTurn({ ...deps, slice: 'last' })
-    // 提取器用返回值报告的可重试失败与异常走同一恢复出口；确定性 skip 不落 pending。
+    // 提取器用返回值报告的可重试失败保留 pending（它已在），等下个会话重放补做。
     if (outcome.skipped === 'empty-answer'
       || outcome.skipped === 'unparseable-output'
       || outcome.skipped === 'all-candidates-failed') {
-      await persistPending()
+      return outcome
     }
+    // 成功或确定性 skip：终局凭据（done / skip 键）已落 → 收回承诺凭据。
+    await revokePending()
     return outcome
   } catch (error) {
+    // 方案 A 下 pending 已在；重跑 markPendingIngest 是兜底（若 pre-write 当时就失败，
+    // 这里用可能已重开的连接补写——closeStores 清空缓存后 openAuditStore 会拿到新连接）。
     await persistPending()
     console.warn(message('llm.warnFinalIngestFailed'), error)
     return null
@@ -915,9 +960,13 @@ export async function replayPendingIngests(deps: ReplayIngestDeps): Promise<Repl
   let replayed = 0
   let kept = 0
   for (const detail of pendings) {
+    // #70 实测补丁：清理器 drain 超时关库后，开头捕获的句柄已 finalize——逐键重解析
+    // （未关库时返回同一缓存连接，行为不变）。否则 replay 成功后的 clearAudit 会撞
+    // finalized 语句，pending 被白白保留到下个会话。
+    const storeNow = await deps.openStore()
     const key = decodeTurnKey(detail)
-    if (key === undefined || (await store.hasAudit(INGEST_DONE_OP, detail))) {
-      await store.clearAudit(INGEST_PENDING_OP, detail)
+    if (key === undefined || (await storeNow.hasAudit(INGEST_DONE_OP, detail))) {
+      await storeNow.clearAudit(INGEST_PENDING_OP, detail)
       continue
     }
     const session = await deps.resolveSession(key.sessionId)
@@ -946,17 +995,19 @@ export async function replayPendingIngests(deps: ReplayIngestDeps): Promise<Repl
       if (outcome.skipped === 'unparseable-output' || outcome.skipped === 'empty-answer' || outcome.skipped === 'all-candidates-failed') {
         kept += 1
         if (stale) {
-          await store.clearAudit(INGEST_PENDING_OP, detail)
+          await (await deps.openStore()).clearAudit(INGEST_PENDING_OP, detail)
           console.warn(message('ingest.replayAbandoned'), key.sessionId, key.turn, outcome.skipped)
         }
         continue
       }
-      await store.clearAudit(INGEST_PENDING_OP, detail)
+      // 成功出队前同样重解析：replay 本身（LLM + 嵌入冷启动）可能横跨 drain 超时关库，
+      // 迭代开头解析的句柄到此刻已 finalize。
+      await (await deps.openStore()).clearAudit(INGEST_PENDING_OP, detail)
       replayed += 1
     } catch (error) {
       kept += 1
       if (stale) {
-        await store.clearAudit(INGEST_PENDING_OP, detail)
+        await (await deps.openStore()).clearAudit(INGEST_PENDING_OP, detail)
         console.warn(message('ingest.replayAbandoned'), key.sessionId, key.turn, error instanceof Error ? error.message : error)
       } else {
         console.warn(message('ingest.replayKeyFailed'), key.sessionId, key.turn, error)

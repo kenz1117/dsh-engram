@@ -8,6 +8,26 @@
 
 > **v0.x 阶段的版本约定**：`0.MINOR.PATCH` 里的 `MINOR` 是**功能批次**而不是稳定性刻度——0.7.x 整批是「记忆宫殿信息架构」，0.8.x 整批是「面板重构」，0.9.x 整批是「稳定性与可审计」，0.10.x 整批是「多语言与数据驱动」。同一批次内的 `PATCH` 位通常是修复与加固。
 
+## [0.13.19] - 2026-12-08
+
+### Added
+
+- **面板 API 支持反代可信主机名（#73，@skyc10）**：把 DSH 放在 Caddy / Nginx 之后、代理原样转发浏览器 `Host`（如 `dsh.example.com`）时，peer socket 已经是回环，但 Host 是公网域名——`panelAccess` 两种档位都只认回环/私网字面量，守卫会把 `/api/engram/*` 整片 403，面板看起来像一片空白。新增配置键 `trustedHosts`（字符串数组，默认空 = 行为与历史版本完全一致）：匹配是**精确主机名**（忽略大小写与端口，无通配/后缀语义，`evil.com` 永远满足不了 `trusted.com`），Host 与写操作的 Origin 共用同一份名单。**peer socket 校验不受本字段影响**——公网直连后端仍被拒，名单只放宽「纵深防御」的 Host/Origin 那一层。配置侧 `stripHostPort` 与请求侧 `hostNameOf` 同口径解析（含 IPv6 方括号去括号），非法配置（非数组、空串条目）loud 失败。⚠️ 面板 API 自身没有鉴权：反代层必须保留登录校验（如 Caddy `forward_auth`），否则任何能访问该域名的人都能读写记忆库。外部贡献全文见 PR #73（含 10 个新测试：归一化、精确匹配、后缀/通配攻击、peer 不放宽、缺省等价、Origin 共用、配置校验）。
+
+### Fixed
+
+- **headless：0.13.18 的「卸载前先 drain 在飞摄取」在真实关停时序下反而把「部分丢失」恶化成「彻底丢失」（#70）**：改为**「先落 pending 再干活」**（方案 A）+ **drain 预算严格小于宿主关停宽限期**（方案 B）。
+  - **0.13.18 为什么没修好**：drain 等的是「末轮摄取 settle」，而这个 settle 依赖会话日志投递与卸载收尾——恰恰是 drain 自己在阻塞的那件事（drain 等摄取 → 摄取等卸载 → 卸载等 drain）。宿主 `PROCESS_SHUTDOWN_TIMEOUT_MS` 与插件 `FINAL_INGEST_TIMEOUT_MS` 都是 5 秒，同一秒到点，宿主强杀把整轮摄取腰斩：**正文没写、done 没有、pending 也没有**——连「下个会话补做」的兜底都失效（pending 只在失败分支才写，被强杀时来不及落）。真实 headless（`@deepseek-ai/dsh@0.2.3-alpha.2` + 本地 mock LLM 端点）实测：0.13.18 在 dispose 后 +5.00s 被宿主强杀，末轮正文 nodes=0；对照组 0.13.17 至少把正文写进去、留下可重放 pending，逐字复现报告症状。
+  - **修法 A「先落 pending 再干活」**：`ingestFinalTurn` 在辅助 LLM 调用发出**之前**就把 (sessionId, turn) 的 pending 键写进 op_log；成功（done 落）或确定性 skip（skip 键落）后收回（clearAudit）。猝死（宿主强杀、断电、OOM）后一定留有可重放凭据——把「彻底丢失」降级为「下个会话补做」，与 drain 修不修无关都成立。pending 键语义从「失败过，等补做」扩展为「已承诺要做」；`markPendingIngest` 见 done / skip / pending 任一已存在即早退（幂等）。审计失败降级为告警（报告人建议第 2 条，方案 C）**本批仍未做**，见下「已知边界」。
+  - **修法 B「drain 预算 < 宿主宽限」**：新增 `INGEST_DRAIN_TIMEOUT_MS = 3000`（严格小于宿主 `PROCESS_SHUTDOWN_TIMEOUT_MS = 5s`）。0.13.18 两边同秒到点必然宿主先赢；收窄后插件清理器 3s 先收完，宿主在宽限期内干净退出，不再吃满宽限期被强杀；drain 超时后关库，在飞摄取的写入撞上已关的库会失败，但 pending 已在盘上，重放路「下个会话补做」依然成立。
+  - **实测补丁 C/D/E（真实 headless 装置复测发现的三个缺口，已一并修复）**：
+    - **C · done 键落库前重解析审计连接**：drain 超时关库后，摄取开头捕获的 auditStore 句柄已 finalize——正文写入走逐候选 `resolveStore`（每次重解析）能落盘，done 键仍用旧句柄就撞 `statement has been finalized`，把「实际已成功」误判成失败。`ingestPreviousTurn` 末尾改为重新 `openAuditStore()`（未关库时返回同一缓存连接，行为不变）。
+    - **D · 摘要移出在飞登记簿**：摘要挂在摄取链 `.then` 上、随摄取一起被 drain 等待——摄取 ~1.6s + 摘要 ~1.5s 就越过 3s 预算，drain 白白超时。drain 保护的是「正文 + 审计键」这条可恢复性不变量；摘要无恢复路（丢了只影响组头展示），改回 fire-and-forget。
+    - **E · 重放出队前重解析连接**：与 C 同类——replay 单键（LLM + 嵌入冷启动）可横跨关库，`clearAudit` 用迭代开头捕获的句柄撞 finalized，pending 被白留到下个会话。出队点改为出队前 `openStore()` 重解析。
+  - **已知边界（如实说明）**：pre-write 扩宽了一个旧有竞态的窗口——末轮摄取在飞期间 pending 已可见，若恰在此窗口内开新会话，pre-step 重放会对同一轮再起一次辅助调用（旧版该窗口只在失败后存在）。后果有界：内容层有防回声室 MERGE 兜底（重复内容并入既有条目），幂等键层面 done 先到者赢、后到者重复写一行 done（幂等仍成立）；权衡是把「猝死彻底丢失」换成「罕见竞态下的重复劳动」，方向正确。
+  - **验证**：三层。① 新增回归测试 `tests/ingest-drain-deadlock.spec.ts`（真实 Loader + llm 替身）：**辅助调用仍在飞 ⇒ pending 已落库、done 未写**（0.13.18 代码下该用例为红，即复现）；正常完成 ⇒ done 落、pending 清。② `tests/composition.spec.ts` 44 例全绿不回退；全套 1013 例绿。③ **真实 headless 装置复测已做**（`@deepseek-ai/dsh@0.2.3-alpha.2` + 本地 mock LLM，隔离 DSH_HOME + 显式 dbDir）：正常延迟（1.5s）会话 done 落、pending 无残留、正文入库、exit 0；慢 LLM（8s，横跨关停）会话 pending 预落、exit 0 干净退出（不再被宿主强杀），随后快会话（200ms）重放补做——done ×2、**pending 清零**、正文补上。初版实现（只有 A+B）在同一装置上暴露了 C/E 两个缺口并已修复，复测全程无 `statement has been finalized`。**未复测**：Windows 11 + 真实 provider，请报告人复测。
+  - **验证口径补充**：`docs/plans/2026-12-05-issue-70-drain-deadlock.md` 完整记录实测数据、机制图与候选方案取舍（含未采纳的方案 C 与理由）。
+
 ## [0.13.18] - 2026-12-04
 
 ### Fixed

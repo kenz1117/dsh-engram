@@ -43,7 +43,7 @@ import { roomLabel } from './i18n/rooms.ts'
 import { createEmbedder, resolveBaseTarget, resolveLocalModel } from './embedder/select.ts'
 import type { LocalModelChoice } from './embedder/select.ts'
 import type { EmbedderHandle, EngramEmbedder } from './embedder/interface.ts'
-import { FINAL_INGEST_TIMEOUT_MS, ensureSessionSummary, ingestFinalTurn, ingestPreviousTurn, ingestWriteRouting, lastTurnNumber, replayPendingIngests, userTexts } from './ingest/hook.ts'
+import { FINAL_INGEST_TIMEOUT_MS, INGEST_DRAIN_TIMEOUT_MS, ensureSessionSummary, ingestFinalTurn, ingestPreviousTurn, ingestWriteRouting, lastTurnNumber, replayPendingIngests, userTexts } from './ingest/hook.ts'
 import { createInFlightTracker } from './ingest/inflight.ts'
 import { estimateHistoryBackfill, runHistoryBackfill } from './ingest/history.ts'
 import type {
@@ -1159,8 +1159,10 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
   ctx.effect(() => async () => {
     await stopReflectJobs?.()
     // issue #70：关库前等在飞摄取收尾。有界——超时就照旧关库，不把卸载拖死；
-    // 没写完 done 的末轮摄取仍会留下 pending，由下个会话重放补做。
-    await ingests.drain(FINAL_INGEST_TIMEOUT_MS, remaining => {
+    // 预算取 INGEST_DRAIN_TIMEOUT_MS（3s < 宿主关停宽限 5s，#70 方案 B）——0.13.18 与
+    // 宿主同秒到点互相等待，宿主强杀把整轮摄取腰斩；预算收窄后插件先收完，宿主干净退出。
+    // 没写完 done 的末轮摄取：方案 A 的 pending 键在调用发出前就已落盘，重放路仍成立。
+    await ingests.drain(INGEST_DRAIN_TIMEOUT_MS, remaining => {
       console.warn(message('core.warnIngestDrainTimeout', { count: remaining }))
     })
     await closeStores()
@@ -1963,7 +1965,8 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
 
   if (resolved.ingest !== 'off') {
     // 末轮摄取闭环：disposed 是 fire-and-forget 观察器（宿主不等待），5 秒超时；
-    // 失败/超时由 ingestFinalTurn 落 pending 键，下次会话首次 pre-step 重放补做。
+    // ingestFinalTurn 先落 pending 再干活（#70 方案 A）——辅助调用发出前 pending 已在盘上，
+    // 猝死也留有重放凭据，下次会话首次 pre-step 重放补做。
     // 必须挂 .catch：宿主把未处理的 rejection 当致命错误（installFailLoud → process.exit），
     // 而 dispose 时会话事件源可能已 detach——任何逃逸异常都会变成整个 DSH 进程退出。
     ctx.on('session/disposed', (session) => {
@@ -1991,9 +1994,11 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
         call: params => streamText(ctx, { ...params, sessionId: session.id }),
         logRequest: logIngestRequest,
         signal: AbortSignal.timeout(FINAL_INGEST_TIMEOUT_MS),
-      })
-        // 末轮摄取完成后收尾生成整场会话的一句话摘要：摄取失败（null）通常意味着
-        // LLM 不可达，摘要同样会失败，不再起调用。摘要用独立 5 秒预算，不吃摄取的超时额度。
+      }))
+        // 摘要不进在飞登记簿（#70 实测）：drain 保护的是「正文 + 审计键」这条可恢复性
+        // 不变量；摘要是增强信息、无恢复路（丢了只影响组头展示），挂在链上只会让 drain
+        // 等第二次 LLM 调用、吃掉摄取自己的预算（实测摄取 ~1.6s + 摘要 ~1.5s 就越过 3s）。
+        // 照旧 fire-and-forget（.catch 已挂，不产生未处理 rejection）。
         .then(outcome => {
           if (outcome === null) return undefined
           return ensureSessionSummary({
@@ -2011,7 +2016,7 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
         })
         .catch((error: unknown) => {
           console.warn(message('core.warnDisposeFinalFailed'), error)
-        }))
+        })
     })
   }
 
