@@ -259,6 +259,7 @@ DeepSeek Harness 跨会话长期记忆插件 —— 把记忆宫殿的**信息�
     autoSlot: true                  # 写入期自动排桩（按 kind 分房、钉「房间#桩位」坐标、登记巡游路线）
     reviewScheduling: true          # 写入期自动排入复习调度（1 天后首次到期；关则新条目不进 SM-2 队列）
     panelAccess: 'loopback'         # 面板 API 访问面：loopback 仅本机回环（默认）| lan 放行私网（见下方说明）
+    # trustedHosts: ['dsh.example.com']  # 反向代理场景额外信任的精确主机名（见下方说明）
     # 工具白名单（工具 schema 是常驻成本：注册了 23 个，每轮上下文都背着它们的说明）
     # tools:                          # 不写 = 全 23 个；[] = 一个都不注册；列表 = 只注册列出的
     #   - engram_save
@@ -294,7 +295,9 @@ DeepSeek Harness 跨会话长期记忆插件 —— 把记忆宫殿的**信息�
     # 以上 enabled/provider/model/endpoint/protocol/timeoutMs 六项可在管理面板「裁决」tab 覆盖（存 <dbDir>/jev-config.json，字段级覆盖，保存即时生效；旧版覆盖文件没有 protocol 键时跟随本处）；三阈值仅此处可配。令牌不是插件设置：调用时从所选提供商的密钥库解析，插件手里没有可掩码、可同步、可轮换的副本。此处或覆盖文件中遗留的 apiKey/baseUrl 会被忽略，并给出一次性告警，指明字段与密钥的去处
 ```
 
-**面板访问面（`panelAccess`，#49）**：面板 API 默认只接受本机回环（peer socket + Host 头双校验，写操作再校验 Origin 与 Content-Type）。手机或局域网其他设备要看记忆宫殿时，把 `panelAccess: 'lan'` 与宿主 webServer 的 `host: 0.0.0.0` 一起打开：私网 peer（RFC1918 / IPv6 ULA / 链路本地）即可访问，Host/Origin 接受字面 IP、localhost、单标签名与 `*.local`（多标签域名仍拒，防 DNS rebinding）。公网 IP 任何档位都拒绝——公网暴露请走反向代理到回环上游（此时无需改任何配置）。API 没有鉴权，`lan` 档等于把记忆库的读写向整个局域网公开，只应在信任的家庭/办公网开启。
+**面板访问面（`panelAccess`，#49）**：面板 API 默认只接受本机回环（peer socket + Host 头双校验，写操作再校验 Origin 与 Content-Type）。手机或局域网其他设备要看记忆宫殿时，把 `panelAccess: 'lan'` 与宿主 webServer 的 `host: 0.0.0.0` 一起打开：私网 peer（RFC1918 / IPv6 ULA / 链路本地）即可访问，Host/Origin 接受字面 IP、localhost、单标签名与 `*.local`（多标签域名仍拒，防 DNS rebinding）。公网 IP 任何档位都拒绝——公网暴露请走反向代理到回环上游，并在代理原样保留浏览器 `Host` 时把该域名加进 `trustedHosts`（见下一段）。API 没有鉴权，`lan` 档等于把记忆库的读写向整个局域网公开，只应在信任的家庭/办公网开启。
+
+**反向代理访问面（`trustedHosts`）**：把 DSH 放在 Caddy / Nginx 之后、代理原样转发浏览器 `Host`（如 `dsh.example.com`）时，peer socket 已经是回环，但 Host 是公网域名——守卫会因「Host 不是回环」把 `/api/engram/*` 整片 403，面板看起来像一片空白。把该域名写进 `trustedHosts` 即可：匹配是**精确主机名**（忽略大小写与端口，无通配/后缀语义），Host 与写操作的 Origin 共用同一份名单，因此面板能打开、保存/整理/答题也都可用。peer socket 校验是强制的，不受本字段影响——公网直连后端仍被拒，名单只放宽「纵深防御」的 Host/Origin 那一层。注意面板 API 自身没有鉴权：反代层必须保留登录校验（如 Caddy `forward_auth`），否则任何能访问该域名的人都能读写记忆库。
 
 ### 推荐组合（按使用方式抄一行）
 

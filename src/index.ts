@@ -1897,6 +1897,7 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
       pluginVersion: VERSION,
       language: resolved.language,
       panelAccess: resolved.panelAccess,
+      trustedHosts: resolved.trustedHosts,
       registry: () => registryView,
       dictionaryLanguages: languagesWithDictionary,
       baseStates,
