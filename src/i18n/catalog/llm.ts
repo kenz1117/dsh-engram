@@ -25,6 +25,8 @@ export const zh = {
   'llm.backfillMaxTotalTurnsRange': 'historyBackfill: maxTotalTurns 必须是 [1, 5000] 的整数',
   'llm.backfillProviderModelPair': 'historyBackfill: provider 与 model 必须成对提供',
   'llm.backfillUnavailable': '当前环境未挂载会话持久化服务（会话日志不可读，例如 headless 组合），无法回填历史会话',
+  // 熔断说明（issue #75）：连续提取失败中止回填，给出最近原因与下一步建议。
+  'llm.backfillExtractStreak': '历史回填已中止：辅助模型连续 {n} 轮提取失败（最近原因：{reason}）。继续跑只会空耗 token——换一个辅助模型（回填页可单独选）或检查该模型的可用性后再重试；已处理的轮次不会重做。',
 
   // ---- Дистилляция (flywheel/distill) ----
   'llm.distillSystem': '下面是一组用户的长期记忆条目。把表达同一主题或可归纳为一条规律的若干条，合并提炼为更高层的一条。\n只输出一个 JSON 数组，每项形如 {"content": "提炼后的一句话规律", "kind": "skill或fact", "importance": 0到1, "supersedes": ["被合并条目的id", ...]}。\nsupersedes 必须从输入给出的 id 中选取且每组至少 1 个；无法归并的条目不要输出。没有可归并的就输出 []。\n不要输出 JSON 以外的任何内容。',
@@ -71,6 +73,8 @@ export const en = {
   'llm.backfillMaxTotalTurnsRange': 'historyBackfill: maxTotalTurns must be an integer in [1, 5000]',
   'llm.backfillProviderModelPair': 'historyBackfill: provider and model must be supplied as a pair',
   'llm.backfillUnavailable': 'Session persistence is not mounted in this environment (session logs are unreadable, e.g. in a headless composition), so history sessions cannot be backfilled',
+  // Circuit breaker notice (issue #75): backfill stops after consecutive extraction failures.
+  'llm.backfillExtractStreak': 'History backfill stopped: the auxiliary model failed extraction {n} turns in a row (last reason: {reason}). Continuing would only burn tokens — pick another auxiliary model on the backfill page or check that model, then retry; turns already processed are not redone.',
 
   // ---- Distillation (flywheel/distill) ----
   'llm.distillSystem': 'Below is a group of the user\'s long-term memory entries. Merge the ones that express the same theme or can be generalised into a single rule into one higher-level entry.\nOutput only one JSON array; each item looks like {"content": "the one-sentence rule after distillation", "kind": "skill or fact", "importance": 0 to 1, "supersedes": ["id of a merged entry", ...]}.\nsupersedes must be chosen from the ids given in the input and each group needs at least 1; do not output entries that cannot be merged. If nothing can be merged, output [].\nDo not output anything other than JSON.',

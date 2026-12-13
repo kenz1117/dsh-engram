@@ -18,6 +18,8 @@ export type EngramKey =
   | 'projectUnregistered'
   | 'projectSwitch'
   | 'projectMemories'
+  | 'projectFollowAt'
+  | 'projectFollowUnresolved'
   | 'refresh'
   | 'language'
   | 'exportMd'
@@ -464,6 +466,11 @@ export type EngramKey =
   | 'corridorIndexRooms'
   | 'skipEmptyAnswer'
   | 'skipAllCandidatesFailed'
+  // 摄取失败可见性（issue #75）：失败行 op 标签、原因标签与「其中 N 次失败」注记。
+  | 'opIngestFailed'
+  | 'failReasonCallError'
+  | 'failReasonMaxTokensFloor'
+  | 'logIngestFailed'
   // Memory Spiral tab (v0.9.x)
   | 'pageHeaderReplaySubtitle'
   | 'replayFilterLabel'

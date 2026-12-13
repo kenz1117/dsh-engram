@@ -1038,6 +1038,55 @@ describe('dsh-engram real Loader composition', () => {
     expect((await call(port, 'GET', '/api/engram/list?scope=project&limit=5')).status).toBe(200)
   })
 
+  it('项目选择器认路径与唯一标题；歧义标题与最近会话宫殿提示（issue #74）', { timeout: 60_000 }, async () => {
+    const loaded = await loadComposition()
+    const port = loaded.webServer.port
+    // 两个工作区：标题唯一 + 标题重复（不同路径 → 不同分库，标题都叫「重复标题」）。
+    const uniquePath = await mkdtemp(join(tmpdir(), 'engram-ws-a-'))
+    const dupPathA = await mkdtemp(join(tmpdir(), 'engram-ws-b1-'))
+    const dupPathB = await mkdtemp(join(tmpdir(), 'engram-ws-b2-'))
+    loaded.provide('workspaceRegistry' as never, {
+      list: () => [
+        { id: 'ws-unique', path: uniquePath, title: '唯一标题工作区' },
+        { id: 'ws-dup-a', path: dupPathA, title: '重复标题' },
+        { id: 'ws-dup-b', path: dupPathB, title: '重复标题' },
+      ],
+    } as never)
+    const uniqueDbName = resolveProjectIdentity(uniquePath).dbName
+
+    // 预置记忆，让 200 有内容可断言（先写后关，避免与插件连接并存）。
+    const seeded = await openEngramStore(join(root!, 'engram', uniqueDbName))
+    await seeded.write({ scope: 'project', kind: 'decision', content: '路径选择器命中的项目约定', importance: 0.6 })
+    await seeded.close()
+
+    // 按路径选择器（精确）：命中工作区宫殿。
+    const byPath = await call(port, 'GET', `/api/engram/list?scope=project&project=${encodeURIComponent(uniquePath)}&limit=10`)
+    expect(byPath.status).toBe(200)
+    expect((byPath.json as { records: { content: string }[] }).records.map(record => record.content))
+      .toContain('路径选择器命中的项目约定')
+
+    // 按唯一标题（大小写不敏感、去空白）：同样命中。
+    const byTitle = await call(port, 'GET', `/api/engram/list?scope=project&project=${encodeURIComponent(' 唯一标题工作区 ')}&limit=10`)
+    expect(byTitle.status).toBe(200)
+    expect((byTitle.json as { records: { content: string }[] }).records.map(record => record.content))
+      .toContain('路径选择器命中的项目约定')
+
+    // 歧义标题（两个宫殿同名）→ 宁可 404 也不猜。
+    const ambiguous = await call(port, 'GET', `/api/engram/list?scope=project&project=${encodeURIComponent('重复标题')}`)
+    expect(ambiguous.status).toBe(404)
+    expect((ambiguous.json as { error: string }).error).toBe('unknown project')
+
+    // workspaces 响应带 recent：最近一个有 cwd 的会话的宫殿（没有则 null）。
+    loaded.provide('sessionPersistence' as never, makePersistenceDouble(
+      { id: 'sess-ws-recent', createdAt: Date.now(), cwd: uniquePath }, [],
+    ) as never)
+    const workspaces = await call(port, 'GET', '/api/engram/workspaces')
+    expect(workspaces.status).toBe(200)
+    const recent = (workspaces.json as { recent: { dbName: string; path: string | null; title: string } | null }).recent
+    expect(recent).not.toBeNull()
+    expect(recent).toMatchObject({ dbName: uniqueDbName, path: uniquePath, title: '唯一标题工作区' })
+  })
+
   it('未知配置键经 Loader 装载 loud 失败', { timeout: 60_000 }, async () => {
     root = await mkdtemp(join(tmpdir(), 'dsh-engram-bad-'))
     const configPath = join(root, 'cordis.yml')

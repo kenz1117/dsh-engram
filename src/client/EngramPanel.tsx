@@ -115,6 +115,9 @@ export { makeT, ruPluralForm } from './translate.ts'
 import { makeT, type PanelLang } from './translate.ts'
 
 import { api, setActiveProjectSelector, setProjectHealHandler } from './rpc.ts'
+// 跟随解析（#74）：会话四级解析 + 分库匹配 + 快照订阅，纯函数层在 follow.ts（可单测）。
+import { matchSessionPalace, pickFollowSession, subscribeSnapshot } from './follow.ts'
+import type { SessionListLike } from './follow.ts'
 import { useApi } from './useApi.ts'
 // 请求出口与项目作用域注入抽到 rpc.ts（审计批次 3）：useApi 复用 api() 不构成循环导入。
 // api / setActiveProjectSelector / setProjectHealHandler 在此 re-export，组件内的既有
@@ -126,24 +129,36 @@ interface EngramProjectItem {
   readonly dbName: string
   /** 工作区标题；host 给不出时为 null（显示回退路径末段 / dbName 短写）。 */
   readonly title?: string | null | undefined
-  /** 该分库归属的工作目录；无法归属时 host 给 null 或直接省略该键。 */
-  readonly path?: string | null | undefined
+  /** 该分库归属的工作目录；无法归属时 host 给 null（旧 host 可能直接省略该键，读取处有 typeof 兜底）。 */
+  readonly path: string | null
   /** workspace = 宿主注册表里的工作区；session = 只从会话 cwd 见到；process = 进程目录兜底。 */
   readonly kind: 'workspace' | 'session' | 'process'
   /** 项目标识来源（origin = git 仓库；cwd = 目录编码兜底）。 */
   readonly source: 'origin' | 'cwd'
   /** 宿主注册表里的工作区 id；对不上时 null（此时跟随只能按路径匹配）。 */
-  readonly workspaceId?: string | null | undefined
+  readonly workspaceId?: string | null
   /** 库文件是否已存在（不存在时 memories 为 null）。 */
   readonly exists: boolean
   /** 库内记忆条数；库还不存在时为 null。 */
   readonly memories: number | null
 }
 
+/** 进程目录兜底库与最近会话分库共用的引用行形状（workspaces 响应的 processDefault / recent）。 */
+interface EngramPalaceRef {
+  readonly dbName: string
+  readonly path: string | null
+  readonly title: string | null
+}
+
 /** GET /api/engram/workspaces 的返回（processDefault = 进程目录兜底库；缺席时 null）。 */
 interface EngramWorkspacesView {
   readonly items: readonly EngramProjectItem[]
-  readonly processDefault: { readonly dbName: string; readonly path: string | null; readonly title: string | null } | null
+  readonly processDefault: EngramPalaceRef | null
+  /**
+   * #74 跟随的最后兜底：最近创建会话的 cwd 能对上的分库（host 与本修复并行新增）。
+   * 旧后端没有该键：运行时按缺席处理（读取处 `?? null`）。
+   */
+  readonly recent?: EngramPalaceRef | null | undefined
 }
 
 /** 宿主工作区视图（@deepseek-ai/dsh-api-workspace-controller/client 的 WorkspaceView 窄视图）。 */
@@ -165,70 +180,52 @@ export interface WorkspacesLike {
   readonly list: ObservableLike<{ readonly items: readonly HostWorkspaceView[] }>
 }
 
-/** 宿主会话清单服务窄视图（可选注入；判定当前工作区只看当前会话 id）。 */
+/**
+ * 宿主会话清单服务窄视图（可选注入；跟随会话的解析在 follow.ts 的 pickFollowSession）。
+ * 快照即 SessionListLike：current / ids / byId（行含 retainedBy 持有计数、cwd、updatedAt 等，
+ * 旧宿主只给其中一部分）。
+ */
 export interface SessionsLike {
-  readonly list: ObservableLike<{
-    readonly current?: string | undefined
-    /** 宿主新版本暴露 byId 映射（会话 id → 行含 retainedBy 持有计数）；旧版缺席。 */
-    readonly byId?: Readonly<Record<string, { readonly id: string; readonly retainedBy?: { readonly mainView?: number } }>>
-  }>
+  readonly list: ObservableLike<SessionListLike>
 }
 
 /** 空清单常量：useSyncExternalStore 的 getSnapshot 必须返回稳定引用。 */
 const NO_WORKSPACES: readonly HostWorkspaceView[] = []
 
-/** 服务缺席时的空订阅（保持 hook 调用形状一致）。 */
-function noopUnsubscribe(): void { /* 无订阅可退 */ }
+/** 服务缺席时的空快照常量（同上：引用必须稳定）。 */
+const NO_SESSIONS: SessionListLike | null = null
 
 /**
- * 订阅宿主快照（useSyncExternalStore 的 subscribe 席位）。
- * 契约上返回退订函数；个别实现若返回 void，则退化为「不卸载」而不是抛错。
- */
-function subscribeSnapshot<T>(source: ObservableLike<T> | undefined, onChange: () => void): () => void {
-  if (source === undefined) return noopUnsubscribe
-  const off = source.subscribe(onChange)
-  return typeof off === 'function' ? off : noopUnsubscribe
-}
-
-/**
- * 当前 GUI 工作区：与侧边栏 WorkspacePicker 同一判定（工作区的 sessionIds 含当前会话）。
- * 两个宿主服务都可选：任一缺席时 available=false，chip 显示「无工作区信息（进程默认）」。
- * @param workspaces - 可选取用的宿主工作区服务。
+ * 宿主会话清单快照（useSyncExternalStore 订阅；跟随会话的解析在 pickFollowSession）。
+ * #74：engram 面板占住主列时，宿主侧栏会同时清掉 `current` 与主列持有
+ * （`panelActive ? void 0 : <主列持有行>`），旧的两级判定在面板里必然落空，
+ * 跟随就静默掉回进程目录宫殿（几乎总是空库），看起来像所有记忆都丢了。
  * @param sessions - 可选取用的宿主会话清单服务。
- * @returns 当前工作区（判定不出为 null）与服务是否齐备。
+ * @returns 快照（服务缺席时 null；解析成跟随会话交给调用方 + pickFollowSession）。
  */
-function useCurrentWorkspace(workspaces: WorkspacesLike | undefined, sessions: SessionsLike | undefined): {
-  workspace: HostWorkspaceView | null
-  available: boolean
-} {
-  const subscribeWorkspaces = useCallback(
-    (onChange: () => void): (() => void) => subscribeSnapshot(workspaces?.list, onChange),
-    [workspaces],
-  )
+function useFollowSession(sessions: SessionsLike | undefined): SessionListLike | null {
   const subscribeSessions = useCallback(
     (onChange: () => void): (() => void) => subscribeSnapshot(sessions?.list, onChange),
     [sessions],
   )
-  const currentSessionId = useSyncExternalStore(subscribeSessions, () => {
-    const snapshot = sessions?.list.getSnapshot()
-    // #18：「current」在侧栏面板打开时会被宿主清空，follow 就掉回进程默认——改从
-    // `byId` 找主视图仍持有的会话（`retainedBy.mainView > 0`），current 只作兜底。
-    const byId = snapshot?.byId
-    if (byId !== undefined) {
-      const main = Object.values(byId).find(row => (row.retainedBy?.mainView ?? 0) > 0)
-      if (main !== undefined) return main.id
-    }
-    return snapshot?.current ?? null
-  })
-  const items = useSyncExternalStore(subscribeWorkspaces, () => workspaces?.list.getSnapshot().items ?? NO_WORKSPACES)
-  const available = workspaces !== undefined && sessions !== undefined
-  if (!available || currentSessionId === null) return { workspace: null, available }
-  return { workspace: items.find(item => item.sessionIds.includes(currentSessionId)) ?? null, available }
+  // 先存局部再 return：hook-order 门禁把「return 行上的 hook」当早退后的 hook 记一次。
+  const snapshot = useSyncExternalStore(subscribeSessions, () => sessions?.list.getSnapshot() ?? NO_SESSIONS)
+  return snapshot
 }
 
-/** 路径比较键：统一分隔符、去尾斜杠、小写（GUI 与 host 的路径书写可能不一致，Windows 大小写不敏感）。 */
-function pathKey(path: string): string {
-  return path.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+/**
+ * 宿主工作区清单条目（useSyncExternalStore 订阅；matchSessionPalace 按工作区的
+ * sessionIds / path 归属跟随会话）。
+ * @param workspaces - 可选取用的宿主工作区服务。
+ * @returns 工作区条目（服务缺席时为空数组常量）。
+ */
+function useHostWorkspaceItems(workspaces: WorkspacesLike | undefined): readonly HostWorkspaceView[] {
+  const subscribeWorkspaces = useCallback(
+    (onChange: () => void): (() => void) => subscribeSnapshot(workspaces?.list, onChange),
+    [workspaces],
+  )
+  const items = useSyncExternalStore(subscribeWorkspaces, () => workspaces?.list.getSnapshot().items ?? NO_WORKSPACES)
+  return items
 }
 
 /** 路径末段（title 缺失时的回退显示名）。 */
@@ -244,8 +241,16 @@ function shortDbName(dbName: string): string {
   return match === null ? dbName.slice(0, 14) : `project-${match[1]!.slice(0, 8)}…`
 }
 
+/** projectLabel 需要的最小形状：EngramProjectItem 满足；processDefault / recent（EngramPalaceRef）也满足。 */
+type ProjectLabelItem = {
+  readonly dbName: string
+  readonly path?: string | null | undefined
+  readonly title?: string | null | undefined
+  readonly kind?: 'workspace' | 'session' | 'process' | undefined
+}
+
 /** 项目库的显示名与「未注册工作区」标记：无法归属目录 → dbName 短写；否则 title > 路径末段。 */
-function projectLabel(item: EngramProjectItem): { name: string; unregistered: boolean } {
+function projectLabel(item: ProjectLabelItem): { name: string; unregistered: boolean } {
   if (typeof item.path !== 'string' || item.path === '') return { name: shortDbName(item.dbName), unregistered: true }
   const title = item.title?.trim() ?? ''
   if (title !== '') return { name: title, unregistered: item.kind !== 'workspace' }
@@ -258,15 +263,6 @@ function projectOptionLabel(t: T, item: EngramProjectItem): string {
   const parts = [label.unregistered ? `${label.name} · ${t('projectUnregistered')}` : label.name]
   parts.push(item.memories === null ? '—' : t('projectMemories', { n: item.memories }))
   return parts.join(' · ')
-}
-
-/** 跟随模式的目标：先按宿主工作区 id 匹配（最稳），对不上再按路径匹配；都匹配不到 → 进程默认库。 */
-function matchFollowTarget(list: EngramWorkspacesView | null, workspace: HostWorkspaceView | null): EngramProjectItem | undefined {
-  if (list === null || workspace === null) return undefined
-  const byId = list.items.find(item => item.workspaceId === workspace.workspaceId)
-  if (byId !== undefined) return byId
-  const key = pathKey(workspace.path)
-  return list.items.find(item => typeof item.path === 'string' && pathKey(item.path) === key)
 }
 
 /** 速览指标：大数 + 小标签 + sparkline + delta 行（v0.8.8 对齐设计稿 #sparkline）。 */
@@ -2189,14 +2185,20 @@ function ContextReplayView({ t, scope, reloadTick }: {
 
 /** EngramSection 的 props：渲染器给的 t（locale 席位）+ 可选取用的宿主服务。 */
 export type EngramSectionProps = PropsLocale<typeof NS> & {
-  /** 宿主工作区服务（缺席时 chip 显示「无工作区信息」，面板其余功能照常）。 */
+  /** 宿主工作区服务（缺席时按会话 cwd 匹配，面板其余功能照常）。 */
   readonly workspaces?: WorkspacesLike | undefined
-  /** 宿主会话清单服务（用于判定当前会话所属工作区）。 */
+  /** 宿主会话清单服务（跟随会话的解析源）。 */
   readonly sessions?: SessionsLike | undefined
+  /**
+   * #74：面板记忆的「最近主列会话」id（index.ts 从插件装载起记录）。
+   * 面板占住主列时宿主清掉 current 与主列持有，这份记忆是跟随解析的第 3 级；
+   * 缺席（旧调用方 / 测试）时解析链少一级，其余照常。
+   */
+  readonly recallCurrentSession?: (() => string | null) | undefined
 }
 
 /** 设置页「记忆库」section 主组件（t 由渲染器按 locale: NS 声明合成；面板级语言覆盖在组件内 shadow 之）。 */
-export function EngramSection({ t: hostT, workspaces, sessions }: EngramSectionProps): React.ReactElement {
+export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSession }: EngramSectionProps): React.ReactElement {
   const toast = useToast()
   /** Открыта ли проверка окна первого запуска: она ничего не записывает. */
   const [panelTest, setPanelTest] = useState(false)
@@ -2228,25 +2230,39 @@ export function EngramSection({ t: hostT, workspaces, sessions }: EngramSectionP
   const [memoryTab, setMemoryTab] = useState<'records' | 'timeline' | 'entities' | 'atlas'>('records')
   const [governanceTab, setGovernanceTab] = useState<'conflicts' | 'beliefs'>('conflicts')
   const [systemTab, setSystemTab] = useState<SystemSection>('runtime')
-  /** 项目宫殿来源（持久化）：'follow' = 跟随 GUI 当前工作区；其它值 = 固定的 host 分库 dbName。 */
+  /** 项目宫殿来源（持久化）：'follow' = 跟随当前会话；其它值 = 固定的 host 分库 dbName。 */
   const [projectMode, setProjectMode] = usePersistedString('library.project', 'follow')
-  /** GUI 当前工作区（与侧边栏同一判定）与 host 的项目宫殿清单。 */
-  const currentWorkspace = useCurrentWorkspace(workspaces, sessions)
+  /** 宿主工作区条目与会话清单快照（useSyncExternalStore 订阅；解析在 follow.ts）。 */
+  const hostWorkspaceItems = useHostWorkspaceItems(workspaces)
+  const followList = useFollowSession(sessions)
   const [workspaceList, setWorkspaceList] = useState<EngramWorkspacesView | null>(null)
-  const workspaceId = currentWorkspace.workspace?.workspaceId ?? ''
+  /**
+   * #74 跟随解析链（pickFollowSession）：主列持有 → 宿主 current → 面板记忆
+   * （index.ts 从插件装载起记录）→ 最近活动的非空非子代理会话。面板占住主列时
+   * 宿主清掉前两级（侧栏 `panelActive ? void 0 : <主列持有行>`），旧实现就此落空、
+   * 静默掉回进程目录宫殿（几乎总是空库，看起来像记忆全丢）——后两级是补的洞。
+   */
+  const session = pickFollowSession(followList, recallCurrentSession?.() ?? null)
+  /** 跟随会话归属的宿主工作区（sessionIds 命中；与 matchSessionPalace 的归属判定一致）。 */
+  const ownerWorkspace = session === undefined
+    ? undefined
+    : hostWorkspaceItems.find(item => item.sessionIds.includes(session.id))
+  /** 跟随目标：按会话归属/路径匹配的分库；host 清单的 recent（最近会话 cwd 的分库）兜底。 */
+  const followedProject = matchSessionPalace(workspaceList?.items, hostWorkspaceItems, session)
+    ?? workspaceList?.recent ?? undefined
+  /** 清单重取依赖：归属工作区 id 优先；跟随匹配不出工作区时退分库名——目标一变清单就重拉。 */
+  const workspaceId = ownerWorkspace?.workspaceId ?? followedProject?.dbName ?? ''
 
-  /** 拉取 host 项目宫殿清单（挂载 / 工作区切换 / 固定值变化 / 手动重访）：失败静默，只影响标签与下拉。 */
+  /** 拉取 host 项目宫殿清单（挂载 / 跟随目标切换 / 固定值变化 / 手动重访）：失败静默，只影响标签与下拉。 */
   useEffect(() => {
     let cancelled = false
     api<EngramWorkspacesView>('workspaces')
       .then((data) => { if (!cancelled) setWorkspaceList(data) })
-      .catch(() => { /* 清单失败保持上一次：选择器本身仍可工作（跟随退化为进程默认） */ })
+      .catch(() => { /* 清单失败保持上一次：选择器仍可工作（跟随按记忆/最近会话兜底） */ })
     return () => { cancelled = true }
   }, [workspaceId, projectMode, reloadTick])
 
-  /** 跟随目标：GUI 当前工作区在 host 清单里对应的项目库（匹配不到 = 进程默认库）。 */
-  const followedProject = matchFollowTarget(workspaceList, currentWorkspace.workspace)
-  /** 实际选择器：follow + 已知工作区 → 该工作区分库；follow + 未知 → null（不注入）。 */
+  /** 实际选择器：follow + 解析出目标 → 该分库；follow + 全部落空 → null（不注入 = 进程默认库）。 */
   const projectSelector = projectMode === 'follow' ? followedProject?.dbName ?? null : projectMode
   // 渲染期挂到 api() 的注入点：父先渲染，保证子组件 effect 的首批请求已带上选择器。
   setActiveProjectSelector(projectSelector)
@@ -2509,7 +2525,13 @@ export function EngramSection({ t: hostT, workspaces, sessions }: EngramSectionP
             <SelectField selectClassName={`${styles.input} ${styles.wsSelect}`} value={projectMode}
               ariaLabel={t('projectSwitch')} title={t('projectSwitch')}
               onChange={event => { setProjectMode(event.target.value); setExpanded(null) }}>
-              <option value="follow">{t('projectFollow')}</option>
+              {/* #74：跟随选项说明它到底跟到了哪个工作区/分库；解析全落空时明说「未解析」，
+                  不再静默指到进程目录库让全部记忆「消失」。清单还没到时不抢先下「未解析」的结论。 */}
+              <option value="follow">{workspaceList === null
+                ? t('projectFollow')
+                : followedProject === undefined
+                  ? t('projectFollowUnresolved')
+                  : t('projectFollowAt', { name: projectLabel(followedProject).name })}</option>
               {(workspaceList?.items ?? []).map(item => (
                 <option key={item.dbName} value={item.dbName}>{projectOptionLabel(t, item)}</option>
               ))}
@@ -2739,16 +2761,21 @@ export function EngramSection({ t: hostT, workspaces, sessions }: EngramSectionP
 
 /**
  * 注册用的薄包装：把**可选取用**的宿主服务经闭包带进 props。
- * 放在 .tsx 里是因为 index.ts 不能写 JSX；服务缺席时照常渲染（chip 显示「无工作区信息」）。
+ * 放在 .tsx 里是因为 index.ts 不能写 JSX；服务缺席时照常渲染（跟随按记忆/最近会话兜底）。
  * 服务按**渲染期现取**（getter 而非实例）：宿主工作区/会话服务可能在插件 apply 之后才挂载。
- * @param services - 取宿主服务的 getter（workspaces / sessions，均可缺席）。
+ * @param services - 取宿主服务的 getter（workspaces / sessions，均可缺席）与
+ *   面板记忆的会话回忆函数（recallCurrentSession，可选：旧调用方/测试不给也能编译）。
  * @returns 与注册席位兼容的组件（只吃 locale 的 t，其余 props 原样忽略）。
  */
 export function bindEngramSection(services: {
   readonly workspaces: () => WorkspacesLike | undefined
   readonly sessions: () => SessionsLike | undefined
+  readonly recallCurrentSession?: (() => string | null) | undefined
 }): (props: PropsLocale<typeof NS>) => React.ReactElement {
   return function EngramSectionBound(props: PropsLocale<typeof NS>): React.ReactElement {
-    return <EngramSection {...props} workspaces={services.workspaces()} sessions={services.sessions()} />
+    return <EngramSection {...props}
+      workspaces={services.workspaces()}
+      sessions={services.sessions()}
+      recallCurrentSession={services.recallCurrentSession} />
   }
 }

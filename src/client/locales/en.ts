@@ -16,6 +16,8 @@ export const en: Record<EngramKey, string> = {
   projectUnregistered: 'unregistered workspace',
   projectSwitch: 'Project palace source',
   projectMemories: '{n} memories',
+  projectFollowAt: 'Follow the active workspace · {name}',
+  projectFollowUnresolved: 'Follow the active workspace · no active session detected, showing the process-directory palace',
   refresh: 'Revisit',
   language: 'Language',
   exportMd: 'Export MD',
@@ -462,6 +464,11 @@ export const en: Record<EngramKey, string> = {
   corridorIndexRooms: '{n} rooms',
   skipEmptyAnswer: 'empty output (empty after retry)',
   skipAllCandidatesFailed: 'every candidate failed to write (kept for replay)',
+  // Excavation failure visibility (issue #75)
+  opIngestFailed: 'excavation failed',
+  failReasonCallError: 'auxiliary call errored',
+  failReasonMaxTokensFloor: 'output over budget (still over the limit at the smallest chunk; chunk abandoned)',
+  logIngestFailed: '{n} failed',
   // Context replay workbench (0.12.0)
   pageHeaderReplaySubtitle: 'Replay exact injected packets, selected memories, and their provenance',
   replayFilterLabel: 'Session',

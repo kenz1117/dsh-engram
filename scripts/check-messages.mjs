@@ -200,10 +200,14 @@ for (const key of Object.keys(merged.en)) {
 const hookText = readFileSync(join(SRC, 'ingest', 'hook.ts'), 'utf8')
 const produced = new Set()
 for (const line of hookText.split('\n')) {
+  // Причины живут и в возвратах (`skipped: '...'`), и в сравнениях (`skipped === '...'` —
+  // ветки потребления тех же причин, например извлекаемые из ExtractFailure через
+  // промежуточную переменную `reason`).
   const at = line.indexOf('skipped:')
-  if (at === -1) continue
+  const cmp = line.indexOf('skipped ===')
+  if (at === -1 && cmp === -1) continue
   // Сравнения вида `typeof x === 'number'` дают литерал, который причиной не является.
-  const expression = line.slice(at).replace(/typeof\s+\w+\s*===\s*'[^']*'/g, '')
+  const expression = line.slice(Math.max(at, cmp)).replace(/typeof\s+\w+\s*===\s*'[^']*'/g, '')
   for (const literal of expression.matchAll(/'([a-z][a-z-]*)'/g)) produced.add(literal[1])
 }
 // throttleDecision возвращает причину напрямую, минуя поле skipped.
@@ -224,23 +228,50 @@ function collectSources(dir) {
   return out
 }
 const panelText = collectSources(join(SRC, 'client')).map(file => readFileSync(file, 'utf8')).join('\n')
-const mapStart = panelText.indexOf('const SKIP_KEY')
-const mapEnd = mapStart === -1 ? -1 : panelText.indexOf('\n}', mapStart)
-if (mapStart === -1 || mapEnd === -1) {
-  report('skip-key', 'не нашёл таблицу SKIP_KEY в src/client — проверка потеряла опору')
+// Таблица причин живёт в двух местах: SKIP_KEY (дроссельные причины, SystemView.tsx) и
+// INGEST_FAILURE_KEY (причины провала извлечения #75, ui/model.ts). Читаем обе:
+// переезд любой из половин не должен ронять проверку.
+function tableByAnchor(anchor) {
+  const start = panelText.indexOf(anchor)
+  const end = start === -1 ? -1 : panelText.indexOf('\n}', start)
+  return start === -1 || end === -1 ? '' : panelText.slice(start, end)
+}
+const skipKeyTable = tableByAnchor('const SKIP_KEY')
+const skipMap = [skipKeyTable, tableByAnchor('const INGEST_FAILURE_KEY')].join('\n')
+if (skipMap.trim() === '') {
+  report('skip-key', 'не нашёл ни таблицы SKIP_KEY, ни INGEST_FAILURE_KEY в src/client — проверка потеряла опору')
 } else {
-  const skipMap = panelText.slice(mapStart, mapEnd)
   const mapped = new Set()
   for (const entry of skipMap.matchAll(/(?:'([a-z][a-z-]*)'|([a-z][a-z-]*))\s*:/g)) mapped.add(entry[1] ?? entry[2])
   for (const reason of produced) {
     if (mapped.has(reason)) continue
     report('skip-key', `панель не переводит причину пропуска «${reason}» — пара не найдётся, пользователь увидит сырое значение`)
   }
-  for (const reason of mapped) {
+  // Обратное направление сверяем только с SKIP_KEY: причины из INGEST_FAILURE_KEY —
+  // это провалы вызова (`call-error`) и блоков (`max-tokens-floor`), конвейер выдаёт
+  // их не через skipped, а через строки ingest-failed.
+  const throttled = new Set()
+  for (const entry of skipKeyTable.matchAll(/(?:'([a-z][a-z-]*)'|([a-z][a-z-]*))\s*:/g)) throttled.add(entry[1] ?? entry[2])
+  for (const reason of throttled) {
     if (produced.has(reason)) continue
     report('skip-key-extra', `панель переводит причину «${reason}», которой нет среди выдаваемых в hook.ts`)
   }
   if (produced.size === 0) report('skip-key', 'не нашёл ни одной причины пропуска в hook.ts — проверка потеряла опору')
+}
+// Причины строк ingest-failed (#75): литерал в вызове `writeFailureRow('<причина>', …)`
+// должен быть переведён таблицей INGEST_FAILURE_KEY — иначе панель покажет сырое значение.
+// (Причины `empty-answer` / `unparseable-output` приходят через переменную и уже покрыты
+// проверкой skipped выше.)
+const failureTable = tableByAnchor('const INGEST_FAILURE_KEY')
+if (failureTable === '') {
+  report('failure-key', 'не нашёл таблицу INGEST_FAILURE_KEY в src/client — проверка потеряла опору')
+} else {
+  const failureMapped = new Set()
+  for (const entry of failureTable.matchAll(/'([a-z][a-z-]*)'\s*:/g)) failureMapped.add(entry[1])
+  for (const call of hookText.matchAll(/writeFailureRow\(\s*'([a-z][a-z-]*)'/g)) {
+    if (failureMapped.has(call[1])) continue
+    report('failure-key', `панель не переводит причину провала «${call[1]}» — строка ingest-failed покажет сырое значение`)
+  }
 }
 
 // Словарь панели (client/locales): ключ, объявленный, но нигде не запрошенный, — тот же
@@ -287,12 +318,13 @@ const TITLES = {
   'internal-field': 'внутреннее имя поля в тексте сообщения',
   'skip-key': 'причина пропуска без перевода в панели',
   'skip-key-extra': 'панель переводит причину, которой конвейер не выдаёт',
+  'failure-key': 'причина провала извлечения без перевода в панели',
   unused: 'объявлен, но пока не запрошен кодом',
   'panel-unused': 'объявлен в словаре панели, но нигде не запрошен',
 }
 // «Пока не запрошен» — это нормальное промежуточное состояние: словарь пишут
 // раньше, чем переписывают вызовы. Провалом считаются только остальные виды расхождений.
-const ORDER = ['missing-en', 'missing-lang', 'extra-lang', 'duplicate', 'dictionary', 'chinese-left', 'placeholders', 'internal-field', 'skip-key', 'skip-key-extra', 'unused', 'panel-unused']
+const ORDER = ['missing-en', 'missing-lang', 'extra-lang', 'duplicate', 'dictionary', 'chinese-left', 'placeholders', 'internal-field', 'skip-key', 'skip-key-extra', 'failure-key', 'unused', 'panel-unused']
 const WARNINGS = new Set(['unused', 'skip-key-extra', 'panel-unused'])
 const critical = problems.filter((problem) => !WARNINGS.has(problem.kind))
 

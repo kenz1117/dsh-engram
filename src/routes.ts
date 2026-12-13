@@ -587,11 +587,14 @@ export interface RouteDeps {
   readonly closeStores: () => Promise<void>
   /**
    * 项目宫殿（工作区）清单与解析：面板「项目」scope 的落点随 GUI 当前工作区切换。
-   * `open(undefined)` = 插件进程目录兜底（旧行为）；未知选择器返回 undefined。
+   * `open(undefined)` = 插件进程目录兜底（旧行为，issue #74 起 `open` 还认路径/标题
+   * 选择器）；未知选择器返回 undefined。`recent` = 最近一个有 cwd 的会话的宫殿
+   * （无则 null）：面板在无显式选择器时给出建议，不再默默展示进程目录。
    */
   readonly projects: {
     list: () => Promise<readonly ProjectPalaceView[]>
     open: (selector: string | undefined) => Promise<{ readonly store: EngramStore; readonly project: ProjectPalaceView } | undefined>
+    recent: () => Promise<ProjectPalaceView | null>
   }
   readonly exportDir: string
   /** 嵌入器承诺（search-test 的语义道）；undefined = 纯关键词。 */
@@ -808,11 +811,17 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             // 项目宫殿清单：面板据此显示当前工作区、并支持手动切换（不建空库）。
             const items = await deps.projects.list()
             const processDefault = items.find(item => item.kind === 'process')
+            // 最近会话的宫殿提示（issue #74）：面板在「没有显式选择器」时可建议它，
+            // 不再默默展示进程目录。旧服务端不下发该字段（版本偏差由客户端容忍）。
+            const recent = deps.projects.recent === undefined ? null : await deps.projects.recent()
             json(res, 200, {
               items,
               processDefault: processDefault === undefined
                 ? null
                 : { dbName: processDefault.dbName, path: processDefault.path, title: processDefault.title },
+              recent: recent === null
+                ? null
+                : { dbName: recent.dbName, path: recent.path, title: recent.title },
             })
             return
           }

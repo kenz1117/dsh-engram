@@ -18,6 +18,8 @@ export const ru: Record<EngramKey, string> = {
   projectUnregistered: 'рабочее пространство не зарегистрировано',
   projectSwitch: 'Источник дворца проекта',
   projectMemories: '{n} воспоминание|{n} воспоминания|{n} воспоминаний',
+  projectFollowAt: 'Следовать активному рабочему пространству · {name}',
+  projectFollowUnresolved: 'Следовать активному рабочему пространству · активная сессия не распознана, показан дворец каталога процесса',
   refresh: 'Обновить',
   language: 'Язык',
   exportMd: 'Экспорт MD',
@@ -473,6 +475,11 @@ export const ru: Record<EngramKey, string> = {
   corridorIndexRooms: 'комнат: {n}',
   skipEmptyAnswer: 'вывод дистилляции пуст (пуст и после повтора)',
   skipAllCandidatesFailed: 'все кандидаты не записались (сохранено для повтора)',
+  // Видимость сбоев извлечения (issue #75)
+  opIngestFailed: 'извлечение не удалось',
+  failReasonCallError: 'сбой вспомогательного вызова',
+  failReasonMaxTokensFloor: 'вывод превышает лимит (и на минимальном куске; кусок пропущен)',
+  logIngestFailed: '{n} с ошибкой',
   // Context replay workbench (0.12.0)
   pageHeaderReplaySubtitle: 'Точные пакеты внедрения, выбранные воспоминания и их происхождение',
   replayFilterLabel: 'Сессия',

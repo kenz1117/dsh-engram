@@ -5,7 +5,13 @@
  */
 
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { FinishReason, GenerateOptions, Message } from '@deepseek-ai/dsh-llm'
+import type {
+  FinishReason,
+  GenerateOptions,
+  LlmResolvedModelInfo,
+  Message,
+  ReasoningEffortId,
+} from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
 import { EngramError } from '../types.ts'
 import { message } from '../i18n/messages.ts'
@@ -84,6 +90,88 @@ export function isMaxTokensError(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === 'LLM_MAX_TOKENS'
 }
 
+/** 一次辅助调用的收尾信息：终止原因与 token 用量（用量缺失时省略对应字段）。 */
+export interface StreamCallInfo {
+  readonly finish: string
+  readonly outputTokens?: number
+  readonly reasoningTokens?: number
+}
+
+/** 「模型是否支持关闭思考」的按上下文缓存：ctx → 路由 key → in-flight/已决查询。 */
+const noReasoningCache = new WeakMap<Context, Map<string, Promise<boolean>>>()
+
+/** 路由缓存 key：provider 与 model 以 \0 分隔，避免拼接歧义。 */
+function noReasoningCacheKey(route: LlmRoute): string {
+  return `${route.provider}\u0000${route.model}`
+}
+
+/**
+ * 查询模型是否声明支持关闭思考（resolveModelInfo 的 reasoning.efforts 含 id 'off'）。
+ * 摄取提取依赖它省下思考 token——思考 token 计入 maxTokens，思考多了答案就被饿死（#75）。
+ * 成功的结论按 ctx + provider/model 缓存（Promise 级，重复调用只 resolve 一次）；
+ * 解析被拒绝（如 provider 尚未注册的瞬时状态）不落缓存，下一个调用重新解析；
+ * 方法缺失或拒绝时本次按不支持处理，调用方自然走默认档位。
+ * @param ctx - 提供 llm 服务的上下文。
+ * @param route - 模型路由。
+ * @returns 是否可安全传入 reasoningEffort: 'off'。
+ */
+export function supportsNoReasoning(ctx: Context, route: LlmRoute): Promise<boolean> {
+  let perCtx = noReasoningCache.get(ctx)
+  if (perCtx === undefined) {
+    perCtx = new Map()
+    noReasoningCache.set(ctx, perCtx)
+  }
+  const cacheMap = perCtx
+  const key = noReasoningCacheKey(route)
+  let pending = cacheMap.get(key)
+  if (pending === undefined) {
+    pending = (async () => {
+      // 运行时防窄：宿主类型可旧可缺，方法缺失/非函数按不支持处理（结构性缺失，可缓存 false）。
+      const llm = ctx.llm as { resolveModelInfo?: (provider: string, model: string) => Promise<LlmResolvedModelInfo> } | undefined
+      if (typeof llm?.resolveModelInfo !== 'function') return false
+      const info = await llm.resolveModelInfo(route.provider, route.model)
+      return info?.reasoning?.efforts.some(effort => effort.id === ('off' as ReasoningEffortId)) ?? false
+    })()
+    // 只缓存成功的解析结论：拒绝（provider 未注册等瞬时状态）立即出缓存，重试才有机会翻案；
+    // 否则一次失败把路由钉死在「不支持关思考」直到重启（#75）。catch 挂钩同时压掉
+    // 未处理 rejection；本次调用方拿到的是 catch(() => false) 的兜底结果。
+    void pending.catch(() => {
+      if (cacheMap.get(key) === pending) cacheMap.delete(key)
+    })
+    cacheMap.set(key, pending)
+  }
+  return pending.catch(() => false)
+}
+
+/** 丢弃某路由的「关闭思考」缓存（当缓存结论被运行时证据推翻时，#75 的降级重试依赖它）。 */
+function dropNoReasoningCache(ctx: Context, route: LlmRoute): void {
+  noReasoningCache.get(ctx)?.delete(noReasoningCacheKey(route))
+}
+
+/**
+ * 判别「推理档位不受支持」错误：adapter 直接抛 LlmError（带 code），或经 finish.failure
+ * 上报（带 failure.code）。两条路都要认出来（#75 的降级重试）。
+ */
+function isUnsupportedEffortError(error: unknown): boolean {
+  const err = error as { code?: unknown; failure?: { code?: unknown } } | null
+  return err?.code === 'UNSUPPORTED_REASONING_EFFORT' || err?.failure?.code === 'UNSUPPORTED_REASONING_EFFORT'
+}
+
+/** 把一次尝试的收尾信息交给调用方；回调异常吞掉，可观测性失败不得改变调用结果（#75）。 */
+function notifyCallInfo(onCallInfo: ((info: StreamCallInfo) => void) | undefined, assembler: BlockAssembler): void {
+  if (onCallInfo === undefined) return
+  const usage = assembler.usage
+  const info: StreamCallInfo = {
+    finish: assembler.finish.kind,
+    ...(usage !== undefined ? { outputTokens: usage.outputTokens, reasoningTokens: usage.reasoningTokens } : {}),
+  }
+  try {
+    onCallInfo(info)
+  } catch {
+    // 静默：回调属于旁路遥测。
+  }
+}
+
 /**
  * 一次辅助 LLM 调用：流式收集文本输出。
  * @param ctx - 提供 llm 服务的上下文。
@@ -95,6 +183,8 @@ export function isMaxTokensError(error: unknown): boolean {
  * @param params.purpose - 用途标记（宿主 purpose 枚举未开放第三方注册，运行时经 cast 传入，
  *   token-meter 归因由 sessionId/provider/model 承载）。
  * @param params.signal - 取消信号。
+ * @param params.onCallInfo - 每次流尝试结束后的旁路回调（成功/失败路径都会触发，含终止原因与
+ *   token 用量；回调异常不影响主流程）。
  * @returns 模型输出全文。
  */
 export async function streamText(
@@ -107,6 +197,7 @@ export async function streamText(
     maxTokens: number
     purpose: string
     signal: AbortSignal
+    onCallInfo?: (info: StreamCallInfo) => void
   },
 ): Promise<string> {
   // 与注入端同工厂构造：v4 producer-owned 前缀 kind（不带退役的 plugin 字段）。
@@ -124,24 +215,57 @@ export async function streamText(
     purpose: params.purpose as NonNullable<GenerateOptions['purpose']>,
     signal: params.signal,
   }
-  const assembler = new BlockAssembler()
-  for await (const chunk of ctx.llm.stream(options)) {
-    assembler.push(chunk)
-  }
-  const text = assembler.blocks()
-    .filter(block => block.type === 'text')
-    .map(block => block.text)
-    .join('')
-  const terminalError = finishError(assembler.finish)
-  if (terminalError !== undefined) {
-    // Русская доработка (A-17): исход `max-tokens` — не приговор. У вызывающего есть шанс
-    // спасти целые записи из начала ответа, поэтому отдаём ему недосказанное вместе с
-    // ошибкой. Для остальных вызывающих ничего не меняется — ошибка по-прежнему бросается.
-    if (assembler.finish.kind === 'max-tokens') {
-      (terminalError as Error & { partialText?: string }).partialText = text
+  // 模型声明支持关闭思考时显式传 'off'：不传则宿主 adapter 默认 high 档，思考 token
+  // 挤占 maxTokens，摄取答案被饿死后整轮静默失败（#75）。
+  const useNoReasoning = await supportsNoReasoning(ctx, params.route)
+  if (useNoReasoning) options.reasoningEffort = 'off' as ReasoningEffortId
+
+  // 单次尝试：流式收集，结束后先交旁路回调（成功与失败路径都恰好一次），再返回中间结果。
+  const runStream = async (opts: GenerateOptions): Promise<{ text: string; finish: FinishReason }> => {
+    const assembler = new BlockAssembler()
+    try {
+      for await (const chunk of ctx.llm.stream(opts)) {
+        assembler.push(chunk)
+      }
+    } catch (error) {
+      notifyCallInfo(params.onCallInfo, assembler)
+      throw error
     }
-    throw terminalError
+    notifyCallInfo(params.onCallInfo, assembler)
+    const text = assembler.blocks()
+      .filter(block => block.type === 'text')
+      .map(block => block.text)
+      .join('')
+    return { text, finish: assembler.finish }
   }
-  if (text.trim() === '') throw new EngramError('LLM_EMPTY_OUTPUT', message('llm.emptyOutput'))
-  return text
+
+  // 终态判定：max-tokens 附带未说完的部分文本（A-17），空文本按既有语义报 LLM_EMPTY_OUTPUT。
+  const finalize = ({ text, finish }: { text: string; finish: FinishReason }): string => {
+    const terminalError = finishError(finish)
+    if (terminalError !== undefined) {
+      // Русская доработка (A-17): исход `max-tokens` — не приговор. У вызывающего есть шанс
+      // спасти целые записи из начала ответа, поэтому отдаём ему недосказанное вместе с
+      // ошибкой. Для остальных вызывающих ничего не меняется — ошибка по-прежнему бросается.
+      if (finish.kind === 'max-tokens') {
+        (terminalError as Error & { partialText?: string }).partialText = text
+      }
+      throw terminalError
+    }
+    if (text.trim() === '') throw new EngramError('LLM_EMPTY_OUTPUT', message('llm.emptyOutput'))
+    return text
+  }
+
+  const runAndFinalize = async (opts: GenerateOptions): Promise<string> => finalize(await runStream(opts))
+
+  try {
+    return await runAndFinalize(options)
+  } catch (error) {
+    // 缓存说支持、运行时却拒收（UNSUPPORTED_REASONING_EFFORT）：证据推翻缓存，丢弃缓存项，
+    // 不带 reasoningEffort 重试一次——宁可慢一次，不可整轮静默失败（#75）。
+    if (!useNoReasoning || !isUnsupportedEffortError(error)) throw error
+    dropNoReasoningCache(ctx, params.route)
+    const fallback: GenerateOptions = { ...options }
+    delete fallback.reasoningEffort
+    return runAndFinalize(fallback)
+  }
 }

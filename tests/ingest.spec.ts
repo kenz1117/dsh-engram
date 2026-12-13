@@ -3,12 +3,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
-  ACTIVITY_THRESHOLD, INGEST_DONE_OP, INGEST_PENDING_OP, activityScore, encodeTurnKey, ensureSessionSummary, ingestFinalTurn,
+  ACTIVITY_THRESHOLD, INGEST_DONE_OP, INGEST_FAILED_OP, INGEST_PENDING_OP, activityScore, encodeTurnKey, ensureSessionSummary, ingestFinalTurn,
   ingestPreviousTurn, ingestWriteRouting, isChitchat, forbidsCapture, lastTurnNumber, lastTurnSlice, markPendingIngest,
-  parseEntityMentions, parseFactMentions, previousTurnSlice, replayPendingIngests, throttleDecision,
+  parseEntityMentions, parseFactMentions, parseIngestCandidates, previousTurnSlice, replayPendingIngests, salvageJsonArrayPrefix, throttleDecision,
   turnSlice, turnSignals, userTexts,
 } from '../src/ingest/hook.ts'
 import type { IngestRequestEventData } from '../src/ingest/hook.ts'
+import { EngramError } from '../src/types.ts'
 import { openEngramStore } from '../src/store/sqlite.ts'
 import type { EngramStore } from '../src/store/interface.ts'
 
@@ -1142,5 +1143,214 @@ describe('userTexts: чей голос считается репликой че�
   it('незнакомый вид события тоже не считается голосом человека', () => {
     // Ошибиться в сторону «спросить» безопаснее, чем назначить дворцу чужой язык.
     expect(userTexts([message('some-new-harness-note', 'Some English note', 1)] as never)).toEqual([])
+  })
+})
+
+describe('salvageJsonArrayPrefix（issue #75 截断输出抢救）', () => {
+  it('完整数组原样解析', () => {
+    expect(salvageJsonArrayPrefix('[{"a":1},{"b":2}]')).toEqual([{ a: 1 }, { b: 2 }])
+  })
+
+  it('截断的第二个元素：完整前缀获救', () => {
+    expect(salvageJsonArrayPrefix('[{"content":"完整的一条","kind":"fact"},{"content":"半截')).toEqual([
+      { content: '完整的一条', kind: 'fact' },
+    ])
+  })
+
+  it('嵌套对象/数组与含括号、转义引号的字符串', () => {
+    expect(salvageJsonArrayPrefix('[{"a":[1,{"b":"]\\"x"}],"c":"[,{\\"d\\":1}"}]')).toEqual([
+      { a: [1, { b: ']"x' }], c: '[,{"d":1}' },
+    ])
+  })
+
+  it('尾逗号：忽略悬挂逗号', () => {
+    expect(salvageJsonArrayPrefix('[1,2,]')).toEqual([1, 2])
+  })
+
+  it('数组元素与字面量', () => {
+    expect(salvageJsonArrayPrefix('[[1,2],[3')).toEqual([[1, 2]])
+    expect(salvageJsonArrayPrefix('[true,null,3,4]')).toEqual([true, null, 3, 4])
+  })
+
+  it('散落括号的散文：一个都解析不了 => undefined', () => {
+    expect(salvageJsonArrayPrefix('前言 [oops { stray ] bracket')).toBeUndefined()
+    expect(salvageJsonArrayPrefix('没有数组结构')).toBeUndefined()
+    expect(salvageJsonArrayPrefix('')).toBeUndefined()
+  })
+
+  it('代码栅栏内截断 JSON：同样抢救', () => {
+    expect(salvageJsonArrayPrefix('```json\n[{"k":"v"},\n```')).toEqual([{ k: 'v' }])
+  })
+
+  it('parseIngestCandidates：整段优先，失败走抢救', () => {
+    expect(parseIngestCandidates(VALID_LLM_OUTPUT)).toHaveLength(2)
+    expect(parseIngestCandidates('x [ {"a":1} y')).toEqual([{ a: 1 }])
+    expect(parseIngestCandidates('完全无结构')).toBeUndefined()
+    expect(parseIngestCandidates('[]')).toEqual([])
+  })
+})
+
+describe('摄取失败可见性（issue #75 失败行）', () => {
+  /** 读取 ingest-failed 行的 detail JSON。 */
+  const failedRows = async (): Promise<Record<string, unknown>[]> =>
+    (await store.listAuditDetails(INGEST_FAILED_OP)).map(detail => JSON.parse(detail) as Record<string, unknown>)
+
+  it('call 抛 LLM_EMPTY_OUTPUT 两次：按空答案处理，恰好两次调用，一条 empty-answer 失败行', async () => {
+    let calls = 0
+    const outcome = await ingestPreviousTurn(baseDeps({
+      call: async () => {
+        calls += 1
+        throw new EngramError('LLM_EMPTY_OUTPUT', '辅助调用返回空输出')
+      },
+    }))
+    expect(outcome.skipped).toBe('empty-answer')
+    expect(calls).toBe(2)
+    const rows = await failedRows()
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ turn: 1, reason: 'empty-answer' })
+  })
+
+  it('适配器对「零内容块却正常结束」抛的 EMPTY_RESPONSE 同样按空答案处理', async () => {
+    let calls = 0
+    const outcome = await ingestPreviousTurn(baseDeps({
+      call: async () => {
+        calls += 1
+        // 宿主 LlmError 的形状：Error 子类 + 字符串 code（不是 EngramError）。
+        throw Object.assign(new Error('DeepSeek Messages returned no content'), { code: 'EMPTY_RESPONSE' })
+      },
+    }))
+    expect(outcome.skipped).toBe('empty-answer')
+    expect(calls).toBe(2)
+    expect(await failedRows()).toHaveLength(1)
+  })
+
+  it('call 先抛空输出、再给有效 JSON：成功且零失败行（死代码复活回归）', async () => {
+    let calls = 0
+    const outcome = await ingestPreviousTurn(baseDeps({
+      call: async () => {
+        calls += 1
+        if (calls === 1) throw new EngramError('LLM_EMPTY_OUTPUT', '辅助调用返回空输出')
+        return VALID_LLM_OUTPUT
+      },
+    }))
+    expect(outcome.skipped).toBeNull()
+    expect(outcome.written).toBe(2)
+    expect(calls).toBe(2)
+    expect(await failedRows()).toHaveLength(0)
+  })
+
+  it('截断的数组输出：抢救出完整前缀候选，照常写 done 键、零失败行', async () => {
+    const outcome = await ingestPreviousTurn(baseDeps({
+      call: async () => '[{"content":"完整的一条","kind":"fact"},{"content":"半截',
+    }))
+    expect(outcome.skipped).toBeNull()
+    expect(outcome.candidates).toBe(1)
+    expect(outcome.written).toBe(1)
+    expect(await store.hasAudit(INGEST_DONE_OP, encodeTurnKey('sess-ingest-1', 1))).toBe(true)
+    expect(await failedRows()).toHaveLength(0)
+    expect((await store.topActive('user', 10)).some(record => record.content === '完整的一条')).toBe(true)
+  })
+
+  it('不可解析输出：unparseable-output 失败行携带输出片段与调用收尾信息', async () => {
+    const outcome = await ingestPreviousTurn(baseDeps({
+      call: async (params) => {
+        params.onCallInfo?.({ finish: 'stop', outputTokens: 123, reasoningTokens: 45 })
+        return '模型开始自由发挥，完全没有 JSON。'
+      },
+    }))
+    expect(outcome.skipped).toBe('unparseable-output')
+    const rows = await failedRows()
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({
+      turn: 1,
+      reason: 'unparseable-output',
+      finish: 'stop',
+      outputTokens: 123,
+      reasoningTokens: 45,
+    })
+    expect(String(rows[0]!.output)).toContain('自由发挥')
+  })
+
+  it('call 抛普通错误：call-error 失败行且错误原样上抛', async () => {
+    const result = await ingestPreviousTurn(baseDeps({
+      call: async () => { throw new Error('provider exploded (ECONNRESET)') },
+    })).then(value => value, (error: unknown) => error)
+    expect(result).toBeInstanceOf(Error)
+    expect((result as Error).message).toContain('ECONNRESET')
+    const rows = await failedRows()
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ turn: 1, reason: 'call-error', error: 'provider exploded (ECONNRESET)' })
+  })
+
+  it('全败回合：all-candidates-failed 失败行带候选数', async () => {
+    const broken = {
+      model: 'broken-test',
+      embed: async (): Promise<Float32Array[]> => { throw new Error('embedder down for the whole turn') },
+      close: async () => undefined,
+    }
+    const outcome = await ingestPreviousTurn(baseDeps({
+      embedder: Promise.resolve(broken),
+      call: async () => JSON.stringify([{ content: '全败回合的候选甲', kind: 'fact' }]),
+    }))
+    expect(outcome.skipped).toBe('all-candidates-failed')
+    const rows = await failedRows()
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ turn: 1, reason: 'all-candidates-failed', candidates: 1 })
+  })
+
+  it('切到最小块仍超限：max-tokens-floor 失败行记放弃块数，轮次照常 done', async () => {
+    // 100 字符文本：首切两半各 ~50 字符 < EXTRACT_MIN_CHUNK(80)，两块都放弃。
+    const maxTokensError = (): Error => {
+      const error = new Error('输出超预算')
+      ;(error as Error & { code?: string }).code = 'LLM_MAX_TOKENS'
+      return error
+    }
+    let calls = 0
+    const outcome = await ingestPreviousTurn(baseDeps({
+      events: [
+        turnStart(1),
+        userMsg(`长文本。${'内容'.repeat(74)}`, 3),
+        toolCall('c1', 'fs_read', 4),
+        toolResult('c1', 5),
+        toolCall('c2', 'web_search', 6),
+        toolResult('c2', 7),
+        assistantMsg('助手的完整回答', 8),
+        routeHeader(9),
+        turnStart(2),
+        userMsg('现在的问题', 200),
+      ],
+      call: async () => {
+        calls += 1
+        throw maxTokensError()
+      },
+    }))
+    expect(outcome.skipped).toBeNull()
+    expect(outcome.candidates).toBe(0)
+    expect(calls).toBe(3)
+    expect(await store.hasAudit(INGEST_DONE_OP, encodeTurnKey('sess-ingest-1', 1))).toBe(true)
+    const rows = await failedRows()
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ turn: 1, reason: 'max-tokens-floor', abandoned: 2 })
+  })
+
+  it('成功与确定性跳过不落失败行', async () => {
+    await ingestPreviousTurn(baseDeps())
+    expect(await failedRows()).toHaveLength(0)
+    // 低活动轮（节流确定性跳过）：同样零失败行。
+    await ingestPreviousTurn(baseDeps({
+      events: [turnStart(1), userMsg('好的', 2), turnStart(2), userMsg('现在的问题', 200)],
+    }))
+    expect(await failedRows()).toHaveLength(0)
+  })
+
+  it('signal 已中止：不落失败行（错误照旧上抛）', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    const result = await ingestPreviousTurn(baseDeps({
+      signal: controller.signal,
+      call: async () => { throw new Error('late error after abort') },
+    })).then(value => value, (error: unknown) => error)
+    expect(result).toBeInstanceOf(Error)
+    expect(await failedRows()).toHaveLength(0)
   })
 })

@@ -8,6 +8,28 @@
 
 > **v0.x 阶段的版本约定**：`0.MINOR.PATCH` 里的 `MINOR` 是**功能批次**而不是稳定性刻度——0.7.x 整批是「记忆宫殿信息架构」，0.8.x 整批是「面板重构」，0.9.x 整批是「稳定性与可审计」，0.10.x 整批是「多语言与数据驱动」。同一批次内的 `PATCH` 位通常是修复与加固。
 
+## [0.13.20] - 2026-12-13
+
+### Fixed
+
+- **摄取静默失败的三个根因一并修掉（#75）**：`ingest-request` 一条条堆积、`ingest-done` 一条没有，运维页只有一串「发掘请求」看不出任何异常（报告人 80 轮全败，靠外部 token 用量才反推出来）。维护者本机同样中招：11-29 起 15 条请求、0 条完成（同为 deepseek-flash）。
+  - **根因 1 · 辅助调用一直带高强度思考跑**：DSH 的 DeepSeek 适配器在调用方不传 `reasoningEffort` 时默认 `high`，而思考 token 计入 `maxTokens`——engram 的辅助调用（提取 / 摘要 / 蒸馏 / 巩固 / 词典填充）从没传过，提取记忆这种不需要思考的调用一直在思考。用真实适配器 + 回环 mock 抓到的改动前请求体：`{"max_tokens":4000,"thinking":{"type":"enabled"},"output_config":{"effort":"high"}}`。现在模型声明支持关闭推理时（`resolveModelInfo` 的 `reasoning.efforts` 含 `off`），所有辅助调用显式请求 `off`；结论按 ctx + 路由缓存（解析被拒不缓存，避免 provider 晚注册把路由钉死），运行时若回 `UNSUPPORTED_REASONING_EFFORT` 则丢弃缓存、不带档位重试一次。
+  - **根因 2 · 空答案重试是死代码**：#6 修复加的「空答案重试一次」要求调用返回空串，但 `streamText` 遇空输出抛 `LLM_EMPTY_OUTPUT`，重试分支在生产里永远跑不到（单测的假 `call` 返回 `''`，所以一直是绿的）。现在 `LLM_EMPTY_OUTPUT` 与适配器的 `EMPTY_RESPONSE`（零内容块正常结束）都按空答案处理：重试一次，仍空才记 `empty-answer`。
+  - **根因 3 · 失败零留痕**：解析失败分支不写 done / skip / pending，也不进任何日志。新增 op_log 失败行 `ingest-failed`（不驱动重试，只做可观测性），覆盖五类：`unparseable-output` / `empty-answer`（带输出片段、结束原因、输出与推理 token 用量）、`call-error`（带错误码与消息）、`all-candidates-failed`、`max-tokens-floor`（切到最小块仍超限被放弃的块数——此前完全无声）。面板运维页显示为「发掘失败」，摄取瓦片旁注「其中 N 次失败」，遥测新增 `counts.ingestFailures`（不计入活动热力日历）。
+  - **回填熔断**：连续 5 轮提取失败即中止整次回填，回填页与 `engram_ingest_history` 的结果都给出原因与下一步建议——报告人那次 80 轮全败，现在会在第 5 轮停下，不再逐轮空付辅助调用。
+  - **输出截断抢救**：整段 JSON 解析失败时，从数组前缀抢救已写完的完整记录（`salvageJsonArrayPrefix`：跟踪字符串与括号深度，逐个元素解析），此前整轮判失败。
+  - **本批未做**：没有给 `INGEST_MAX_TOKENS` 加配置项——关掉推理后 4000 对提取绰绰有余（一条记录约 60–70 token，单轮最多 5 条）。
+  - **验证**：① 单测——新增 `tests/llm-client.spec.ts`（17 例，用宿主真实的 `BlockAssembler` 驱动 `streamText`：请求 / 不请求 `off` 的各种情形、解析被拒不缓存、同路由只解析一次、拒收后降级重试、终态语义、`onCallInfo`）；`tests/ingest.spec.ts` +18（抢救扫描器、空答案的两种形态、截断数组端到端、五类失败行、成功 / 确定性跳过 / 中止不落行）；`tests/history.spec.ts` +5（熔断、清零、中止不受影响）；遥测与组合测试各 +1。② **真实适配器抓包**——本机 deepseek-harness 构建产物的 DeepSeek 适配器（Messages 协议）+ 回环 mock：对照组（不传档位的裸调用）请求体 `{"max_tokens":4000,"thinking":{"type":"enabled"},"output_config":{"effort":"high"}}`，直接超限；经插件 `streamText` 的请求体 `{"max_tokens":4000,"thinking":{"type":"disabled"}}`，正常拿到答案。装置是一次性的，没有进仓库。③ 字典门禁 `scripts/check-messages.mjs` 随翻译表拆分重新锚定，并新增 `failure-key` 检查（`writeFailureRow` 的原因字面量必须有翻译）；变异测试：删掉任一翻译，门禁即红。
+  - **未验证**：Windows + `deepseek-account` 的真实环境。报告人那 40 次「恰好 4000 输出 token 却没触发对半切块」的调用本机复现不了——切块要等到 `max_tokens` 结束原因才会启动，80 次请求对 79 次调用说明走的不是这条路，更像是模型正常结束但正文为空或不可解析。新版失败行会带结束原因与 token 用量，升级后再出现即可直接定位。
+
+- **总览页「项目」作用域默认落到空的进程目录宫殿（#74）**：作用域切到「项目」、来源是「跟随当前工作区」，却显示 0 条——像记忆全丢了，其实工作区宫殿里有数据。
+  - **根因**：面板判定「当前工作区」只靠宿主的两个信号（主视图持有的会话 / `current`），而记忆面板自己就占着主列，宿主在这个状态下把两个信号都清掉（0.2.2-rc.5 侧栏代码：`panelActive ? void 0 : <主视图持有行>`）。「跟随」基本永远判定不出来，选择器为空，服务端按约定退到进程目录库——#18 当年的修补（改看主视图持有）正是在这个场景下失效的。
+  - **修法**：从插件装载起就记住主视图最后展示的会话（`createCurrentSessionMemory`，只覆盖不清空）；判定链四级——主视图持有 → `current` → 记住的会话（已从清单消失则跳过）→ 最近活动的真实会话（跳过空白与子代理会话）——再对不上退服务端新给的 `recent`（最近会话 cwd 的宫殿）。下拉里的「跟随当前工作区」写明实际在看的宫殿，判定不出时直说，不再让人以为在看工作区的库。
+  - **API**：`GET /api/engram/workspaces` 新增 `recent`（最近一个有 cwd 的会话对应的宫殿，没有则 null）；`?project=` 与 POST body 的 `project` 除 dbName 外也接受宫殿路径（大小写与分隔符不敏感）和不重名的标题（重名一律 404，不猜）。
+  - **没动的**：不带选择器的调用仍落进程目录库——这是 #56 修复时定下的契约（`tests/composition.spec.ts` 钉着「不带选择器的治理写操作必须落同一个默认库」），改它会让既有调用方悄悄换库。
+  - **验证**：`tests/follow.spec.ts` 21 例（四级解析逐级、记住的会话已删除则跳过、路径归一、会话 → 宫殿匹配、会话记忆的装载即记 / 线索清空时保持 / 服务晚挂载重试 / 退订）；`tests/composition.spec.ts` +1（按路径与唯一标题开库、重名 404、`recent` 字段）；布局门禁全绿。
+  - **未验证**：真机界面——本仓库不装 react 运行时，组件挂不进测试，界面改动只有纯函数单测与布局门禁兜底。
+
 ## [0.13.19] - 2026-12-08
 
 ### Added

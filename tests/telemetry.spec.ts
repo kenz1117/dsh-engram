@@ -81,4 +81,13 @@ describe('本地遥测 aggregateTelemetry', () => {
     expect(snapshot.embeds?.lastError).toBe('Session already started')
     expect(snapshot.embeds?.lastFailureAtMs).toBeGreaterThan(0)
   })
+
+  it('ingest-failed 行计入 ingestFailures，但不进活动热力日历（issue #75）', async () => {
+    await user.audit('ingest-failed', 'sess-1', JSON.stringify({ turn: 1, reason: 'empty-answer' }))
+    const snapshot = await aggregateTelemetry(async scope => scope === 'user' ? user : user, 7, 'user')
+    expect(snapshot.counts.ingestFailures).toBe(1)
+    // 失败不是活动：热力日历（writeOps 列表）不得把失败行算进去。
+    const dailyTotal = (snapshot.dailyWrites ?? []).reduce((sum, day) => sum + day.count, 0)
+    expect(dailyTotal).toBe(0)
+  })
 })

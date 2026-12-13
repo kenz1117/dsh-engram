@@ -18,6 +18,8 @@ export interface TelemetrySnapshot {
     readonly forgets: number
     readonly ingestRequests: number
     readonly ingestDones: number
+    /** 摄取失败行计数（issue #75 失败可见性）。 */
+    readonly ingestFailures: number
     readonly distillRequests: number
     readonly consolidations: number
     readonly reviewAnswers: number
@@ -123,6 +125,8 @@ const OP_KEY: Record<string, EngramKey> = {
   superseded: 'opSuperseded',
   'ingest-request': 'opIngestRequest',
   'ingest-done': 'opIngestDone',
+  // 摄取失败行（issue #75 失败可见性）：进了活动日志，就要能翻成人话。
+  'ingest-failed': 'opIngestFailed',
   'outcome-report': 'opOutcomeReport',
   assess: 'opAssess',
   consolidation: 'opConsolidation',
@@ -151,6 +155,22 @@ const DETAIL_KEY: Record<string, EngramKey> = {
 export function opLabel(t: T, op: string): string {
   const key = OP_KEY[op]
   return key === undefined ? op : t(key)
+}
+
+/** 摄取失败行的 reason → 词典键（#75）。skip* 三键与回填跳过面板共用；call-error /
+    max-tokens-floor 是摄取管线特有。单一映射：活动日志与回填卡片两侧不会漂移。 */
+const INGEST_FAILURE_KEY: Record<string, EngramKey> = {
+  'unparseable-output': 'skipUnparsable',
+  'empty-answer': 'skipEmptyAnswer',
+  'all-candidates-failed': 'skipAllCandidatesFailed',
+  'call-error': 'failReasonCallError',
+  'max-tokens-floor': 'failReasonMaxTokensFloor',
+}
+
+/** 摄取失败原因 → 本地化标签（未知原因回退原文）。 */
+export function ingestFailureLabel(t: T, reason: string): string {
+  const key = INGEST_FAILURE_KEY[reason]
+  return key === undefined ? reason : t(key)
 }
 
 /** 操作日志 detail 的本地化：write/update/superseded 的小对象转中文键值；摄取/蒸馏请求的完整 JSON 保持原样（审计诚实性优先）。 */
@@ -269,6 +289,15 @@ export function activityDetail(t: T, detail: string | null): string {
       const mode = typeof parsed.mode === 'string' ? ` · ${parsed.mode}` : ''
       return `${t('round', { n: parsed.round })}${mode} · ${parsed.userText.slice(0, 48)}`
     }
+    // 摄取失败行（#75）：轮次 + 原因标签 + 片段（提取失败带原始输出，调用出错带错误消息），一眼看出败在哪。
+    if (typeof parsed.turn === 'number' && typeof parsed.reason === 'string') {
+      const snippet = typeof parsed.output === 'string' && parsed.output !== ''
+        ? parsed.output
+        : typeof parsed.error === 'string' ? parsed.error : ''
+      const shown = snippet !== '' ? ` · ${snippet.slice(0, 48)}` : ''
+      const abandoned = typeof parsed.abandoned === 'number' ? ` · ${parsed.abandoned}` : ''
+      return `${t('round', { n: parsed.turn })} · ${ingestFailureLabel(t, parsed.reason)}${abandoned}${shown}`
+    }
     if (typeof parsed.query === 'string' && Array.isArray(parsed.queries)) {
       return `${t('benchRewrite', { n: parsed.queries.length })} · ${parsed.query.slice(0, 36)}`
     }
@@ -305,7 +334,7 @@ export type LogFilter = 'all' | 'write' | 'ingest' | 'retrieve' | 'organize'
 export const LOG_GROUPS: Readonly<Record<LogFilter, readonly string[] | null>> = {
   all: null,
   write: ['write', 'update', 'forget', 'restore', 'decay', 'superseded', 'outcome-report'],
-  ingest: ['ingest-request', 'ingest-done'],
+  ingest: ['ingest-request', 'ingest-done', 'ingest-failed'],
   retrieve: ['search-rewrite-request', 'compress-request', 'assess'],
   organize: ['distill-request', 'consolidation', 'slot-assign', 'slot-backfill', 'room-open', 'review-answer', 'profile-edit'],
 }
