@@ -19,6 +19,8 @@ export interface TelemetrySnapshot {
   readonly counts: {
     readonly ingestRequests: number
     readonly ingestDones: number
+    /** 摄取失败行计数（issue #75 失败可见性）：ingest-failed 行跨 scope 求和；不计入热力日历（失败不是活动）。 */
+    readonly ingestFailures: number
     readonly searches: number
     readonly writes: number
     readonly updates: number
@@ -98,7 +100,7 @@ export async function aggregateTelemetry(
     ? [scopeFilter]
     : ['user', 'project', 'shared']
   const countsAgg = {
-    ingestRequests: 0, ingestDones: 0, searches: 0, writes: 0, updates: 0,
+    ingestRequests: 0, ingestDones: 0, ingestFailures: 0, searches: 0, writes: 0, updates: 0,
     forgets: 0, restores: 0, distillRequests: 0, compressRequests: 0,
     searchRewrites: 0, searchExposures: 0, consumptions: 0, consolidations: 0, reviewAnswers: 0,
   }
@@ -117,6 +119,7 @@ export async function aggregateTelemetry(
       ])
       countsAgg.ingestRequests += counts['ingest-request'] ?? 0
       countsAgg.ingestDones += counts['ingest-done'] ?? 0
+      countsAgg.ingestFailures += counts['ingest-failed'] ?? 0
       countsAgg.searches += counts['search-rewrite-request'] ?? 0
       countsAgg.writes += counts.write ?? 0
       countsAgg.updates += counts.update ?? 0

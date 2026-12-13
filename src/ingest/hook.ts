@@ -8,7 +8,7 @@
  * @module @kenz1117/dsh-engram/ingest/hook
  */
 
-import type { LlmRoute, SessionEventLike } from '../llm/client.ts'
+import type { LlmRoute, SessionEventLike, StreamCallInfo } from '../llm/client.ts'
 import { isMaxTokensError, parseJsonArray, routeFromEvents } from '../llm/client.ts'
 import { message } from '../i18n/messages.ts'
 import { chitchatPatterns, noCapturePatterns } from '../i18n/patterns.ts'
@@ -54,10 +54,13 @@ class ExtractFailure extends Error {
  * 块放弃（贡献 0 条候选），其余块照常提取，整轮照常收口为 done 而非永久 pending。
  * 语义边界：只有 max-tokens 触发切块；解析失败（ExtractFailure）与瞬时错误原样上抛，
  * 轮次保持「可重试」状态，与旧行为一致。
+ * @param onAbandoned - 切到最小粒度仍超限而被放弃的块计数回调（#75：静默丢弃要可见，
+ *   调用方据此落一条 max-tokens-floor 失败行）。
  */
 async function extractChunked(
   callOnce: (texts: readonly string[]) => Promise<unknown[]>,
   texts: readonly string[],
+  onAbandoned?: () => void,
 ): Promise<unknown[]> {
   try {
     return await callOnce(texts)
@@ -65,12 +68,15 @@ async function extractChunked(
     if (!isMaxTokensError(error)) throw error
     if (texts.length > 1) {
       const mid = Math.ceil(texts.length / 2)
-      const first = await extractChunked(callOnce, texts.slice(0, mid))
-      const second = await extractChunked(callOnce, texts.slice(mid))
+      const first = await extractChunked(callOnce, texts.slice(0, mid), onAbandoned)
+      const second = await extractChunked(callOnce, texts.slice(mid), onAbandoned)
       return [...first, ...second]
     }
     const text = texts[0] ?? ''
-    if (text.length < EXTRACT_MIN_CHUNK) return []
+    if (text.length < EXTRACT_MIN_CHUNK) {
+      onAbandoned?.()
+      return []
+    }
     // 对半切：优先在离中点最近的换行处断开，取不到换行则硬切中点。
     const half = Math.floor(text.length / 2)
     const before = text.lastIndexOf('\n', half)
@@ -81,8 +87,8 @@ async function extractChunked(
       : positions.reduce((best, position) => (Math.abs(position - half) < Math.abs(best - half) ? position : best))
     // 两半各自独立调用——若两半重新合入同一请求，请求体几乎不比原文小，真实模型下
     // 会再次超限、空烧一轮。
-    const first = await extractChunked(callOnce, [text.slice(0, cut)])
-    const second = await extractChunked(callOnce, [text.slice(cut + 1)])
+    const first = await extractChunked(callOnce, [text.slice(0, cut)], onAbandoned)
+    const second = await extractChunked(callOnce, [text.slice(cut + 1)], onAbandoned)
     return [...first, ...second]
   }
 }
@@ -91,6 +97,99 @@ async function extractChunked(
 export const INGEST_DONE_OP = 'ingest-done'
 /** op_log pending 键 op：disposed 末轮摄取失败/超时，待下次会话重放补做。 */
 export const INGEST_PENDING_OP = 'ingest-pending'
+/**
+ * op_log 失败行 op：一次摄取在辅助 LLM/管线上真实失败的可观测性记录（issue #75）。
+ * 与 pending 不同——失败行不驱动任何重试，只让失败在面板与遥测里可见；
+ * 决定重试语义的仍是 pending/done/skip 三键。
+ */
+export const INGEST_FAILED_OP = 'ingest-failed'
+
+/**
+ * 从截断/损坏的模型输出里抢救出完整的前缀元素（#75）。
+ * 适用于：输出被 max-tokens 截断、最后一个元素写了一半、尾部多了逗号或杂讯。
+ * 与 parseJsonArray 同样的栅栏规则：有 Markdown 代码栅栏用栅栏内容，否则用全文。
+ * 从首个 `[` 起逐字符扫描，跟踪字符串状态（含反斜杠转义）与括号深度；
+ * 每个完整到顶层边界的元素（对象/数组按括号配对，字面量以 `,` 或收口的 `]` 结束）
+ * 单独 JSON.parse，能解析的按序收集。扫描到与 `[` 配对的 `]` 或文本末尾即止。
+ * @param text - 模型原始输出。
+ * @returns 抢救出的元素；一个都解析不了返回 undefined。
+ */
+export function salvageJsonArrayPrefix(text: string): unknown[] | undefined {
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/.exec(text)
+  const candidate = (fenced?.[1] ?? text).trim()
+  const start = candidate.indexOf('[')
+  if (start < 0) return undefined
+  const elements: unknown[] = []
+  // 起点即在外层数组内：depth 1 是顶层元素的容纳层，元素本体把 depth 推到 2+。
+  let depth = 1
+  let elementStart = -1
+  let inString = false
+  let escaped = false
+  /** 解析一个候选元素片段；解析失败静默跳过（抢救只留活口）。 */
+  const tryPush = (slice: string): void => {
+    try {
+      elements.push(JSON.parse(slice))
+    } catch {
+      // 截断/损坏的元素丢弃，不影响已解析的前缀。
+    }
+  }
+  for (let i = start + 1; i < candidate.length; i++) {
+    const ch = candidate.charAt(i)
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      if (elementStart < 0) elementStart = i
+      continue
+    }
+    if (ch === '[' || ch === '{') {
+      if (elementStart < 0) elementStart = i
+      depth += 1
+      continue
+    }
+    if (ch === ']' || ch === '}') {
+      if (depth === 1) {
+        // 顶层边界：`]` 收口外层数组（收口前在途的字面量一并收割）；`}` 属杂讯，停扫。
+        if (elementStart >= 0) tryPush(candidate.slice(elementStart, i))
+        if (ch === ']') return elements.length > 0 ? elements : undefined
+        break
+      }
+      depth -= 1
+      if (depth === 1 && elementStart >= 0) {
+        tryPush(candidate.slice(elementStart, i + 1))
+        elementStart = -1
+      }
+      continue
+    }
+    if (ch === ',' && depth === 1) {
+      // 顶层逗号结束一个字面量元素；尾逗号（无在途元素）直接略过。
+      // 深层逗号（对象/数组内部）不是元素边界，落到底部按普通字符消费。
+      if (elementStart >= 0) {
+        tryPush(candidate.slice(elementStart, i))
+        elementStart = -1
+      }
+      continue
+    }
+    if (/\s/.test(ch)) continue
+    if (elementStart < 0) elementStart = i
+  }
+  return elements.length > 0 ? elements : undefined
+}
+
+/**
+ * 摄取候选解析入口：整段 JSON 优先（parseJsonArray），失败再抢救完整前缀（#75——
+ * 截断输出里已写完的候选不该陪葬）。
+ * @param raw - 模型原始输出。
+ * @returns 候选数组；连前缀都救不回时返回 undefined。
+ */
+export function parseIngestCandidates(raw: string): unknown[] | undefined {
+  return parseJsonArray(raw) ?? salvageJsonArrayPrefix(raw)
+}
+
 /**
  * op_log 跳过标记 op：该 (sessionId, turn) 被确定性的前置检查跳过（节流/无正文/无路由）。
  * 不记它，估算与重跑就永远把这些轮当待处理（issue #40：回填的「待处理」降不到零）。
@@ -243,7 +342,7 @@ export interface IngestDeps {
   /** 显式路由覆盖（Config provider+model 成对）；缺省从日志解析。 */
   readonly routeOverride: LlmRoute | undefined
   /** 辅助 LLM 调用（由 index.ts 用 ctx.llm.stream 构造）。 */
-  readonly call: (params: { route: LlmRoute; system: string; userText: string; maxTokens: number; purpose: string; signal: AbortSignal }) => Promise<string>
+  readonly call: (params: { route: LlmRoute; system: string; userText: string; maxTokens: number; purpose: string; signal: AbortSignal; onCallInfo?: (info: StreamCallInfo) => void }) => Promise<string>
   /** 辅助调用请求记入会话日志（model-visible ⟺ logged）。 */
   readonly logRequest: (data: IngestRequestEventData) => void
   /** 取消信号（跟随请求）。 */
@@ -577,6 +676,29 @@ export async function ingestPreviousTurn(deps: IngestDeps): Promise<IngestOutcom
   const recallNote = hasRecallToolCalls(scoped)
     ? message('llm.ingestRecallNote')
     : ''
+  // 失败行旁路（#75）：辅助调用/提取的真实失败落一条 ingest-failed 行，失败才会在
+  // 面板与遥测里可见（此前 ingest-request 堆积、零失败痕迹）。铁律：绝不改变摄取
+  // 本身的结果——中止不记、审计连接现用现解析（drain 关库后重开仍可用）、任何异常吞掉。
+  const writeFailureRow = async (reason: string, extra: Record<string, unknown> = {}): Promise<void> => {
+    if (deps.signal.aborted) return
+    try {
+      const auditTarget = deps.openAuditStore === undefined ? store : await deps.openAuditStore()
+      await auditTarget.audit(INGEST_FAILED_OP, deps.sessionId, JSON.stringify({ turn: round, reason, ...extra }))
+    } catch {
+      // 可观测性失败不升级。
+    }
+  }
+  // deps.call 抛错时的失败行附加字段：错误码 + 消息片段，事后排查不必回放日志。
+  const callErrorExtra = (error: unknown): Record<string, unknown> => {
+    const code = (error as { code?: unknown } | null)?.code
+    const text = error instanceof Error ? error.message : String(error)
+    return {
+      ...(typeof code === 'string' && code !== '' ? { code } : {}),
+      error: text.slice(0, 200),
+    }
+  }
+  // 最近一次辅助调用的收尾信息（终止原因 + token 用量），提取失败时随失败行落库。
+  let lastCallInfo: StreamCallInfo | undefined
   // 单块提取调用：每次真实调用先 logRequest（model-visible ⟺ logged）。空答案（推理预算
   // 耗在思考上）重试一次——旧实现的重试调用漏记 logRequest，一并补上。解析失败抛
   // ExtractFailure，由 extractChunked 的调用方按 reason 分类报告。
@@ -590,25 +712,58 @@ export async function ingestPreviousTurn(deps: IngestDeps): Promise<IngestOutcom
       maxTokens: INGEST_MAX_TOKENS,
       purpose: 'engram-ingest',
       signal: deps.signal,
+      onCallInfo: (info: StreamCallInfo) => { lastCallInfo = info },
     }
-    let raw = await deps.call(args)
-    let parsed = parseJsonArray(raw)
+    // LLM_EMPTY_OUTPUT 按 '' 处理（#75）：streamText 把空文本转成异常后，旧的空串判据
+    // 在生产里永远摸不到，「空答案重试一次」成了死代码。测试的假 call 返回 '' 才蒙混过关。
+    const invoke = async (): Promise<string> => {
+      try {
+        return await deps.call(args)
+      } catch (error) {
+        // 空答案有两种形态：streamText 的 LLM_EMPTY_OUTPUT，以及适配器对「零内容块却正常结束」
+        // 抛的 EMPTY_RESPONSE（宿主 LlmError）——都按空串交给下面的重试分支。
+        const code = (error as { code?: unknown } | null)?.code
+        if (code === 'LLM_EMPTY_OUTPUT' || code === 'EMPTY_RESPONSE') return ''
+        // max-tokens 是切块重试的控制流信号（extractChunked 消费它，永不外溢）：
+        // 记 call-error 行只会把一次正常切块污染成三次「失败」；真失败由
+        // unparseable-output / empty-answer / max-tokens-floor 行覆盖。
+        if (isMaxTokensError(error)) throw error
+        await writeFailureRow('call-error', callErrorExtra(error))
+        throw error
+      }
+    }
+    let raw = await invoke()
+    let parsed = parseIngestCandidates(raw)
     if (parsed === undefined && raw.trim() === '') {
       deps.logRequest({ route, round, userText, maxTokens: INGEST_MAX_TOKENS, mode: deps.mode })
-      raw = await deps.call(args)
-      parsed = parseJsonArray(raw)
+      raw = await invoke()
+      parsed = parseIngestCandidates(raw)
     }
     if (parsed === undefined) throw new ExtractFailure(raw)
     return parsed
   }
   let parsed: unknown[]
+  // 切到最小块仍超限而被放弃的块数（#75：原本完全静默）。
+  let abandonedChunks = 0
   try {
-    parsed = await extractChunked(callExtract, cleaned)
+    parsed = await extractChunked(callExtract, cleaned, () => { abandonedChunks += 1 })
   } catch (error) {
     if (!(error instanceof ExtractFailure)) throw error
     // 失败原因细分：空答案（重试后仍空）与不可解析分开记，事后排查不必回放请求。
-    return { scannedEvents: slice.length, candidates: 0, written: 0, merged: 0, deferred: 0, dropped: 0, skipped: error.raw.trim() === '' ? 'empty-answer' : 'unparseable-output' }
+    const reason = error.raw.trim() === '' ? 'empty-answer' : 'unparseable-output'
+    await writeFailureRow(reason, {
+      output: error.raw.slice(0, 400),
+      ...(lastCallInfo === undefined ? {} : {
+        finish: lastCallInfo.finish,
+        ...(lastCallInfo.outputTokens === undefined ? {} : { outputTokens: lastCallInfo.outputTokens }),
+        ...(lastCallInfo.reasoningTokens === undefined ? {} : { reasoningTokens: lastCallInfo.reasoningTokens }),
+      }),
+    })
+    return { scannedEvents: slice.length, candidates: 0, written: 0, merged: 0, deferred: 0, dropped: 0, skipped: reason }
   }
+  // 放弃块可见化（#75）：落一条失败行，轮次照常收口 done——被放弃的块按贡献 0 条候选
+  // 处理，语义不变，只是不再无声。
+  if (abandonedChunks > 0) await writeFailureRow('max-tokens-floor', { abandoned: abandonedChunks })
 
   const embedder = await deps.embedder
   // Поставщик судьи спрашивается в момент операции, а не при сборке плагина: панель
@@ -719,6 +874,7 @@ export async function ingestPreviousTurn(deps: IngestDeps): Promise<IngestOutcom
   // 就永久丢了。此时不写 done 键、以 skipped 报告，重放侧保留 pending 下个会话再试。
   // 判定用 failedDrops（异常落榜）而不是 dropped（含空内容等确定性淘汰——那种重放也不会成功）。
   if (failedDrops > 0 && written === 0 && merged === 0 && deferred === 0) {
+    await writeFailureRow('all-candidates-failed', { candidates: parsed.length })
     return { scannedEvents: slice.length, candidates: parsed.length, written, merged, deferred, dropped, skipped: 'all-candidates-failed' }
   }
   // done 键落库前重新解析审计连接（#70 实测补丁）：清理器 drain 超时关库后 stores 缓存已

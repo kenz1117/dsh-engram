@@ -16,6 +16,8 @@ export const zh: Record<EngramKey, string> = {
   projectUnregistered: '未注册工作区',
   projectSwitch: '项目宫殿来源',
   projectMemories: '{n} 条记忆',
+  projectFollowAt: '跟随当前工作区 · {name}',
+  projectFollowUnresolved: '跟随当前工作区 · 未识别到当前会话，正在显示进程目录库',
   refresh: '重访',
   language: '语言',
   exportMd: '导出 MD',
@@ -462,6 +464,11 @@ export const zh: Record<EngramKey, string> = {
   corridorIndexRooms: '{n} 间房',
   skipEmptyAnswer: '提炼输出为空（重试后仍空）',
   skipAllCandidatesFailed: '全部候选落库失败（保留待重放）',
+  // 摄取失败可见性（issue #75）
+  opIngestFailed: '发掘失败',
+  failReasonCallError: '辅助调用出错',
+  failReasonMaxTokensFloor: '输出超预算（切到最小块仍超限，该块放弃）',
+  logIngestFailed: '其中 {n} 次失败',
   // Context replay workbench (0.12.0)
   pageHeaderReplaySubtitle: '回看每次实际注入的最终包、入选记忆和逐字事实源',
   replayFilterLabel: '会话',

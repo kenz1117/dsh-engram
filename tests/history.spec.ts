@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { ResolvedHistoryRules } from '../src/config.ts'
-import { estimateHistoryBackfill, mergeHistoryRules, runHistoryBackfill } from '../src/ingest/history.ts'
+import { BACKFILL_EXTRACT_FAILURE_STREAK, estimateHistoryBackfill, mergeHistoryRules, runHistoryBackfill } from '../src/ingest/history.ts'
 import type { HistoryBackfillDeps, HistoryLogSource } from '../src/ingest/history.ts'
 import { INGEST_DONE_OP, INGEST_SKIP_OP, encodeTurnKey } from '../src/ingest/hook.ts'
 import { openEngramStore } from '../src/store/sqlite.ts'
@@ -460,5 +460,106 @@ describe('runHistoryBackfill', () => {
     expect(calls.count).toBe(0)
     expect(result.memoriesWritten).toBe(0)
     expect(await (await storeFor('/repo/a')).getSessionSummary('a')).toBeUndefined()
+  })
+})
+
+describe('提取失败熔断（issue #75）', () => {
+  it(`连续 ${BACKFILL_EXTRACT_FAILURE_STREAK} 轮不可解析：置 failed、带原因，后续轮次/会话/摘要都不再处理`, async () => {
+    const source = makeSource([
+      { id: 'a', createdAt: NOW, cwd: '/repo/a', turns: [1, 2, 3, 4, 5, 6] },
+      { id: 'b', createdAt: NOW - 1000, cwd: '/repo/b', turns: [1] },
+    ])
+    const calls = { count: 0 }
+    const deps = {
+      ...makeDeps(source, calls),
+      now: () => NOW,
+      call: async () => {
+        calls.count += 1
+        return '模型开始自由发挥，完全没有 JSON。'
+      },
+    }
+    const result = await runHistoryBackfill(deps, DEFAULTS, {}, () => undefined, new AbortController().signal)
+    expect(result.state).toBe('failed')
+    expect(result.error).toContain('unparseable-output')
+    expect(result.error).toContain('5')
+    // 恰好 5 轮起过辅助调用：第 6 轮、会话 b、会话 a 的收尾摘要都没再起调用。
+    expect(calls.count).toBe(BACKFILL_EXTRACT_FAILURE_STREAK)
+    expect(result.turnsSkipped).toBe(BACKFILL_EXTRACT_FAILURE_STREAK)
+    expect(result.skipReasons['unparseable-output']).toBe(BACKFILL_EXTRACT_FAILURE_STREAK)
+    expect(result.sessionsDone).toBe(0)
+    // 未处理的轮次没有 done 键（不算已处理）。
+    expect(await (await storeFor('user')).hasAudit(INGEST_DONE_OP, encodeTurnKey('a', 6))).toBe(false)
+    expect(await (await storeFor('user')).hasAudit(INGEST_DONE_OP, encodeTurnKey('b', 1))).toBe(false)
+  })
+
+  it('连续 5 轮调用抛错同样熔断，原因取错误消息', async () => {
+    const source = makeSource([{ id: 'a', createdAt: NOW, cwd: '/repo/a', turns: [1, 2, 3, 4, 5, 6] }])
+    const deps = {
+      ...makeDeps(source, { count: 0 }),
+      now: () => NOW,
+      call: async () => { throw new Error('rate limited') },
+    }
+    const result = await runHistoryBackfill(deps, DEFAULTS, {}, () => undefined, new AbortController().signal)
+    expect(result.state).toBe('failed')
+    expect(result.error).toContain('rate limited')
+    expect(result.failures).toHaveLength(BACKFILL_EXTRACT_FAILURE_STREAK)
+    expect(result.turnsFailed).toBe(BACKFILL_EXTRACT_FAILURE_STREAK)
+  })
+
+  it('成功清零计数：失败不连续则跑完全程且无 error', async () => {
+    const source = makeSource([{ id: 'a', createdAt: NOW, cwd: '/repo/a', turns: [1, 2, 3, 4, 5, 6, 7] }])
+    const calls = { count: 0 }
+    const deps = {
+      ...makeDeps(source, calls),
+      now: () => NOW,
+      call: async (params: { userText: string }) => {
+        calls.count += 1
+        // 轮 3、7 正常，其余轮不可解析：最长连击 4 < 阈值。
+        if (params.userText.includes('第 3 轮') || params.userText.includes('第 7 轮')) {
+          return JSON.stringify([{ kind: 'fact', content: '提炼事实', importance: 0.6 }])
+        }
+        return '不是 JSON'
+      },
+    }
+    const result = await runHistoryBackfill(deps, DEFAULTS, {}, () => undefined, new AbortController().signal)
+    expect(result.state).toBe('done')
+    expect(result.error).toBeUndefined()
+    expect(result.memoriesWritten).toBe(2)
+    // 7 轮全部处理 + 会话收尾摘要 1 次。
+    expect(calls.count).toBe(8)
+  })
+
+  it('确定性跳过（低活动）同样清零计数', async () => {
+    const source = makeSource([
+      { id: 'a', createdAt: NOW, cwd: '/repo/a', turns: [1] },
+      { id: 'q', createdAt: NOW - 500, cwd: '/repo/a', turns: [1], quiet: true },
+      { id: 'b', createdAt: NOW - 1000, cwd: '/repo/b', turns: [1, 2, 3, 4] },
+    ])
+    const deps = { ...makeDeps(source, { count: 0 }), now: () => NOW, call: async () => '不是 JSON' }
+    const result = await runHistoryBackfill(deps, DEFAULTS, {}, () => undefined, new AbortController().signal)
+    // 1 失败 → 1 确定性跳过（清零）→ 4 失败：最长连击 4，未熔断。
+    expect(result.state).toBe('done')
+    expect(result.error).toBeUndefined()
+    expect(result.skipReasons['low-activity']).toBe(1)
+    expect(result.skipReasons['unparseable-output']).toBe(5)
+  })
+
+  it('熔断不改变中止路径：abort 仍 cancelled、无 error', async () => {
+    const source = makeSource([{ id: 'a', createdAt: NOW, cwd: '/repo/a', turns: [1, 2, 3, 4, 5, 6, 7, 8] }])
+    const controller = new AbortController()
+    let calls = 0
+    const deps = {
+      ...makeDeps(source, { count: 0 }),
+      now: () => NOW,
+      call: async () => {
+        calls += 1
+        if (calls === 2) controller.abort()
+        return '不是 JSON'
+      },
+    }
+    const result = await runHistoryBackfill(deps, DEFAULTS, {}, () => undefined, controller.signal)
+    expect(result.state).toBe('cancelled')
+    expect(result.error).toBeUndefined()
+    expect(result.turnsDone).toBeLessThan(8)
   })
 })

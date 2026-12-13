@@ -191,6 +191,11 @@ function renderHistoryRun(result: HistoryRunResult): string {
     const listed = reasons.map(([reason, count]) => message('tool.historySkipReason', { reason, count })).join(' · ')
     lines.push(message('tool.historyRunSkipReasons', { reasons: listed }))
   }
+  // 熔断说明（issue #75）：state=failed 且因连续提取失败中止时，工具输出必须带上
+  // 原因与建议（模型侧失败继续跑只是空耗 token）。
+  if (result.error !== undefined && result.error !== '') {
+    lines.push(result.error)
+  }
   if (result.failures.length > 0) {
     const shown = result.failures.slice(0, 3).map(failure =>
       message('tool.historyFailureEntry', { sessionId: failure.sessionId.slice(-12), turn: failure.turn, reason: failure.reason }))

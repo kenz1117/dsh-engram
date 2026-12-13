@@ -123,6 +123,8 @@ export interface HistoryRunProgress {
 export interface HistoryRunResult extends HistoryRunProgress {
   /** 失败明细（面板展示前 N 条）。 */
   readonly failures: readonly { sessionId: string; turn: number; reason: string }[]
+  /** 熔断说明（state === 'failed' 且因提取失败熔断时有值；其他失败走异常路径）。 */
+  readonly error?: string
 }
 
 /** 历史回填的依赖。 */
@@ -169,6 +171,14 @@ interface CandidateSession {
 const DAY_MS = 86_400_000
 /** 估算时并发读取的会话数（读取是 IO，适度并发；摄取阶段始终串行）。 */
 const ESTIMATE_CONCURRENCY = 4
+
+/**
+ * 提取失败熔断阈值（issue #75）：连续这么多个轮次「辅助模型答不出可解析候选」
+ * （empty-answer / unparseable-output / all-candidates-failed / 调用抛错）即判定该
+ * 辅助模型当前不可用，中止整次回填。继续跑只会每轮白付一次 LLM 调用——失败是模型
+ * 侧的（思考吃满预算、路由坏掉），不是某一轮内容的问题。
+ */
+export const BACKFILL_EXTRACT_FAILURE_STREAK = 5
 
 /**
  * 合并规则：默认值来自 Config，覆盖项来自面板/工具；总轮数上限是硬顶（只能调低）。
@@ -408,12 +418,21 @@ export async function runHistoryBackfill(
     skipReasons: {},
   }
   onProgress({ ...progress })
+  // 熔断状态（issue #75）：连续「提取失败」计数——模型答不出可解析候选的三种结果码，
+  // 或 ingestPreviousTurn 抛错（中止除外）。成功与确定性跳过清零；连击到阈值即中止
+  // 整次回填：失败是模型侧的，继续跑只会逐轮白付 LLM 调用。
+  let failureStreak = 0
+  let lastFailureReason = ''
+  let streakTripped = false
+  sessionLoop:
   for (const candidate of candidates) {
     if (signal.aborted) break
     // 转写延迟加载（#44）：处理到该会话时再读，峰值 O(1) 转写在内存。选中后文件被删
     // 或损坏：跳过该会话继续（转写都拿不到，谈不上逐轮处理）。
     const events = await candidate.loadEvents()
     if (events === undefined) {
+      // 会话不可读是确定性跳过，不是提取失败：清零熔断计数。
+      failureStreak = 0
       progress.turnsSkipped += candidate.turns.length
       progress.skipReasons['session-unreadable'] = (progress.skipReasons['session-unreadable'] ?? 0) + candidate.turns.length
       progress.turnsDone += candidate.turns.length
@@ -449,14 +468,31 @@ export async function runHistoryBackfill(
           progress.turnsSkipped += 1
           progress.skipReasons[outcome.skipped] = (progress.skipReasons[outcome.skipped] ?? 0) + 1
         }
+        if (outcome.skipped === 'empty-answer' || outcome.skipped === 'unparseable-output' || outcome.skipped === 'all-candidates-failed') {
+          failureStreak += 1
+          lastFailureReason = outcome.skipped
+        } else {
+          // 成功（skipped === null）与确定性跳过（节流/无正文/无路由/已摄取）都清零：
+          // 它们证明管线本身活着，失败不至于归咎模型。
+          failureStreak = 0
+        }
       } catch (error) {
+        // 中断走既有取消路径：不计失败、不触发熔断。
+        if (signal.aborted) break
         // 单轮失败（限流/超时/解析失败）不中断整批；重跑时该轮会再试。
         progress.turnsFailed += 1
-        failures.push({ sessionId: candidate.header.id, turn, reason: error instanceof Error ? error.message : String(error) })
+        const reason = error instanceof Error ? error.message : String(error)
+        failures.push({ sessionId: candidate.header.id, turn, reason })
+        failureStreak += 1
+        lastFailureReason = reason
       }
       progress.turnsDone += 1
       // v0.8.12 逐轮推进度:此前只在会话结束推,单轮 LLM 提炼数十秒时 UI 长时间停在 0,像卡死。
       onProgress({ ...progress, currentSession: candidate.header.id })
+      if (failureStreak >= BACKFILL_EXTRACT_FAILURE_STREAK) {
+        streakTripped = true
+        break sessionLoop
+      }
     }
     // 会话收尾：生成一句话摘要（增强信息，失败静默），供情景时间线组头展示。
     await ensureSessionSummary({
@@ -474,7 +510,14 @@ export async function runHistoryBackfill(
     progress.sessionsDone += 1
     onProgress({ ...progress, currentSession: candidate.header.id })
   }
-  const state = signal.aborted ? 'cancelled' : 'done'
+  const state = streakTripped ? 'failed' : signal.aborted ? 'cancelled' : 'done'
   onProgress({ ...progress, state })
-  return { ...progress, state, failures }
+  return {
+    ...progress,
+    state,
+    failures,
+    ...(streakTripped
+      ? { error: message('llm.backfillExtractStreak', { n: BACKFILL_EXTRACT_FAILURE_STREAK, reason: lastFailureReason }) }
+      : {}),
+  }
 }

@@ -21,6 +21,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import { bindEngramSection } from './EngramPanel.tsx'
 import type { SessionsLike, WorkspacesLike } from './EngramPanel.tsx'
 import { EngramPanelIcon } from './EngramPanelIcon.tsx'
+import { createCurrentSessionMemory } from './follow.ts'
 import { NS, en, ru, zh, type EngramKey } from './locales/index.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -47,9 +48,10 @@ const LANGUAGE_ID = /^[a-z]{2,3}(-[a-z0-9]{2,8})*$/
 /**
  * Client plugin body: 注册 zh/en 词典、双槽位（main + sidebar.panellist）。
  *
- * 面板的「项目宫殿」跟随 GUI 当前工作区，需要宿主的工作区/会话清单服务；
- * 两者都**可选取用**（`ctx.get`，不写进必需 inject）：缺席时面板其余功能照常，
- * 只有项目宫殿来源 chip 显示「无工作区信息（进程默认）」。
+ * 面板的「项目宫殿」跟随当前会话（#74 解析链：主列持有 → current → 本插件从装载起
+ * 记录的记忆 → 最近活动会话），需要宿主的工作区/会话清单服务；两者都**可选取用**
+ * （`ctx.get`，不写进必需 inject）：缺席时面板其余功能照常，跟随按 cwd / host 清单
+ * 的 recent 兜底，全落空时跟随选项明示「未解析」而不再静默指向进程默认库。
  * @param ctx - client root context.
  */
 export function apply(ctx: Context): void {
@@ -133,12 +135,16 @@ export function apply(ctx: Context): void {
   // 用 getter 现取而不是 apply 时取实例——这两个服务可能在本插件之后才挂载。
   const workspaces = (): WorkspacesLike | undefined => ctx.get('workspaces' as never) as WorkspacesLike | undefined
   const sessions = (): SessionsLike | undefined => ctx.get('sessions' as never) as SessionsLike | undefined
+  // #74：主列会话的记忆必须从插件装载就开始（面板挂载时宿主已把 current 与主列
+  // 持有清光，那时再读必落空）。生命周期挂在 ctx.effect：宿主卸载本插件时停轮询、退订。
+  const recallCurrentSession = createCurrentSessionMemory(sessions)
+  ctx.effect(() => recallCurrentSession.dispose, 'dsh-engram: current session memory')
   // 主列面板：选中侧栏入口后，layout 把 main 切到 key=PANEL_ID 的组件上。
   ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main',
     key: PANEL_ID,
     locale: NS,
-  }, bindEngramSection({ workspaces, sessions })))
+  }, bindEngramSection({ workspaces, sessions, recallCurrentSession })))
   // 顶层侧栏入口：order=50 排在「上下文洞察」「Hyreal FDE 工作台」之后。
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist',

@@ -1354,15 +1354,53 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
     }
   }
 
+  /**
+   * 项目选择器解析（issue #74 面板侧补齐）：此前只认 dbName，面板拿路径或标题来开
+   * 一律 undefined → 404，用户看到的是「进程目录宫殿」却不知情。解析顺序：
+   * ① dbName 精确（优先，向后兼容）；② 路径精确（大小写不敏感，/ 与 \ 同一化）；
+   * ③ 标题唯一匹配（大小写不敏感、去首尾空白；命中 0 个或多个都算未命中——歧义
+   * 时宁可 404 也不猜）。未知选择器仍返回 undefined；无选择器仍走进程目录兜底。
+   */
+  const resolveProjectSelector = (palaces: readonly ProjectPalace[], selector: string): ProjectPalace | undefined => {
+    const byDbName = palaces.find(palace => palace.dbName === selector)
+    if (byDbName !== undefined) return byDbName
+    // 路径比较键：小写 + 反斜杠统一成正斜杠（macOS/Windows 的大小写与分隔符差异）。
+    const pathKey = (value: string): string => value.replaceAll('\\', '/').toLowerCase()
+    const wantedPath = pathKey(selector)
+    const byPath = palaces.find(palace => palace.path !== undefined && pathKey(palace.path) === wantedPath)
+    if (byPath !== undefined) return byPath
+    const wantedTitle = selector.trim().toLowerCase()
+    if (wantedTitle === '') return undefined
+    const byTitle = palaces.filter(palace => palace.title.trim().toLowerCase() === wantedTitle)
+    return byTitle.length === 1 ? byTitle[0] : undefined
+  }
+
   const projectsDeps: RouteDeps['projects'] = {
     list: async () => Promise.all((await projectPalaces()).map(async palace => palaceView(palace))),
     open: async selector => {
       const palaces = await projectPalaces()
       const palace = selector === undefined
         ? findProjectPalace(palaces, {})
-        : palaces.find(candidate => candidate.dbName === selector)
+        : resolveProjectSelector(palaces, selector)
       if (palace === undefined) return undefined
       return { store: await openDb(palace.dbName), project: await palaceView(palace) }
+    },
+    /**
+     * 最近一个有 cwd 的会话的宫殿（issue #74）：无显式选择器时面板可以建议它，
+     * 而不是默默落到进程目录。sessionCwds() 已按会话创建时间倒序，取首个 cwd 即
+     * 「最近会话」的归属。任何失败都折返 null——这是提示信息，不许掀桌。
+     */
+    recent: async (): Promise<ProjectPalaceView | null> => {
+      try {
+        const [palaces, cwds] = await Promise.all([projectPalaces(), sessionCwds()])
+        const cwd = cwds[0]
+        if (cwd === undefined) return null
+        const palace = findProjectPalace(palaces, { cwd })
+        if (palace === undefined) return null
+        return await palaceView(palace)
+      } catch {
+        return null
+      }
     },
   }
 
@@ -1821,7 +1859,11 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
         progress => { job.progress = progress },
         controller.signal,
       )
-        .then((result) => { job.progress = result; job.failures = result.failures })
+        .then((result) => {
+          job.progress = result
+          job.failures = result.failures
+          if (result.error !== undefined) job.error = result.error
+        })
         .catch((error: unknown) => {
           // 整批失败（如枚举会话出错）：置 failed 并保留已累计进度，不抛给宿主。
           console.warn(message('core.warnHistoryBackfillFailed'), error)

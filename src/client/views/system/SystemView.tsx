@@ -21,6 +21,7 @@ import {
   activityDetail,
   type ActivityRow,
   formatBytes,
+  ingestFailureLabel,
   logDotClass,
   LOG_FILTER_KEY,
   LOG_GROUPS,
@@ -102,6 +103,11 @@ export function LogPanel({ t, telemetry, project, onCleared }: {
         <div className={styles.logTile}>
           <span className={styles.logTileTop}><i className={`${styles.logDot} ${styles.logDotIngest}`} aria-hidden="true" />{t('logFilterIngest')}</span>
           <b className={styles.logTileValue}>{counts?.ingestDones ?? 0}</b>
+          {/* 摄取失败可见性（issue #75）：有失败时紧挨瓦片值给一条安静的注记，
+              不另起瓦片（失败不是活动，不该与完成并列成一个数）。 */}
+          {(counts?.ingestFailures ?? 0) > 0 && (
+            <span className={styles.sectionHint}>{t('logIngestFailed', { n: counts?.ingestFailures ?? 0 })}</span>
+          )}
         </div>
         <div className={styles.logTile}>
           <span className={styles.logTileTop}><i className={`${styles.logDot} ${styles.logDotRetrieve}`} aria-hidden="true" />{t('logFilterRetrieve')}</span>
@@ -506,15 +512,13 @@ const SKIP_KEY: Record<string, EngramKey> = {
   'no-such-turn': 'skipNoTurn',
   'no-previous-turn': 'skipNoTurn',
   'no-route-in-log': 'skipNoRoute',
-  // hook 产出的原因值（hook.ts）：不可解析 'unparseable-output'、空答案 'empty-answer'。
-  // 旧键 'unparsable' 从未与产出对上过，导致该原因一直以原始英文展示（#11）。
-  'unparseable-output': 'skipUnparsable',
-  'empty-answer': 'skipEmptyAnswer',
-  // 审计 F13 对偶面：全败回合保留 pending，面板要把它翻成人话而不是裸枚举。
-  'all-candidates-failed': 'skipAllCandidatesFailed',
 }
 
 function skipLabel(t: T, reason: string): string {
+  // 三个提取失败原因（unparseable-output / empty-answer / all-candidates-failed）与
+  // 活动日志共用 ui/model 的映射（#75）：单一事实源，两侧不会漂移。
+  const shared = ingestFailureLabel(t, reason)
+  if (shared !== reason) return shared
   const key = SKIP_KEY[reason]
   return key === undefined ? reason : t(key)
 }
