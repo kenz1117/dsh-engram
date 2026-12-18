@@ -8,6 +8,17 @@
 
 > **v0.x 阶段的版本约定**：`0.MINOR.PATCH` 里的 `MINOR` 是**功能批次**而不是稳定性刻度——0.7.x 整批是「记忆宫殿信息架构」，0.8.x 整批是「面板重构」，0.9.x 整批是「稳定性与可审计」，0.10.x 整批是「多语言与数据驱动」。同一批次内的 `PATCH` 位通常是修复与加固。
 
+## [0.13.21] - 2026-12-18
+
+### Fixed
+
+- **Jev 裁决接入 OpenCode Go 插件（#79）**：装了 `dsh-opencode-go` 的用户，「系统 → 裁决」的提供商下拉里只有两个内置 DeepSeek，选不到 OpenCode Go 的决策模型（`jev-1.14` / `gemini-decision-1` / `gemini-decision-2` / `gpt-6-luna-decision`）。
+  - **根因**（三条，均已对源码与线上目录逐条核实）：① 提供商发现只枚举宿主的 configurable-provider 目录（`llm.listConfigurableProviders()`），而 `dsh-opencode-go` 0.7.0 是独立适配器——只 `registerAdapter(['dsh-opencode-go'])` + `registerModelDiscovery('opencode-go')`，整个包没有 `registerConfigurableProviders`，目录里自然没有它；② 该插件的模型目录读取器开头就 `if (type !== "chat") continue`，Go `/models` 里 4 台 `type: "decision"` 的模型不向 DSH 暴露；③ engram 自己有两处假设对 Go 不成立：System One 端点按 `{baseURL}/systemone` 推导，而 Go 的决策模型在网关的另一个根上（目录自报 `api.systemone.base_url = https://opencode.ai/inference/go/systemone/v1`，聊天根是 `…/go/v1`）；systemone 的模型建议只按 `/jev/i` 过滤，`gemini-decision-*`、`gpt-6-luna-decision` 即便列出来也会被滤掉。
+  - **修法（纯 engram 侧，不需要 `dsh-opencode-go` 改动）**：该插件的 Config 全字段 volatile，宿主的 `settings.describe()` 本来就按条目 id（`opencode-go`，来自插件自己的 bundle patch）交出它的 `accounts` / `apiKeyEnv` / `baseURL`——现在桥接层直接读这条记录：提供商以路由名 `dsh-opencode-go` 进目录（会话跑在 OpenCode Go 上时的路由回落因此也能用），密钥经 `ctx.credentials` 解析所选账号的引用（与插件请求时的 `accountRefOf` 同口径：所选账号在账号表里就用它，否则第一个），System One 端点按「结尾 `/v1` → `/systemone/v1`，再拼 `/systemone`」推导，模型建议在 `/jev/i` 之外再收目录里 `type: "decision"` 的行。插件关闭（`enabled: false`）或记录形状不符时视作未配置；同源守卫对推导值与面板覆写值一视同仁。
+  - **面板 / 文档**：`jevHostHint` / `jevModelHint` 三语说明补上 OpenCode Go 的端点例外与决策模型口径；`docs/config-reference.md` 的 `jev.provider` / `jev.model` / `jev.endpoint` / `jev.protocol` 四行与 README / README.en 的 yml 注释同步。
+  - **验证**：① 单测 `tests/jev-runtime.spec.ts` +26（目录、端点推导、账号选择、密钥缺失、路由回落端到端、真实目录形状下的模型建议；fixture 是 2026-12-18 实抓的 `GET https://opencode.ai/inference/go/v1/models`，并用它钉住「静态推导 = 目录自报的 `api.systemone.base_url` + `/systemone`」）。② **真实宿主对照**：隔离 `DSH_HOME` + 本机 DSH 0.3.0-rc.1，同一进程里对修复前（HEAD）与修复后各跑一遍——目录由 `[deepseek-official, deepseek-account]` 变为 `[…, dsh-opencode-go]`；默认网关下端点推导为 `https://opencode.ai/inference/go/systemone/v1/systemone`；指向本地 mock 网关时密钥经真实凭据服务解析、模型建议给出 4 台决策模型、`askNoul` 请求落在 `…/go/systemone/v1/systemone`、「测试连接」ok。
+  - **未验证 / 已知边界**：真实宿主实验用的是**仿制插件**（复刻 `dsh-opencode-go` 0.7.0 的注册面与 Config 形状，没有执行第三方包），也没有在真实的 OpenCode Go 账号上发过请求——请报告人复测；宿主是 0.3.0-rc.1 而非报告人的 0.3.0-rc.2，Windows 未测；真机界面未测（仓库不装 react 运行时）。条目 id 被手工改过的配置不识别；`jev-1.14` 与 `gpt-6-luna-decision` 在目录里标 `go.limited_regions: true`，受限地区会回 403 RegionError（面板「测试连接」会带出上游原话），不做过滤；OpenCode Go 的设置里没有模型表，模型字段留空不予代换，须手填或先「获取提供商的模型」。
+
 ## [0.13.20] - 2026-12-13
 
 ### Fixed

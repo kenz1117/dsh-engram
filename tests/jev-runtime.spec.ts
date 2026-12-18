@@ -5,7 +5,13 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ResolvedJevConfig } from '../src/config.ts'
 import type { HostContext } from '../src/jev/host.ts'
-import { readJevCatalog, readProviderModels, resolveJevConnection } from '../src/jev/host.ts'
+import {
+  openCodeGoSystemOneEndpoint,
+  readJevCatalog,
+  readProviderModels,
+  resolveJevConnection,
+  systemOneEndpoint,
+} from '../src/jev/host.ts'
 import {
   effectiveJevConfig,
   jevConfigView,
@@ -579,5 +585,413 @@ describe('readProviderModels: в подсказки идут только Jev-м
     respond(['gpt-4o', 'jev-1.13', 'claude-3'])
     const list = await readProviderModels(hostWithCatalog(), 'aitunnel', 'chat')
     expect(list).toEqual({ models: ['claude-3', 'gpt-4o', 'jev-1.13'], filtered: false, error: undefined })
+  })
+})
+
+// ---- #79：DSH 插件 dsh-opencode-go（OpenCode Go 适配器）接入裁决 ----
+
+/**
+ * 裁剪后的 `GET https://opencode.ai/inference/go/v1/models` 应答，2026-12-18 实抓
+ * （该目录无需鉴权）：两行 chat 与全部非 chat 行，每行只留 `type` 与 `api.*.base_url`
+ * ——桥接层读的就是这两项，取舍理由也系于它们。
+ */
+interface GoModelRow {
+  readonly id: string
+  readonly type: string
+  readonly api: Record<string, { base_url: string }>
+}
+
+const GO_MODEL_LIST: { object: string; data: readonly GoModelRow[] } = {
+  object: 'list',
+  data: [
+    { id: 'deepseek-v4.1-flash', type: 'chat', api: { 'chat-completions': { base_url: 'https://opencode.ai/inference/go/openai/v1' } } },
+    { id: 'deepseek-v4-pro', type: 'chat', api: { 'chat-completions': { base_url: 'https://opencode.ai/inference/go/openai/v1' } } },
+    { id: 'jev-1.14', type: 'decision', api: { systemone: { base_url: 'https://opencode.ai/inference/go/systemone/v1' } } },
+    { id: 'gemini-decision-1', type: 'decision', api: { systemone: { base_url: 'https://opencode.ai/inference/go/systemone/v1' } } },
+    { id: 'gpt-6-luna-decision', type: 'decision', api: { systemone: { base_url: 'https://opencode.ai/inference/go/systemone/v1' } } },
+    { id: 'text-embedding-3-small', type: 'embedding', api: { embeddings: { base_url: 'https://opencode.ai/inference/go/openai/v1' } } },
+    { id: 'qwen3-embedding-8b', type: 'embedding', api: { embeddings: { base_url: 'https://opencode.ai/inference/go/openai/v1' } } },
+    { id: 'gemini-embedding-2', type: 'embedding', api: { embeddings: { base_url: 'https://opencode.ai/inference/go/openai/v1' } } },
+    { id: 'gemini-decision-2', type: 'decision', api: { systemone: { base_url: 'https://opencode.ai/inference/go/systemone/v1' } } },
+  ],
+}
+
+/** 宿主密钥库里按引用名存的值：两个账号各一把。 */
+const GO_KEYS: Readonly<Record<string, string>> = { OPENCODE_GO_KEY: 'key-main', OPENCODE_GO_BACKUP_KEY: 'key-backup' }
+
+/** 插件 0.7.0 的设置形状（Config 全字段 volatile，宿主 describe() 原样交出）。 */
+function goConfig(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    enabled: true,
+    transport: 'http',
+    apiKeyEnv: 'OPENCODE_GO_KEY',
+    accounts: [
+      { id: 'main', name: 'Main', apiKeyEnv: 'OPENCODE_GO_KEY', enabled: true },
+      { id: 'backup', name: 'Backup', apiKeyEnv: 'OPENCODE_GO_BACKUP_KEY' },
+    ],
+    baseURL: 'https://opencode.ai/inference/go/v1',
+    modelVisibility: {},
+    ...overrides,
+  }
+}
+
+/**
+ * 带 dsh-opencode-go 插件的宿主桩：适配器只注册路由 `dsh-opencode-go`——可配置提供商
+ * 目录里没有它——它的设置则是 `settings.describe()` 里的配置条目 `opencode-go`。
+ */
+function hostWithOpenCodeGo(options: {
+  readonly go?: Record<string, unknown> | undefined
+  readonly goNs?: string
+  readonly keys?: Readonly<Record<string, string>>
+  readonly configurable?: readonly Record<string, unknown>[]
+  /** 其余插件的配置条目（例如 llm-pi-ai），排在 opencode-go 之前。 */
+  readonly descriptors?: readonly Record<string, unknown>[]
+} = {}): HostContext {
+  const descriptors = [...(options.descriptors ?? [])]
+  if (options.go !== undefined) descriptors.push({ ns: options.goNs ?? 'opencode-go', value: options.go })
+  // 服务对象只建一次：测试可以替换已交出的 credentials 服务的 resolve。
+  const credentials = { resolve: async (ref: string) => ({ value: options.keys?.[ref] }) }
+  return {
+    get: (name: string) => {
+      if (name === 'llm') {
+        return {
+          listConfigurableProviders: () => options.configurable ?? [],
+          listProviders: () => [{ id: 'dsh-opencode-go', name: 'OpenCode Go' }],
+        }
+      }
+      if (name === 'settings') return { describe: async () => descriptors }
+      if (name === 'credentials') return credentials
+      return undefined
+    },
+  }
+}
+
+/** 另一个已配置的普通提供商（aitunnel via llm-pi-ai），用来对照目录里的先后与共存。 */
+const AITUNNEL = {
+  configurable: { provider: 'aitunnel', displayName: 'aitunnel', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'aitunnel'], declared: true },
+  descriptor: {
+    ns: 'llm-pi-ai',
+    value: {
+      providers: {
+        aitunnel: { displayName: 'AITunnel', baseURL: 'https://api.aitunnel.ru/v1', apiKeyEnv: 'AITUNNEL_API_KEY', models: [{ id: 'jev-1.13', name: 'Jev 1.13' }] },
+      },
+    },
+  },
+} as const
+
+describe('OpenCode Go (#79): readJevCatalog', () => {
+  it('插件已启用：dsh-opencode-go 进入目录，排在普通提供商之后，两协议端点各推导各的', async () => {
+    const catalog = await readJevCatalog(hostWithOpenCodeGo({
+      go: goConfig(),
+      descriptors: [AITUNNEL.descriptor],
+      configurable: [AITUNNEL.configurable],
+    }))
+    expect(catalog.providers.map(provider => provider.id)).toEqual(['aitunnel', 'dsh-opencode-go'])
+    expect(catalog.providers[1]).toEqual({
+      id: 'dsh-opencode-go',
+      displayName: 'OpenCode Go',
+      baseUrl: 'https://opencode.ai/inference/go/v1',
+      // 决策模型在网关的另一个根上：不是通用模板 …/go/v1/systemone。
+      endpoint: 'https://opencode.ai/inference/go/systemone/v1/systemone',
+      chatEndpoint: 'https://opencode.ai/inference/go/v1/chat/completions',
+      // 决策模型不在插件设置里——面板从网关目录取活体列表。
+      models: [],
+    })
+  })
+
+  it('只有 OpenCode Go 一个提供商：目录非空，不再退到路由清单', async () => {
+    const catalog = await readJevCatalog(hostWithOpenCodeGo({ go: goConfig() }))
+    expect(catalog.providers.map(provider => provider.id)).toEqual(['dsh-opencode-go'])
+  })
+
+  it('插件已关闭（enabled: false）：不进目录——它的路由没注册，裁决不该悄悄用它的密钥', async () => {
+    const catalog = await readJevCatalog(hostWithOpenCodeGo({
+      go: goConfig({ enabled: false }),
+      descriptors: [AITUNNEL.descriptor],
+      configurable: [AITUNNEL.configurable],
+    }))
+    expect(catalog.providers.map(provider => provider.id)).toEqual(['aitunnel'])
+  })
+
+  it('没有这个插件的配置条目：目录与从前一样', async () => {
+    const catalog = await readJevCatalog(hostWithOpenCodeGo({
+      descriptors: [AITUNNEL.descriptor],
+      configurable: [AITUNNEL.configurable],
+    }))
+    expect(catalog.providers.map(provider => provider.id)).toEqual(['aitunnel'])
+  })
+
+  it('同一个条目 id 下是别的形状（没有 accounts / baseURL）：不当 OpenCode Go 收', async () => {
+    const catalog = await readJevCatalog(hostWithOpenCodeGo({
+      go: { enabled: true, baseURL: 'https://example.test/v1' },
+      descriptors: [AITUNNEL.descriptor],
+      configurable: [AITUNNEL.configurable],
+    }))
+    expect(catalog.providers.map(provider => provider.id)).toEqual(['aitunnel'])
+  })
+
+  it('条目 id 被手工改过：不认识——目录里只剩路由清单的兜底项，没有地址模板', async () => {
+    const catalog = await readJevCatalog(hostWithOpenCodeGo({ go: goConfig(), goNs: 'my-go' }))
+    expect(catalog.providers).toEqual([{
+      id: 'dsh-opencode-go',
+      displayName: 'OpenCode Go',
+      baseUrl: undefined,
+      endpoint: undefined,
+      chatEndpoint: undefined,
+      models: [],
+    }])
+  })
+
+  it('目录自己已经交出这个提供商（插件将来自行注册）：不重复添加', async () => {
+    const self = {
+      provider: 'dsh-opencode-go',
+      displayName: 'OpenCode Go',
+      settingsNs: 'llm-opencode-go',
+      settingsPath: [],
+      declared: true,
+    }
+    const catalog = await readJevCatalog(hostWithOpenCodeGo({
+      go: goConfig(),
+      configurable: [self],
+      descriptors: [{ ns: 'llm-opencode-go', value: { baseURL: 'https://opencode.ai/inference/go/v1', apiKeyEnv: 'OPENCODE_GO_KEY' } }],
+    }))
+    expect(catalog.providers.map(provider => provider.id)).toEqual(['dsh-opencode-go'])
+  })
+})
+
+describe('openCodeGoSystemOneEndpoint', () => {
+  it('聊天根 → 决策根 + 协议路径', () => {
+    expect(openCodeGoSystemOneEndpoint('https://opencode.ai/inference/go/v1'))
+      .toBe('https://opencode.ai/inference/go/systemone/v1/systemone')
+  })
+
+  it('结尾斜杠与查询串不碍事', () => {
+    expect(openCodeGoSystemOneEndpoint('https://opencode.ai/inference/go/v1/'))
+      .toBe('https://opencode.ai/inference/go/systemone/v1/systemone')
+    expect(openCodeGoSystemOneEndpoint('https://opencode.ai/inference/go/v1?x=1#frag'))
+      .toBe('https://opencode.ai/inference/go/systemone/v1/systemone')
+  })
+
+  it('根已经是决策根：只拼协议路径', () => {
+    expect(openCodeGoSystemOneEndpoint('https://opencode.ai/inference/go/systemone/v1'))
+      .toBe('https://opencode.ai/inference/go/systemone/v1/systemone')
+  })
+
+  it('自定义网关按同一规则改写（镜像了网关路径布局的反代成立，其余由用户覆写）', () => {
+    expect(openCodeGoSystemOneEndpoint('http://127.0.0.1:8787/go/v1'))
+      .toBe('http://127.0.0.1:8787/go/systemone/v1/systemone')
+  })
+
+  it('结尾不是 /v1 的根不猜：undefined，调用方退回通用模板', () => {
+    expect(openCodeGoSystemOneEndpoint('https://opencode.ai/inference/go')).toBeUndefined()
+    expect(openCodeGoSystemOneEndpoint('https://example.test/v1beta')).toBeUndefined()
+    expect(openCodeGoSystemOneEndpoint('not a url')).toBeUndefined()
+    expect(openCodeGoSystemOneEndpoint('ftp://example.test/go/v1')).toBeUndefined()
+  })
+
+  it('静态规则与网关目录自报的决策根一致（目录里每一台决策模型）', () => {
+    for (const row of GO_MODEL_LIST.data) {
+      if (row.type !== 'decision') continue
+      expect(openCodeGoSystemOneEndpoint('https://opencode.ai/inference/go/v1'))
+        .toBe(systemOneEndpoint(row.api.systemone?.base_url ?? ''))
+    }
+  })
+})
+
+describe('resolveJevConnection: OpenCode Go', () => {
+  it('地址走决策根，密钥取所选账号的那把', async () => {
+    const connection = await resolveJevConnection(
+      hostWithOpenCodeGo({ go: goConfig(), keys: GO_KEYS }),
+      'dsh-opencode-go',
+      'gemini-decision-1',
+      3000,
+    )
+    expect(connection).toEqual({
+      endpoint: 'https://opencode.ai/inference/go/systemone/v1/systemone',
+      apiKey: 'key-main',
+      model: 'gemini-decision-1',
+      timeoutMs: 3000,
+      protocol: 'systemone',
+    })
+  })
+
+  it('所选账号已不在账号表里：用第一个账号（与插件请求时的 accountRefOf 同口径）', async () => {
+    const asked: string[] = []
+    const host = hostWithOpenCodeGo({ go: goConfig({ apiKeyEnv: 'REMOVED_ACCOUNT' }) })
+    const credentials = (host.get('credentials') as { resolve: (ref: string) => Promise<{ value: string | undefined }> })
+    credentials.resolve = async (ref: string) => {
+      asked.push(ref)
+      return { value: GO_KEYS[ref] }
+    }
+    const connection = await resolveJevConnection(host, 'dsh-opencode-go', 'jev-1.14', 3000)
+    expect(asked).toEqual(['OPENCODE_GO_KEY'])
+    expect(connection).toMatchObject({ apiKey: 'key-main', model: 'jev-1.14' })
+  })
+
+  it('没有账号表：密钥按顶层引用解析（插件此时只持有这一把）', async () => {
+    const connection = await resolveJevConnection(
+      hostWithOpenCodeGo({ go: goConfig({ accounts: [] }), keys: GO_KEYS }),
+      'dsh-opencode-go',
+      'gemini-decision-2',
+      3000,
+    )
+    expect(connection).toMatchObject({ apiKey: 'key-main' })
+  })
+
+  it('密钥库里没有这把钥匙：原因带引用名', async () => {
+    const result = await resolveJevConnection(
+      hostWithOpenCodeGo({ go: goConfig(), keys: {} }),
+      'dsh-opencode-go',
+      'jev-1.14',
+      3000,
+    )
+    expect(typeof result).toBe('string')
+    expect(result).toContain('OPENCODE_GO_KEY')
+  })
+
+  it('模型没填：不从设置里代换（插件设置里没有模型表），原因点名', async () => {
+    const result = await resolveJevConnection(
+      hostWithOpenCodeGo({ go: goConfig(), keys: GO_KEYS }),
+      'dsh-opencode-go',
+      '',
+      3000,
+    )
+    expect(typeof result).toBe('string')
+    expect(result).toContain('Jev')
+  })
+
+  it('chat 协议：地址走聊天根，与通用规则一致', async () => {
+    const connection = await resolveJevConnection(
+      hostWithOpenCodeGo({ go: goConfig(), keys: GO_KEYS }),
+      'dsh-opencode-go',
+      'deepseek-v4.1-flash',
+      3000,
+      undefined,
+      'chat',
+    )
+    expect(connection).toMatchObject({
+      endpoint: 'https://opencode.ai/inference/go/v1/chat/completions',
+      protocol: 'chat',
+    })
+  })
+
+  it('同源守卫照旧：覆写到异 origin 被拒', async () => {
+    const result = await resolveJevConnection(
+      hostWithOpenCodeGo({ go: goConfig(), keys: GO_KEYS }),
+      'dsh-opencode-go',
+      'jev-1.14',
+      3000,
+      'https://attacker.invalid/go/systemone/v1/systemone',
+    )
+    expect(typeof result).toBe('string')
+    expect(result).toContain('同源')
+  })
+
+  it('插件已关闭 / 没有配置条目：按「未在 DSH 中配置」回答', async () => {
+    for (const go of [goConfig({ enabled: false }), undefined]) {
+      const result = await resolveJevConnection(
+        hostWithOpenCodeGo({ go, keys: GO_KEYS }),
+        'dsh-opencode-go',
+        'jev-1.14',
+        3000,
+      )
+      expect(typeof result).toBe('string')
+      expect(result).toContain('dsh-opencode-go')
+    }
+  })
+
+  it('会话跑在 dsh-opencode-go 路由上：没点名提供商的裁决照样落到决策根', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'engram-jev-go-'))
+    const asked: string[] = []
+    let authorization = ''
+    vi.stubGlobal('fetch', async (url: unknown, init: { headers?: Record<string, string> }) => {
+      asked.push(String(url))
+      authorization = init.headers?.Authorization ?? ''
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ model: 'gemini-decision-1', answers: { same: { type: 'noul', noul: 0.91 } } }),
+      }
+    })
+    try {
+      // 面板只选了模型；提供商由会话路由回落给出。
+      saveJevOverride(dir, { enabled: true, model: 'gemini-decision-1' })
+      const field = resolveJevField(
+        hostWithOpenCodeGo({ go: goConfig(), keys: GO_KEYS }),
+        { ...baseConfig, provider: undefined },
+        dir,
+        () => 'dsh-opencode-go',
+      )
+      const answers = await field.resolveJudge()?.ask('two records side by side', [{ id: 'same', instructions: 'same fact?' }])
+      expect(answers).toEqual({ same: 0.91 })
+      expect(asked).toEqual(['https://opencode.ai/inference/go/systemone/v1/systemone'])
+      expect(authorization).toBe('Bearer key-main')
+    } finally {
+      vi.unstubAllGlobals()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('readProviderModels: OpenCode Go 目录里的决策模型', () => {
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  /** 网关 `/models` 的应答换成给定目录，并记下请求地址与鉴权头；测试不出网。 */
+  const respond = (listing: unknown): { urls: string[]; authorization: string } => {
+    const seen = { urls: [] as string[], authorization: '' }
+    vi.stubGlobal('fetch', async (url: unknown, init: { headers?: Record<string, string> }) => {
+      seen.urls.push(String(url))
+      seen.authorization = init.headers?.Authorization ?? ''
+      return { ok: true, status: 200, json: async () => listing }
+    })
+    return seen
+  }
+
+  it('systemone：名字带 jev 的 + 目录标为 decision 的；embedding 与 chat 不提议', async () => {
+    const seen = respond(GO_MODEL_LIST)
+    const list = await readProviderModels(
+      hostWithOpenCodeGo({ go: goConfig(), keys: GO_KEYS }),
+      'dsh-opencode-go',
+    )
+    expect(list).toEqual({
+      models: ['gemini-decision-1', 'gemini-decision-2', 'gpt-6-luna-decision', 'jev-1.14'],
+      filtered: true,
+      error: undefined,
+    })
+    // 目录从聊天根取（公开端点），鉴权用所选账号的钥匙。
+    expect(seen.urls).toEqual(['https://opencode.ai/inference/go/v1/models'])
+    expect(seen.authorization).toBe('Bearer key-main')
+  })
+
+  it('目录不带类型字段：仍按 /jev/i 收窄（旧口径不回退）', async () => {
+    respond({ object: 'list', data: [{ id: 'gpt-4o' }, { id: 'jev-1.13' }] })
+    const list = await readProviderModels(
+      hostWithOpenCodeGo({ go: goConfig(), keys: GO_KEYS }),
+      'dsh-opencode-go',
+    )
+    expect(list).toEqual({ models: ['jev-1.13'], filtered: true, error: undefined })
+  })
+
+  it('chat 协议：整表下发，与从前一致', async () => {
+    respond(GO_MODEL_LIST)
+    const list = await readProviderModels(
+      hostWithOpenCodeGo({ go: goConfig(), keys: GO_KEYS }),
+      'dsh-opencode-go',
+      'chat',
+    )
+    expect(list.filtered).toBe(false)
+    expect(list.models).toHaveLength(GO_MODEL_LIST.data.length)
+    expect(list.models).toContain('deepseek-v4.1-flash')
+  })
+
+  it('插件已关闭：原因返回，不碰网络', async () => {
+    const seen = respond(GO_MODEL_LIST)
+    const list = await readProviderModels(
+      hostWithOpenCodeGo({ go: goConfig({ enabled: false }), keys: GO_KEYS }),
+      'dsh-opencode-go',
+    )
+    expect(list.models).toEqual([])
+    expect(list.error).toContain('dsh-opencode-go')
+    expect(seen.urls).toEqual([])
   })
 })

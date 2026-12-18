@@ -125,10 +125,10 @@
 | 键 | 类型 / 默认 | 大白话 |
 |----|-----------|--------|
 | `jev.enabled` | 布尔，默认 **`false`** | 是否启用外部模型裁决。关着 = **纯规则四态** |
-| `jev.provider` | 字符串 | 用哪个 DSH 里已配置的提供商。留空 = 用当前会话正在用的那个 |
-| `jev.model` | 字符串 | 判决模型名。`systemone` 协议下留空 = 用该提供商的第一个 Jev 模型；`chat` 协议下留空取第一个（任意模型） |
-| `jev.endpoint` | 字符串 | 端点。留空 = 按提供商与协议推导：`systemone` → `{base}/systemone`，`chat` → `{base}/chat/completions`。**覆写时要求与提供商同源** |
-| **`jev.protocol`** | `systemone` \| `chat`，默认 **`systemone`** | **v0.13.13 新增**（v0.13.14 补齐了面板说明文案）。裁决请求按什么协议发出。`systemone` = 私有协议，仅 Jev 系模型支持（模型名需匹配 `/jev/i`）；`chat` = 标准 OpenAI 兼容 chat completions，**任意模型**都能按 JSON 契约当裁决者 |
+| `jev.provider` | 字符串 | 用哪个 DSH 里已配置的提供商。留空 = 用当前会话正在用的那个。OpenCode Go 插件（`dsh-opencode-go`）不在 DSH 的可配置提供商目录里，#79 起单独识别：读它插件设置里的账号（与插件请求用的是同一个账号、同一把钥匙）与网关地址；插件关闭时视作未配置 |
+| `jev.model` | 字符串 | 判决模型名。`systemone` 协议下留空 = 用该提供商的第一个 Jev 模型；`chat` 协议下留空取第一个（任意模型）。OpenCode Go 的设置里没有模型表——留空不予代换，须手填或从面板「获取提供商的模型」 |
+| `jev.endpoint` | 字符串 | 端点。留空 = 按提供商与协议推导：`systemone` → `{base}/systemone`，`chat` → `{base}/chat/completions`。**例外（#79）**：OpenCode Go 的决策模型在网关另一个根上，`systemone` 推导为 `…/go/systemone/v1/systemone`。**覆写时要求与提供商同源** |
+| **`jev.protocol`** | `systemone` \| `chat`，默认 **`systemone`** | **v0.13.13 新增**（v0.13.14 补齐了面板说明文案）。裁决请求按什么协议发出。`systemone` = 私有协议，仅 Jev 系模型与决策类模型支持（面板的模型建议 = 名字匹配 `/jev/i`，或模型目录自报 `type: "decision"`——如 OpenCode Go 的 `gemini-decision-1`，#79）；`chat` = 标准 OpenAI 兼容 chat completions，**任意模型**都能按 JSON 契约当裁决者 |
 | `jev.timeoutMs` | 整数 1000–60000，默认 **3000** | 超时 |
 | `jev.deferMergeAbove` | 0.5–1，默认 **0.85** | 概率**高于**它 → 判"是同一条" → 并入 |
 | `jev.deferAcceptBelow` | 0–0.5，默认 **0.15** | 概率**低于**它 → 判"确实不同" → 放行 |
@@ -140,6 +140,7 @@
 > **Jev 是什么**：不是人名、不是内部模块名，是**使用 System One 协议的判决模型家族**（模型名需匹配 `/jev/i`，如 `jev-latest`）。技术上是向 `{baseURL}/systemone` POST 一个 `{state, questions}` JSON，拿回每个"是不是同一条事实"的是非题概率。**systemone 协议不是 OpenAI-chat 兼容**，所以不能走宿主 `ctx.llm`，得自带 HTTP 客户端。
 > **v0.13.14 补上了 chat 协议通道**：走标准 `{baseURL}/chat/completions`，把裁决问题作为普通 prompt 发出并按 JSON 契约 `{"answers":{"<qid>":{"p":<0-1>}}}` 解析概率，**普通聊天模型即可充当裁决者，模型名无需 jev 前缀**。
 > **密钥不在插件里**：地址和 token 由 DSH 的凭据库在调用时解析，插件只存 enabled/provider/model/endpoint/protocol/timeout 六个字段。
+> **OpenCode Go 插件（`dsh-opencode-go`，#79）**：它是独立的 LLM 适配器，只向宿主注册路由、不进可配置提供商目录，所以此前裁决页的提供商下拉里没有它。现在经宿主的设置服务读它的配置条目（`opencode-go`）：账号引用 → 凭据库取钥匙（与插件、与会话用的同一把），`baseURL`（默认 `https://opencode.ai/inference/go/v1`）→ chat 端点；决策模型在网关的决策根 `…/go/systemone/v1` 上，System One 端点按此推导。模型建议来自网关的公开模型目录（`GET {baseURL}/models`），其中 `type: "decision"` 的四台（`jev-1.14` / `gemini-decision-1` / `gemini-decision-2` / `gpt-6-luna-decision`）都应答 Noul 契约；目录里 `go.limited_regions: true` 的模型（`jev-1.14`、`gpt-6-luna-decision`）在部分地区会回 403 RegionError，面板「测试连接」会带出上游原话。
 > **不可用时静默降级**回纯规则四态，**不阻断写入**，并留一条审计行（面板"裁决"页可见）。
 > 词源在仓库内无据，**推断，未确证**。
 
