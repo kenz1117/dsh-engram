@@ -9,7 +9,7 @@
  */
 
 import type { LlmRoute, SessionEventLike, StreamCallInfo } from '../llm/client.ts'
-import { isMaxTokensError, parseJsonArray, routeFromEvents } from '../llm/client.ts'
+import { isAbortError, isMaxTokensError, parseJsonArray, routeFromEvents } from '../llm/client.ts'
 import { message } from '../i18n/messages.ts'
 import { chitchatPatterns, noCapturePatterns } from '../i18n/patterns.ts'
 import type { EmbedderHandle } from '../embedder/interface.ts'
@@ -728,6 +728,8 @@ export async function ingestPreviousTurn(deps: IngestDeps): Promise<IngestOutcom
         // 记 call-error 行只会把一次正常切块污染成三次「失败」；真失败由
         // unparseable-output / empty-answer / max-tokens-floor 行覆盖。
         if (isMaxTokensError(error)) throw error
+        // 取消（窗口关闭/请求中止）是正常收尾，不是失败：不落 call-error 行（#81）。
+        if (isAbortError(error)) throw error
         await writeFailureRow('call-error', callErrorExtra(error))
         throw error
       }
@@ -959,7 +961,11 @@ export async function ingestFinalTurn(deps: IngestDeps): Promise<IngestOutcome |
     // 方案 A 下 pending 已在；重跑 markPendingIngest 是兜底（若 pre-write 当时就失败，
     // 这里用可能已重开的连接补写——closeStores 清空缓存后 openAuditStore 会拿到新连接）。
     await persistPending()
-    console.warn(message('llm.warnFinalIngestFailed'), error)
+    // 取消（窗口关闭 / 请求中止，signal 已中止或 finish 以 aborted 结束）是正常收尾：
+    // 静默返回，pending 已在盘上等下个会话重放；不打「摄取失败」告警（#81）。
+    if (!deps.signal.aborted && !isAbortError(error)) {
+      console.warn(message('llm.warnFinalIngestFailed'), error)
+    }
     return null
   }
 }
@@ -1162,10 +1168,12 @@ export async function replayPendingIngests(deps: ReplayIngestDeps): Promise<Repl
       replayed += 1
     } catch (error) {
       kept += 1
+      // 取消是正常收尾：保留 pending，不按失败告警（#81）。
+      const cancelled = deps.signal.aborted || isAbortError(error)
       if (stale) {
         await (await deps.openStore()).clearAudit(INGEST_PENDING_OP, detail)
-        console.warn(message('ingest.replayAbandoned'), key.sessionId, key.turn, error instanceof Error ? error.message : error)
-      } else {
+        if (!cancelled) console.warn(message('ingest.replayAbandoned'), key.sessionId, key.turn, error instanceof Error ? error.message : error)
+      } else if (!cancelled) {
         console.warn(message('ingest.replayKeyFailed'), key.sessionId, key.turn, error)
       }
     }

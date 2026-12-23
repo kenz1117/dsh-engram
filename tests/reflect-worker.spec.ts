@@ -93,11 +93,13 @@ describe('DurableReflectWorker', () => {
     expect(execute).toHaveBeenCalledTimes(1)
   })
 
-  it('stop 取消在途执行、保留 queued 作业且不关闭 queue', async () => {
+  it('stop 取消在途执行、保留 queued 作业且不关闭 queue，取消不进 onError（#81）', async () => {
     let began: (() => void) | undefined
     const started = new Promise<void>(resolve => { began = resolve })
+    const onError = vi.fn()
     const worker = makeWorker({
       retryDelayMs: 0,
+      onError,
       execute: (_payload, signal) => new Promise<void>((_resolve, reject) => {
         began?.()
         signal.addEventListener('abort', () => reject(new Error('cancelled by stop')), { once: true })
@@ -109,6 +111,7 @@ describe('DurableReflectWorker', () => {
     await worker.stop()
     await running
     expect(queue.get('reflect:sess-a:user')).toMatchObject({ status: 'queued', attempts: 1, lastError: 'cancelled by stop' })
+    expect(onError).not.toHaveBeenCalled()
 
     const recovered = makeWorker({ execute: async () => {} })
     await recovered.pump()
