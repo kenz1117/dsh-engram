@@ -55,7 +55,7 @@ import { changedSinceLastConsolidation } from './consolidation/schedule.ts'
 import { startAutoReflectWorker } from './jobs/host-reflect.ts'
 import type { HostedReflectWorker } from './jobs/host-reflect.ts'
 import type { IngestRequestEventData } from './ingest/hook.ts'
-import { parseJsonArray, routeFromEvents, streamText } from './llm/client.ts'
+import { isAbortError, parseJsonArray, routeFromEvents, streamText } from './llm/client.ts'
 import type { LlmRoute, SessionEventLike } from './llm/client.ts'
 import { LOG_KEEP_OPS, registerEngramRoutes } from './routes.ts'
 import type { BaseConvertResult, BaseLabelResult, BaseView, DictionarySaveResult, ProjectPalaceView, RegistryView, RouteDeps } from './routes.ts'
@@ -412,7 +412,8 @@ async function preStep(
         logRequest,
         signal,
       }).catch((error: unknown) => {
-        console.warn(message('core.warnReplayPendingFailed'), error)
+        // 取消（会话关闭/请求中止）是正常收尾，不按失败告警（#81）。
+        if (!isAbortError(error)) console.warn(message('core.warnReplayPendingFailed'), error)
       }))
     }
     // 自动摄取：新一轮第一步读上一轮日志。异步执行，失败仅告警计数。
@@ -433,7 +434,7 @@ async function preStep(
         logRequest,
         signal,
       }).catch((error: unknown) => {
-        console.warn(message('core.warnIngestPreviousFailed'), error)
+        if (!isAbortError(error)) console.warn(message('core.warnIngestPreviousFailed'), error)
       }))
     }
   }
@@ -2057,7 +2058,7 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
           })
         })
         .catch((error: unknown) => {
-          console.warn(message('core.warnDisposeFinalFailed'), error)
+          if (!isAbortError(error)) console.warn(message('core.warnDisposeFinalFailed'), error)
         })
     })
   }

@@ -18,6 +18,7 @@
 
 import type { ResolvedHistoryRules } from '../config.ts'
 import type { EmbedderHandle } from '../embedder/interface.ts'
+import { isAbortError } from '../llm/client.ts'
 import type { LlmRoute, SessionEventLike } from '../llm/client.ts'
 import type { EngramStore } from '../store/interface.ts'
 import { INGEST_DONE_OP, INGEST_SKIP_OP, encodeTurnKey, ensureSessionSummary, ingestPreviousTurn, ingestWriteRouting } from './hook.ts'
@@ -477,8 +478,8 @@ export async function runHistoryBackfill(
           failureStreak = 0
         }
       } catch (error) {
-        // 中断走既有取消路径：不计失败、不触发熔断。
-        if (signal.aborted) break
+        // 中断走既有取消路径：不计失败、不触发熔断（finish 以 aborted 结束同样算取消，#81）。
+        if (signal.aborted || isAbortError(error)) break
         // 单轮失败（限流/超时/解析失败）不中断整批；重跑时该轮会再试。
         progress.turnsFailed += 1
         const reason = error instanceof Error ? error.message : String(error)

@@ -5,6 +5,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { isAbortError } from '../llm/client.ts'
 import type { LlmRoute } from '../llm/client.ts'
 import type { EnqueueResult, JobQueue, JobRecord } from './queue.ts'
 
@@ -150,20 +151,25 @@ export class DurableReflectWorker {
         if (job === undefined) break
         const controller = new AbortController()
         this.currentAbort = controller
-        const signals = [controller.signal, this.abort.signal, AbortSignal.timeout(this.timeoutMs)]
+        const timeoutSignal = AbortSignal.timeout(this.timeoutMs)
+        const signals = [controller.signal, this.abort.signal, timeoutSignal]
         if (this.externalSignal !== undefined) signals.push(this.externalSignal)
         try {
           const payload = parsePayload(job.payload)
           await this.execute(payload, AbortSignal.any(signals))
           this.queue.complete({ id: job.id, owner: this.owner })
         } catch (error) {
+          // 停止/取消（含外部信号中止）导致的在途中断是正常收尾，不进 onError 告警（#81）；
+          // 超时是真实失败仍要报告（timeoutSignal 已触发时不算取消）。
+          // 队列状态照旧推进（attempts/lastError 留痕，重启后重排），队列自身异常仍报告。
+          const cancelled = this.cancelled || (isAbortError(error) && !timeoutSignal.aborted)
           let reported = error
           try {
             this.queue.fail({ id: job.id, owner: this.owner, error: errorText(error), retryDelayMs: this.retryDelayMs })
           } catch (queueError) {
             reported = queueError
           }
-          this.report(reported, job)
+          if (!cancelled || reported !== error) this.report(reported, job)
         } finally {
           this.currentAbort = undefined
         }

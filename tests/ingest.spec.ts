@@ -1,7 +1,7 @@
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ACTIVITY_THRESHOLD, INGEST_DONE_OP, INGEST_FAILED_OP, INGEST_PENDING_OP, activityScore, encodeTurnKey, ensureSessionSummary, ingestFinalTurn,
   ingestPreviousTurn, ingestWriteRouting, isChitchat, forbidsCapture, lastTurnNumber, lastTurnSlice, markPendingIngest,
@@ -632,6 +632,43 @@ describe('ingestFinalTurn', () => {
     expect((await store.listAuditDetails(INGEST_PENDING_OP)).length).toBe(0)
   })
 
+  it('窗口关闭取消（finish 以 ABORTED 结束）：静默保留 pending，不告警、不写失败行（#81）', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const outcome = await ingestFinalTurn(baseDeps({
+        events: finalEvents,
+        turn: 2,
+        call: async () => {
+          throw Object.assign(new Error('Request was aborted'), { code: 'ABORTED' })
+        },
+      }))
+      expect(outcome).toBeNull()
+      expect(await store.hasAudit(INGEST_PENDING_OP, encodeTurnKey('sess-ingest-1', 2))).toBe(true)
+      expect(await store.listAuditDetails(INGEST_FAILED_OP)).toHaveLength(0)
+      expect(warn).not.toHaveBeenCalled()
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('取消（ABORT_ERR / AbortError）同样静默，不落失败行', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const outcome = await ingestFinalTurn(baseDeps({
+        events: finalEvents,
+        turn: 2,
+        call: async () => {
+          throw Object.assign(new Error('The operation was aborted'), { code: 'ABORT_ERR' })
+        },
+      }))
+      expect(outcome).toBeNull()
+      expect(await store.listAuditDetails(INGEST_FAILED_OP)).toHaveLength(0)
+      expect(warn).not.toHaveBeenCalled()
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
   it('事件源不可用（undefined）时静默返回 null：不抛、不落 pending', async () => {
     // dispose 后事件源已 detach：既拿不到末轮内容也拿不到轮次号，无法建 pending 键，只跳过。
     // 关键契约是「不 reject」——逃逸的 rejection 会让宿主 fail-loud 直接退出进程。
@@ -833,6 +870,24 @@ describe('replayPendingIngests', () => {
     const outcome = await replayPendingIngests(replayDeps())
     expect(outcome).toEqual({ replayed: 0, kept: 1 })
     expect((await store.listAuditDetails(INGEST_PENDING_OP)).length).toBe(1)
+  })
+
+  it('重放遇取消（ABORTED）：保留 pending 且不按失败告警（#81）', async () => {
+    await markPendingIngest(store, 'sess-old', 2)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const outcome = await replayPendingIngests(replayDeps({
+        resolveSession: async sessionId => (sessionId === 'sess-old' ? { events: pendingEvents } : undefined),
+        call: async () => {
+          throw Object.assign(new Error('Request was aborted'), { code: 'ABORTED' })
+        },
+      }))
+      expect(outcome).toEqual({ replayed: 0, kept: 1 })
+      expect((await store.listAuditDetails(INGEST_PENDING_OP)).length).toBe(1)
+      expect(warn).not.toHaveBeenCalled()
+    } finally {
+      warn.mockRestore()
+    }
   })
 
   it('已有 done 标记或键损坏的 pending 直接出队', async () => {

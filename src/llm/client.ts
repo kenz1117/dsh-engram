@@ -90,6 +90,19 @@ export function isMaxTokensError(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === 'LLM_MAX_TOKENS'
 }
 
+/**
+ * 判别「调用被取消」错误（#81）：窗口关闭 / 请求中止 / 卸载取消都会让辅助调用以
+ * finish.kind === 'aborted' 结束（finishError 原样带出 failure.code，实测为 'ABORTED'），
+ * 或由适配器直接抛 AbortError / ABORT_ERR。取消是正常收尾，不是摄取或巩固失败：
+ * 调用方据此静默跳过（不落失败行、不打失败告警、不计入熔断/告警）。
+ * 注意不包含 TimeoutError——超时是真实失败，仍要告警与重试。
+ */
+export function isAbortError(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false
+  const candidate = error as { code?: unknown; name?: unknown }
+  return candidate.code === 'ABORTED' || candidate.code === 'ABORT_ERR' || candidate.name === 'AbortError'
+}
+
 /** 一次辅助调用的收尾信息：终止原因与 token 用量（用量缺失时省略对应字段）。 */
 export interface StreamCallInfo {
   readonly finish: string
