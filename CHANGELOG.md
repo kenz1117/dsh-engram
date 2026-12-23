@@ -8,6 +8,17 @@
 
 > **v0.x 阶段的版本约定**：`0.MINOR.PATCH` 里的 `MINOR` 是**功能批次**而不是稳定性刻度——0.7.x 整批是「记忆宫殿信息架构」，0.8.x 整批是「面板重构」，0.9.x 整批是「稳定性与可审计」，0.10.x 整批是「多语言与数据驱动」。同一批次内的 `PATCH` 位通常是修复与加固。
 
+## [0.13.22] - 2026-12-23
+
+### Fixed
+
+- **窗口关闭 / 请求中止不再被当成摄取或巩固失败（#81）**：`ABORTED` 取消在 0.13.20/0.13.21 的代码路径上本已被 `ingestFinalTurn` 的 try/catch 捕获（不是报告人推断的未处理 rejection；现有测试 `ingestFinalTurn › 超时/失败落 pending 键，不抛出` 钉着「不 reject」契约），但每次关窗仍会打一条「会话结束的末轮摄取失败（已记入待补做队列，不影响对话）」告警、写 `ingest-failed` / `call-error` 行，卸载时 reflect worker 还会多一条「信念巩固异常」——这些行混在 DSH Desktop 的 crash log 里，看起来像致命错误。
+  - **判别**：`llm/client.ts` 新增 `isAbortError()`——识别 `finish.failure.code === 'ABORTED'`（`finishError` 原样带出）与适配器直抛的 `AbortError` / `ABORT_ERR`；**不含** `TimeoutError`，超时仍是真实失败，照旧告警与重试。
+  - **修法**：`callExtract` 取消不写 `call-error` 失败行；`ingestFinalTurn` 取消静默返回 `null`（pending 已在盘上，下个会话照常重放补做）；`replayPendingIngests` 取消不打告警、保留 pending；`index.ts` 三处 `.catch`（pre-step 重放 / 上一轮自动摄取 / dispose 收尾）过滤取消；`history.ts` 回填遇 `ABORTED` 同样按取消处理（不计失败、不触发熔断）；`reflect-worker.ts` 的 `stop()` / 外部信号中止在途作业不进 `onError`（`attempts` / `lastError` 仍留痕），超时与队列自身异常仍报告。
+  - **保留**：`RATE_LIMIT` / `NO_ADAPTER` 等真实失败的重试告警不变（reflect worker 最多 3 次）。
+  - **验证**：新增/加强回归测试 4 处（final-turn 窗口关闭 `ABORTED` 静默 + pending 保留 + 零失败行 + 不告警；`ABORT_ERR` 同样静默；replay 遇取消保留 pending；reflect worker `stop()` 不进 `onError`）。`pnpm test` 1113 passed / 2 skipped；`check-messages` / `check-patterns` / `lint` / `typecheck` 全过。
+  - **未验证 / 已知边界**：报告人（Windows 11 + DSH Desktop 0.3.0-rc.4）的 host exit 1 未在本机复现——代码上该错误已被捕获，退出码 1 是否有第二个原因待其补完整 crash log；Windows 真实环境未复测。
+
 ## [0.13.21] - 2026-12-18
 
 ### Fixed
