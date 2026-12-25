@@ -9,7 +9,7 @@
  */
 
 import type { LlmRoute, SessionEventLike, StreamCallInfo } from '../llm/client.ts'
-import { isAbortError, isMaxTokensError, isModelNotFoundError, parseJsonArray, routeFromEvents } from '../llm/client.ts'
+import { isAbortError, isMaxTokensError, isModelNotFoundError, llmErrorCode, parseJsonArray, routeFromEvents } from '../llm/client.ts'
 import { message } from '../i18n/messages.ts'
 import { chitchatPatterns, noCapturePatterns } from '../i18n/patterns.ts'
 import type { EmbedderHandle } from '../embedder/interface.ts'
@@ -690,12 +690,7 @@ export async function ingestPreviousTurn(deps: IngestDeps): Promise<IngestOutcom
   }
   // deps.call 抛错时的失败行附加字段：错误码 + 消息片段，事后排查不必回放日志。
   const callErrorExtra = (error: unknown): Record<string, unknown> => {
-    const err = error as { code?: unknown; failure?: { code?: unknown } } | null
-    const code = typeof err?.code === 'string' && err.code !== ''
-      ? err.code
-      : typeof err?.failure?.code === 'string' && err.failure.code !== ''
-        ? err.failure.code
-        : undefined
+    const code = llmErrorCode(error)
     const text = error instanceof Error ? error.message : String(error)
     return {
       ...(code !== undefined ? { code } : {}),
@@ -982,13 +977,12 @@ export async function ingestFinalTurn(deps: IngestDeps): Promise<IngestOutcome |
   } catch (error) {
     // 模型不存在是确定性失败（#84）：call-error 行已在 ingestPreviousTurn 落盘，
     // 这里记终态 skip 并清掉预写 pending，避免后续每个会话反复重放同一失效路由。
-    if (isModelNotFoundError(error)) {
+    const cancelled = deps.signal.aborted || isAbortError(error)
+    if (!cancelled && isModelNotFoundError(error)) {
       if (round !== undefined) {
         await markModelNotFoundSkipped(openAudit, encodeTurnKey(deps.sessionId, round))
       }
-      if (!deps.signal.aborted) {
-        console.warn(message('llm.warnFinalIngestFailed'), error)
-      }
+      console.warn(message('ingest.modelNotFoundSkip'), deps.sessionId, round, error instanceof Error ? error.message : error)
       return null
     }
     // 方案 A 下 pending 已在；重跑 markPendingIngest 是兜底（若 pre-write 当时就失败，
@@ -996,7 +990,7 @@ export async function ingestFinalTurn(deps: IngestDeps): Promise<IngestOutcome |
     await persistPending()
     // 取消（窗口关闭 / 请求中止，signal 已中止或 finish 以 aborted 结束）是正常收尾：
     // 静默返回，pending 已在盘上等下个会话重放；不打「摄取失败」告警（#81）。
-    if (!deps.signal.aborted && !isAbortError(error)) {
+    if (!cancelled) {
       console.warn(message('llm.warnFinalIngestFailed'), error)
     }
     return null
@@ -1204,16 +1198,14 @@ export async function replayPendingIngests(deps: ReplayIngestDeps): Promise<Repl
     } catch (error) {
       // 模型不存在是确定性失败（#84）：ingest-failed/call-error 已落盘保留可观测性，
       // 此处记终态 skip 并立刻出队，不再保留 pending 反复重放，也不阻塞队列其余键。
-      if (isModelNotFoundError(error)) {
+      const cancelled = deps.signal.aborted || isAbortError(error)
+      if (!cancelled && isModelNotFoundError(error)) {
         await markModelNotFoundSkipped(deps.openStore, detail)
-        if (!deps.signal.aborted) {
-          console.warn(message('ingest.replayTerminalSkip'), key.sessionId, key.turn, error instanceof Error ? error.message : error)
-        }
+        console.warn(message('ingest.modelNotFoundSkip'), key.sessionId, key.turn, error instanceof Error ? error.message : error)
         continue
       }
       kept += 1
       // 取消是正常收尾：保留 pending，不按失败告警（#81）。
-      const cancelled = deps.signal.aborted || isAbortError(error)
       if (stale) {
         await (await deps.openStore()).clearAudit(INGEST_PENDING_OP, detail)
         if (!cancelled) console.warn(message('ingest.replayAbandoned'), key.sessionId, key.turn, error instanceof Error ? error.message : error)

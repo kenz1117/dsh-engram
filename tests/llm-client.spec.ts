@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
-import { isModelNotFoundError, streamText } from '../src/llm/client.ts'
+import { isAbortError, isModelNotFoundError, streamText } from '../src/llm/client.ts'
 import type { StreamCallInfo } from '../src/llm/client.ts'
 import { EngramError } from '../src/types.ts'
 
@@ -198,6 +198,32 @@ describe('streamText · 终态语义', () => {
     expect((error as Error & { code?: string }).code).toBe('model_not_found')
     expect(isModelNotFoundError(error)).toBe(true)
   })
+
+  it('aborted 终态优先于底层模型错误，调用方能识别为取消（#81/#84）', async () => {
+    const failure = { code: 'MODEL_NOT_FOUND', message: 'cancelled' }
+    const ctx = makeCtx({ chunks: () => [{ type: 'finish', reason: { kind: 'aborted', failure } }] })
+    const error = await streamText(ctx, baseParams()).then(() => undefined, (e: unknown) => e)
+    expect(isAbortError(error)).toBe(true)
+    expect(isModelNotFoundError(error)).toBe(false)
+  })
+
+  it.each([
+    ['INVALID_REQUEST', 404, '404: {"type":"invalid_request_error","code":"model_not_found"}', true],
+    ['PI_AI_ERROR', 404, '404: {"code":404,"type":"model_not_found"}', true],
+    ['INVALID_REQUEST', 404, '404: {"code":"not_found","message":"model_not_found"}', false],
+    ['PI_AI_ERROR', 404, '404: model_not_found', false],
+    ['PI_AI_ERROR', 404, '404: {"code":"model_not_found"', false],
+    ['PI_AI_ERROR', undefined, '404: {"code":"model_not_found"}', false],
+    ['INVALID_REQUEST', 503, '404: {"code":"model_not_found"}', false],
+    ['RATE_LIMIT', 429, '404: {"code":"model_not_found"}', false],
+    ['NO_ADAPTER', 404, '404: {"code":"model_not_found"}', false],
+  ] as const)('pi-ai 包装错误 %s / %s 只认明确的模型缺失响应（#84）：%s', async (code, status, message, missing) => {
+    const failure = { code, message, ...(status === undefined ? {} : { status }) }
+    const ctx = makeCtx({ chunks: () => [{ type: 'finish', reason: { kind: 'error', failure } }] })
+    const error = await streamText(ctx, baseParams()).then(() => undefined, (e: unknown) => e)
+    expect(error).toMatchObject({ code, message })
+    expect(isModelNotFoundError(error)).toBe(missing)
+  })
 })
 
 describe('isModelNotFoundError（issue #84）', () => {
@@ -212,6 +238,7 @@ describe('isModelNotFoundError（issue #84）', () => {
   it('不按自由文本消息匹配，且不把瞬态或无关错误码误判为模型不存在', () => {
     expect(isModelNotFoundError(new Error('model_not_found: old-model'))).toBe(false)
     expect(isModelNotFoundError(codedError('RATE_LIMIT'))).toBe(false)
+    expect(isModelNotFoundError({ code: 'RATE_LIMIT', failure: { code: 'model_not_found' } })).toBe(false)
     expect(isModelNotFoundError(codedError('TIMEOUT'))).toBe(false)
     expect(isModelNotFoundError(codedError('ABORTED'))).toBe(false)
     expect(isModelNotFoundError(codedError('NO_ADAPTER'))).toBe(false)

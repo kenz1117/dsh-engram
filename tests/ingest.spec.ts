@@ -9,6 +9,7 @@ import {
   turnSlice, turnSignals, userTexts,
 } from '../src/ingest/hook.ts'
 import type { IngestRequestEventData } from '../src/ingest/hook.ts'
+import { message } from '../src/i18n/messages.ts'
 import { EngramError } from '../src/types.ts'
 import { openEngramStore } from '../src/store/sqlite.ts'
 import type { EngramStore } from '../src/store/interface.ts'
@@ -702,6 +703,7 @@ describe('ingestFinalTurn', () => {
         expect(failed).toHaveLength(1)
         expect(failed[0]).toMatchObject({ turn: 2, reason: 'call-error', code })
         expect(warn).toHaveBeenCalledTimes(1)
+        expect(warn.mock.calls[0]?.[0]).not.toBe(message('llm.warnFinalIngestFailed'))
 
         // 即使再次尝试登记 pending 或运行重放，也不会再发起任何 aux 调用。
         await markPendingIngest(store, 'sess-ingest-1', 2)
@@ -724,6 +726,23 @@ describe('ingestFinalTurn', () => {
       }
     },
   )
+
+  it('末轮调用取消后才收到失效模型错误：保留 pending，不把中止写成终态（#81/#84）', async () => {
+    const controller = new AbortController()
+    await ingestFinalTurn(baseDeps({
+      events: finalEvents,
+      turn: 2,
+      signal: controller.signal,
+      call: async () => {
+        controller.abort()
+        throw Object.assign(new Error('late response'), { code: 'UNKNOWN_MODEL' })
+      },
+    }))
+    const key = encodeTurnKey('sess-ingest-1', 2)
+    expect(await store.hasAudit(INGEST_PENDING_OP, key)).toBe(true)
+    expect(await store.hasAudit(INGEST_SKIP_OP, key)).toBe(false)
+    expect(await store.listAuditDetails(INGEST_FAILED_OP)).toHaveLength(0)
+  })
 
   it('热路径遇到瞬态错误（RATE_LIMIT）或无 code 的消息：保留 pending 以供下个会话重放（#84）', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -969,14 +988,17 @@ describe('replayPendingIngests', () => {
     expect((await store.listAuditDetails(INGEST_PENDING_OP)).length).toBe(1)
   })
 
-  it('重放遇取消（ABORTED）：保留 pending 且不按失败告警（#81）', async () => {
+  it.each([
+    { code: 'ABORTED' },
+    { name: 'AbortError', code: 'UNKNOWN_MODEL' },
+  ])('重放遇取消（$code）：保留 pending 且不按失败告警（#81/#84）', async (fields) => {
     await markPendingIngest(store, 'sess-old', 2)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     try {
       const outcome = await replayPendingIngests(replayDeps({
         resolveSession: async sessionId => (sessionId === 'sess-old' ? { events: pendingEvents } : undefined),
         call: async () => {
-          throw Object.assign(new Error('Request was aborted'), { code: 'ABORTED' })
+          throw Object.assign(new Error('Request was aborted'), fields)
         },
       }))
       expect(outcome).toEqual({ replayed: 0, kept: 1 })
@@ -1063,6 +1085,22 @@ describe('replayPendingIngests', () => {
     } finally {
       warn.mockRestore()
     }
+  })
+
+  it('重放遇 pi-ai 包装的模型缺失：保留适配器错误码，下一次不再调用（#84）', async () => {
+    await markPendingIngest(store, 'sess-old', 2)
+    const failure = { code: 'PI_AI_ERROR', status: 404, message: '404: {"type":"model_not_found","code":404}' }
+    const call = vi.fn(async () => { throw Object.assign(new Error(failure.message), { code: failure.code, failure }) })
+    const deps = replayDeps({ resolveSession: async () => ({ events: pendingEvents }), call })
+    await replayPendingIngests(deps)
+    await replayPendingIngests(deps)
+    expect(call).toHaveBeenCalledTimes(1)
+    const key = encodeTurnKey('sess-old', 2)
+    expect(await store.hasAudit(INGEST_PENDING_OP, key)).toBe(false)
+    expect(await store.hasAudit(INGEST_SKIP_OP, key)).toBe(true)
+    const rows = await store.listAuditDetails(INGEST_FAILED_OP)
+    expect(rows).toHaveLength(1)
+    expect(JSON.parse(rows[0]!)).toMatchObject({ turn: 2, reason: 'call-error', code: 'PI_AI_ERROR' })
   })
 
   it.each(['RATE_LIMIT', 'TIMEOUT', 'NO_ADAPTER'])(
