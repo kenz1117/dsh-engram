@@ -103,6 +103,27 @@ export function isAbortError(error: unknown): boolean {
   return candidate.code === 'ABORTED' || candidate.code === 'ABORT_ERR' || candidate.name === 'AbortError'
 }
 
+/** 表示「目标模型不存在」的确定性错误码集合（统一大写比较，覆盖 model_not_found / MODEL_NOT_FOUND / UNKNOWN_MODEL）。 */
+const MODEL_NOT_FOUND_CODES: ReadonlySet<string> = new Set([
+  'MODEL_NOT_FOUND',
+  'UNKNOWN_MODEL',
+])
+
+/**
+ * 判别「目标模型不存在」的确定性错误（#84）：模型已改名或下线时，用同一日志路由重放
+ * 只会反复报相同错误，持续空烧后端。按结构化错误码识别（adapter 抛 LlmError 的 code /
+ * failure.code，或 finishError 挂出的 failure.code），不匹配自由文本消息。
+ * 注意不包含 NO_ADAPTER（provider 未注册可能是启动期瞬时状态）或限流/超时/取消。
+ */
+export function isModelNotFoundError(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false
+  const candidate = error as { code?: unknown; failure?: { code?: unknown } }
+  for (const raw of [candidate.code, candidate.failure?.code]) {
+    if (typeof raw === 'string' && MODEL_NOT_FOUND_CODES.has(raw.toUpperCase())) return true
+  }
+  return false
+}
+
 /** 一次辅助调用的收尾信息：终止原因与 token 用量（用量缺失时省略对应字段）。 */
 export interface StreamCallInfo {
   readonly finish: string

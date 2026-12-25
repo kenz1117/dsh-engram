@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
-import { streamText } from '../src/llm/client.ts'
+import { isModelNotFoundError, streamText } from '../src/llm/client.ts'
 import type { StreamCallInfo } from '../src/llm/client.ts'
 import { EngramError } from '../src/types.ts'
 
@@ -187,6 +187,38 @@ describe('streamText · 终态语义', () => {
     const error = await streamText(ctx, baseParams()).then(() => undefined, (e: unknown) => e)
     expect((error as Error & { code?: string }).code).toBe('ROUTE_GONE')
     expect((error as Error).message).toBe('route gone')
+  })
+
+  it('error 终态带 model_not_found 码：上抛后可被 isModelNotFoundError 识别（#84）', async () => {
+    const ctx = makeCtx({
+      resolve: async () => ({}),
+      chunks: () => [{ type: 'finish', reason: { kind: 'error', failure: { code: 'model_not_found', message: 'model stale-id not found' } } }],
+    })
+    const error = await streamText(ctx, baseParams()).then(() => undefined, (e: unknown) => e)
+    expect((error as Error & { code?: string }).code).toBe('model_not_found')
+    expect(isModelNotFoundError(error)).toBe(true)
+  })
+})
+
+describe('isModelNotFoundError（issue #84）', () => {
+  it('按结构化错误码识别 model_not_found / MODEL_NOT_FOUND / UNKNOWN_MODEL（含 failure.code）', () => {
+    expect(isModelNotFoundError(codedError('model_not_found'))).toBe(true)
+    expect(isModelNotFoundError(codedError('MODEL_NOT_FOUND'))).toBe(true)
+    expect(isModelNotFoundError(codedError('UNKNOWN_MODEL'))).toBe(true)
+    expect(isModelNotFoundError(Object.assign(new Error('missing'), { failure: { code: 'model_not_found' } }))).toBe(true)
+    expect(isModelNotFoundError(Object.assign(new Error('missing'), { failure: { code: 'UNKNOWN_MODEL' } }))).toBe(true)
+  })
+
+  it('不按自由文本消息匹配，且不把瞬态或无关错误码误判为模型不存在', () => {
+    expect(isModelNotFoundError(new Error('model_not_found: old-model'))).toBe(false)
+    expect(isModelNotFoundError(codedError('RATE_LIMIT'))).toBe(false)
+    expect(isModelNotFoundError(codedError('TIMEOUT'))).toBe(false)
+    expect(isModelNotFoundError(codedError('ABORTED'))).toBe(false)
+    expect(isModelNotFoundError(codedError('NO_ADAPTER'))).toBe(false)
+    expect(isModelNotFoundError(codedError('SERVER'))).toBe(false)
+    expect(isModelNotFoundError(codedError('EMPTY_RESPONSE'))).toBe(false)
+    expect(isModelNotFoundError(null)).toBe(false)
+    expect(isModelNotFoundError('model_not_found')).toBe(false)
   })
 })
 

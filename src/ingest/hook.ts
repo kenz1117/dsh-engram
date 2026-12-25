@@ -9,7 +9,7 @@
  */
 
 import type { LlmRoute, SessionEventLike, StreamCallInfo } from '../llm/client.ts'
-import { isAbortError, isMaxTokensError, parseJsonArray, routeFromEvents } from '../llm/client.ts'
+import { isAbortError, isMaxTokensError, isModelNotFoundError, parseJsonArray, routeFromEvents } from '../llm/client.ts'
 import { message } from '../i18n/messages.ts'
 import { chitchatPatterns, noCapturePatterns } from '../i18n/patterns.ts'
 import type { EmbedderHandle } from '../embedder/interface.ts'
@@ -690,10 +690,15 @@ export async function ingestPreviousTurn(deps: IngestDeps): Promise<IngestOutcom
   }
   // deps.call 抛错时的失败行附加字段：错误码 + 消息片段，事后排查不必回放日志。
   const callErrorExtra = (error: unknown): Record<string, unknown> => {
-    const code = (error as { code?: unknown } | null)?.code
+    const err = error as { code?: unknown; failure?: { code?: unknown } } | null
+    const code = typeof err?.code === 'string' && err.code !== ''
+      ? err.code
+      : typeof err?.failure?.code === 'string' && err.failure.code !== ''
+        ? err.failure.code
+        : undefined
     const text = error instanceof Error ? error.message : String(error)
     return {
-      ...(typeof code === 'string' && code !== '' ? { code } : {}),
+      ...(code !== undefined ? { code } : {}),
       error: text.slice(0, 200),
     }
   }
@@ -905,6 +910,23 @@ export async function markPendingIngest(store: EngramStore, sessionId: string, t
 }
 
 /**
+ * 模型不存在（model_not_found / UNKNOWN_MODEL）时的终态收口（#84）：写 ingest-skip
+ * 标记并清除 ingest-pending，阻断 replayPendingIngests 在后续会话里反复重放同一失效路由。
+ * 失败静默：终态清理尽力而为，不升级异常。
+ */
+async function markModelNotFoundSkipped(openAudit: () => Promise<EngramStore>, detail: string): Promise<void> {
+  try {
+    const auditStore = await openAudit()
+    if (!(await auditStore.hasAudit(INGEST_SKIP_OP, detail))) {
+      await auditStore.audit(INGEST_SKIP_OP, 'model-not-found', detail)
+    }
+    await auditStore.clearAudit(INGEST_PENDING_OP, detail)
+  } catch {
+    // 清理失败不升级：若 skip 键已落，重放入口的 skip 查重会自行出队。
+  }
+}
+
+/**
  * 会话结束时的末轮摄取：切片为最后一个 turn/start 到日志末尾，复用提炼管线。
  *
  * #70 方案 A「先落 pending 再干活」：辅助 LLM 调用发出之前就把 (sessionId, turn) 的
@@ -958,6 +980,17 @@ export async function ingestFinalTurn(deps: IngestDeps): Promise<IngestOutcome |
     await revokePending()
     return outcome
   } catch (error) {
+    // 模型不存在是确定性失败（#84）：call-error 行已在 ingestPreviousTurn 落盘，
+    // 这里记终态 skip 并清掉预写 pending，避免后续每个会话反复重放同一失效路由。
+    if (isModelNotFoundError(error)) {
+      if (round !== undefined) {
+        await markModelNotFoundSkipped(openAudit, encodeTurnKey(deps.sessionId, round))
+      }
+      if (!deps.signal.aborted) {
+        console.warn(message('llm.warnFinalIngestFailed'), error)
+      }
+      return null
+    }
     // 方案 A 下 pending 已在；重跑 markPendingIngest 是兜底（若 pre-write 当时就失败，
     // 这里用可能已重开的连接补写——closeStores 清空缓存后 openAuditStore 会拿到新连接）。
     await persistPending()
@@ -1127,7 +1160,9 @@ export async function replayPendingIngests(deps: ReplayIngestDeps): Promise<Repl
     // finalized 语句，pending 被白白保留到下个会话。
     const storeNow = await deps.openStore()
     const key = decodeTurnKey(detail)
-    if (key === undefined || (await storeNow.hasAudit(INGEST_DONE_OP, detail))) {
+    if (key === undefined
+      || (await storeNow.hasAudit(INGEST_DONE_OP, detail))
+      || (await storeNow.hasAudit(INGEST_SKIP_OP, detail))) {
       await storeNow.clearAudit(INGEST_PENDING_OP, detail)
       continue
     }
@@ -1167,6 +1202,15 @@ export async function replayPendingIngests(deps: ReplayIngestDeps): Promise<Repl
       await (await deps.openStore()).clearAudit(INGEST_PENDING_OP, detail)
       replayed += 1
     } catch (error) {
+      // 模型不存在是确定性失败（#84）：ingest-failed/call-error 已落盘保留可观测性，
+      // 此处记终态 skip 并立刻出队，不再保留 pending 反复重放，也不阻塞队列其余键。
+      if (isModelNotFoundError(error)) {
+        await markModelNotFoundSkipped(deps.openStore, detail)
+        if (!deps.signal.aborted) {
+          console.warn(message('ingest.replayTerminalSkip'), key.sessionId, key.turn, error instanceof Error ? error.message : error)
+        }
+        continue
+      }
       kept += 1
       // 取消是正常收尾：保留 pending，不按失败告警（#81）。
       const cancelled = deps.signal.aborted || isAbortError(error)

@@ -506,6 +506,31 @@ describe('提取失败熔断（issue #75）', () => {
     expect(result.turnsFailed).toBe(BACKFILL_EXTRACT_FAILURE_STREAK)
   })
 
+  it('连续 5 轮命中 model_not_found 同样触发熔断且不写 ingest-skip（#84）', async () => {
+    const source = makeSource([
+      { id: 'a', createdAt: NOW, cwd: '/repo/a', turns: [1, 2, 3, 4, 5, 6] },
+      { id: 'b', createdAt: NOW - 1000, cwd: '/repo/b', turns: [1] },
+    ])
+    const calls = { count: 0 }
+    const deps = {
+      ...makeDeps(source, calls),
+      now: () => NOW,
+      call: async () => {
+        calls.count += 1
+        throw Object.assign(new Error('model stale-id not found'), { code: 'model_not_found' })
+      },
+    }
+    const result = await runHistoryBackfill(deps, DEFAULTS, {}, () => undefined, new AbortController().signal)
+    expect(result.state).toBe('failed')
+    expect(result.error).toContain('model stale-id not found')
+    expect(calls.count).toBe(BACKFILL_EXTRACT_FAILURE_STREAK)
+    expect(result.failures).toHaveLength(BACKFILL_EXTRACT_FAILURE_STREAK)
+    expect(result.turnsFailed).toBe(BACKFILL_EXTRACT_FAILURE_STREAK)
+    // 回填失败轮次不写 skip 键，更换可用模型后仍可重跑补回。
+    expect(await (await storeFor('user')).hasAudit(INGEST_SKIP_OP, encodeTurnKey('a', 1))).toBe(false)
+    expect(await (await storeFor('user')).hasAudit(INGEST_DONE_OP, encodeTurnKey('a', 6))).toBe(false)
+  })
+
   it('成功清零计数：失败不连续则跑完全程且无 error', async () => {
     const source = makeSource([{ id: 'a', createdAt: NOW, cwd: '/repo/a', turns: [1, 2, 3, 4, 5, 6, 7] }])
     const calls = { count: 0 }
