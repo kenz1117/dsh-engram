@@ -335,6 +335,10 @@ describe('dsh-engram real Loader composition', () => {
     const page = await call(port, 'GET', '/engram')
     expect(page.status).toBe(404)
 
+    expect((await call(port, 'GET', '/api/engram/mirror')).status).toBe(404)
+    expect((await call(port, 'POST', '/api/engram/mirror', {}, { origin: 'https://example.org' })).status).toBe(403)
+    expect((await call(port, 'POST', '/api/engram/mirror', {})).status).toBe(200)
+
     // 统计：两库 parts，user 库有种子 2 条。
     const stats = await call(port, 'GET', '/api/engram/stats')
     expect(stats.status).toBe(200)
@@ -796,7 +800,8 @@ describe('dsh-engram real Loader composition', () => {
     expect(offline.status).toBe(200)
     const offlineBody = offline.json as { ok: boolean; elapsedMs: number; probability: number | undefined; error: string }
     expect(offlineBody.ok).toBe(false)
-    expect(offlineBody.error).toContain('offline in test')
+    expect(offlineBody.error).toBe('jev: network')
+    expect(offline.text).not.toContain('offline in test')
     expect(offlineBody.probability).toBeUndefined()
     expect(offlineBody.elapsedMs).toBeTypeOf('number')
 

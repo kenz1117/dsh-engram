@@ -153,7 +153,7 @@ describe('askChat：标准 chat completions 请求', () => {
     expect((caught as JevCallError).kind).toBe('shape')
   })
 
-  it('非 2xx 带上游响应体摘录,kind=http 且带状态码', async () => {
+  it('非 2xx 带白名单提示,kind=http 且带状态码', async () => {
     stubFetch({ error: { message: 'Insufficient funds' } }, 402)
     const caught: unknown = await askChat(chatConnection, 's', [{ id: 'q', instructions: 'i' }]).catch(
       (reason: unknown) => reason,

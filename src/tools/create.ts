@@ -1308,7 +1308,7 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
       ))).flat()
       all.sort((a, b) => b.forgottenAt - a.forgottenAt)
       const sliced = all.slice(0, limit)
-      if (sliced.length === 0) return { text: message('tool.auditForgottenEmpty') }
+      if (sliced.length === 0) return { text: renderMemoryPacket(message('tool.auditForgottenEmpty'), 'tool_audit_forgotten', '') }
       const lines = sliced.map((row, index) => {
         const stamp = new Date(row.forgottenAt).toISOString()
         const tomb = row.tombstone === null
@@ -1330,7 +1330,7 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
           tombstone: tomb,
         })
       })
-      return { text: message('tool.auditForgottenHeader', { count: sliced.length, lines: lines.join('\n') }) }
+      return { text: renderMemoryPacket(message('tool.auditForgottenHeader', { count: sliced.length, lines: lines.join('\n') }), 'tool_audit_forgotten', '') }
     },
   })
 
@@ -1357,7 +1357,7 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
         due: await (await deps.openStore(scope)).dueReviews(now, limit),
       })))
       const total = groups.reduce((sum, group) => sum + group.due.length, 0)
-      if (total === 0) return { text: message('tool.reviewQueueEmpty') }
+      if (total === 0) return { text: renderMemoryPacket(message('tool.reviewQueueEmpty'), 'tool_review_queue', '') }
       const lines: string[] = [message('tool.reviewQueueHeader', { count: total })]
       for (const { scope, due } of groups) {
         for (const [index, record] of due.entries()) {
@@ -1372,7 +1372,7 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
           lines.push(message('tool.reviewQueueLine', { index: index + 1, scope, slot, placard, overdue, id: record.id }))
         }
       }
-      return { text: lines.join('\n') }
+      return { text: renderMemoryPacket(lines.join('\n'), 'tool_review_queue', '') }
     },
   })
 
@@ -1538,7 +1538,7 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
             : message('tool.statsRoomsHeader', { rooms: roomLines.join('\n') }),
         ].join('\n')
       }).join('\n\n')
-      return { text }
+      return { text: renderMemoryPacket(text, 'tool_stats', '') }
     },
   })
 
@@ -1871,7 +1871,7 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
           visits: record.accessCount,
         }),
       ].join('\n')).join('\n\n')
-      return { text }
+      return { text: renderMemoryPacket(text, 'tool_examine', '') }
     },
   })
 
@@ -1902,7 +1902,7 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
       const seedScope = seedRow.scope
       const scopeStore = seedScope === 'user' ? userStore : projectStore
       const neighbors = await scopeStore.neighbors(seed, depth)
-      if (neighbors.length === 0) return { text: message('tool.neighborsNone', { id: String(seed), scope: seedScope, depth }) }
+      if (neighbors.length === 0) return { text: renderMemoryPacket(message('tool.neighborsNone', { id: String(seed), scope: seedScope, depth }), 'tool_neighbors', '') }
       const lines = neighbors.map((record, index) => message('tool.neighborsLine', {
         index: index + 1,
         scope: record.scope,
@@ -1912,7 +1912,7 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
         ellipsis: record.content.length > 80 ? message('tool.ellipsis') : '',
         idSuffix: message('tool.idSuffix', { id: record.id }),
       }))
-      return { text: message('tool.neighborsHeader', { id: String(seed), scope: seedScope, depth, count: neighbors.length, lines: lines.join('\n') }) }
+      return { text: renderMemoryPacket(message('tool.neighborsHeader', { id: String(seed), scope: seedScope, depth, count: neighbors.length, lines: lines.join('\n') }), 'tool_neighbors', '') }
     },
   })
 
@@ -1968,9 +1968,9 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
           }
           if (lines.length > 0) sections.push(message('tool.tourFixedSection', { scope, lines: lines.join('\n') }))
         }
-        if (shown === 0) return { text: message('tool.tourFixedEmpty') }
+        if (shown === 0) return { text: renderMemoryPacket(message('tool.tourFixedEmpty'), 'tool_tour', '') }
         const tail = skipped > 0 ? message('tool.tourFixedSkipped', { count: skipped }) : ''
-        return { text: `${sections.join('\n\n')}${tail}` }
+        return { text: renderMemoryPacket(`${sections.join('\n\n')}${tail}`, 'tool_tour', '') }
       }
       if (typeof input.query !== 'string' || input.query.trim() === '') {
         throw new Error(message('tool.tourQueryRequired'))
@@ -2004,7 +2004,7 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
         await userStore.get(id as never) ?? await projectStore.get(id as never)
       const route = await planTour(merged, poolLookup, tourQuery, maxStops)
       const prefix = degraded ? message('tool.searchDegradedPrefix') : ''
-      return { text: `${prefix}${route.narrative}` }
+      return { text: renderMemoryPacket(`${prefix}${route.narrative}`, 'tool_tour', tourQuery) }
     },
   })
 

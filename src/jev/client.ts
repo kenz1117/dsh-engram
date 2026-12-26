@@ -71,20 +71,13 @@ export class JevCallError extends Error {
   }
 }
 
-/**
- * 从上游错误响应体提取可读摘录（#46）：JSON 时取 error.message（兼容 {error:{message}}
- * 与 {type:'error',error:{...}} 两种形状），非 JSON 取原文截断。空体返回空串。
- */
-function jevUpstreamDetail(body: string): string {
-  if (body.trim() === '') return ''
-  const excerpt = (text: string): string => (text.length > 200 ? `${text.slice(0, 200)}…` : text)
-  try {
-    const parsed = JSON.parse(body) as { error?: { message?: unknown } }
-    const upstream = typeof parsed.error?.message === 'string' ? parsed.error.message : body
-    return ` — ${excerpt(upstream.trim())}`
-  } catch {
-    return ` — ${excerpt(body.trim())}`
-  }
+// 保留 #46 的常见诊断，但绝不回传上游原文、请求地址或凭据（#86）。
+async function httpFailure(response: Response): Promise<JevCallError> {
+  const body = await response.text().catch(() => '')
+  const reason = ['MissingSessionID', 'Insufficient funds', 'Model is unavailable', 'model_not_found']
+    .find(label => body.includes(label))
+  const suffix = reason === undefined ? '' : ` — ${reason}`
+  return new JevCallError('http', `jev: HTTP ${response.status}${suffix}`, response.status)
 }
 
 /**
@@ -135,14 +128,10 @@ export async function askNoul(
       signal: AbortSignal.any([signal, AbortSignal.timeout(connection.timeoutMs)]),
     })
   } catch (error) {
-    throw new JevCallError(failureKind(error), error instanceof Error ? error.message : String(error))
+    const kind = failureKind(error)
+    throw new JevCallError(kind, `jev: ${kind}`)
   }
-  if (!response.ok) {
-    // #46：带上游响应体摘录——「失败（HTTP）」不给排查线索，MissingSessionID /
-    // Model is unavailable / Insufficient funds 三种处境的可操作信息全在上游消息里。
-    const body = await response.text().catch(() => '')
-    throw new JevCallError('http', `jev: HTTP ${response.status} from ${connection.endpoint}${jevUpstreamDetail(body)}`, response.status)
-  }
+  if (!response.ok) throw await httpFailure(response)
   const payload = (await response.json()) as { answers?: Record<string, JevAnswerBody> | null }
   if (payload.answers === undefined || payload.answers === null) {
     throw new JevCallError('shape', 'jev: response missing answers')
@@ -274,13 +263,10 @@ export async function askChat(
       signal: AbortSignal.any([signal, AbortSignal.timeout(connection.timeoutMs)]),
     })
   } catch (error) {
-    throw new JevCallError(failureKind(error), error instanceof Error ? error.message : String(error))
+    const kind = failureKind(error)
+    throw new JevCallError(kind, `jev: ${kind}`)
   }
-  if (!response.ok) {
-    // 与 askNoul 同一错误口径：HTTP 码 + 上游响应体摘录（#46）。
-    const body = await response.text().catch(() => '')
-    throw new JevCallError('http', `jev: HTTP ${response.status} from ${connection.endpoint}${jevUpstreamDetail(body)}`, response.status)
-  }
+  if (!response.ok) throw await httpFailure(response)
   const payload = (await response.json()) as {
     choices?: readonly { message?: { content?: unknown } }[] | null
   }
@@ -387,7 +373,7 @@ export async function testJevConnection(connection: JevConnection): Promise<JevC
       ok: false,
       elapsedMs: Date.now() - startedAt,
       probability: undefined,
-      error: error instanceof Error ? error.message : String(error),
+      error: error instanceof JevCallError ? error.message : `jev: ${failureKind(error)}`,
       status: error instanceof JevCallError ? error.status : undefined,
       kind: failureKind(error),
     }

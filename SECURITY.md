@@ -14,7 +14,7 @@ Use GitHub's private vulnerability reporting (Security tab → Report a vulnerab
 
 Worth knowing before you report — this plugin:
 
-- ingests **full session content** (user and assistant text) into local SQLite databases under `~/.dsh/engram/`;
+- defaults to automatic ingestion off. When enabled, light mode sends user text to the auxiliary model and eager mode also includes assistant text. Extracted memories are stored in local SQLite databases under `~/.dsh/engram/`. Check existing profiles for an explicit `ingest` setting when upgrading;
 - renders that content in the panel (loopback HTTP, see below);
 - optionally calls external LLM endpoints (the judge "Jev", remote embedders) with content you configured it to send.
 

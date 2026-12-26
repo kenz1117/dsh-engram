@@ -50,8 +50,13 @@ const MEMORY_CONTEXT_TAGS: readonly string[] = [
   DIRECTIVES_CONTEXT_TAG,
 ]
 
+const residualProtocolTag = new RegExp(
+  `</?(?:${[...MEMORY_CONTEXT_TAGS, CURRENT_USER_REQUEST_TAG, NO_PALACE_TAG].join('|')})(?:\\s[^>]*)?/?>`, 'gi',
+)
+
 /** 记忆包来源标记：turn_start 会话开始注入；tool_* 召回工具输出。 */
 export type MemoryPacketSource = 'turn_start' | 'tool_search' | 'tool_timeline' | 'tool_episode_timeline' | 'tool_review' | 'tool_facts'
+  | 'tool_examine' | 'tool_neighbors' | 'tool_tour' | 'tool_audit_forgotten' | 'tool_review_queue' | 'tool_stats'
 
 /**
  * 清洗记忆正文：剥离全部记忆上下文块（含未闭合的尾部残块，直接丢弃到标签起点）、
@@ -60,7 +65,9 @@ export type MemoryPacketSource = 'turn_start' | 'tool_search' | 'tool_timeline' 
  * @returns 可安全入库/复用的正文。
  */
 export function sanitizeProtocolText(value: string): string {
-  return normalizeWhitespace(unwrapCurrentUserRequestBlocks(stripMemoryContextBlocks(stripNoPalaceBlocks(value))))
+  const text = unwrapCurrentUserRequestBlocks(stripMemoryContextBlocks(stripNoPalaceBlocks(value)))
+  // 孤立的闭合标签也不能提前结束记忆包。
+  return normalizeWhitespace(text.replace(residualProtocolTag, ''))
 }
 
 /**

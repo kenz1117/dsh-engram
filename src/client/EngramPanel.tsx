@@ -1640,7 +1640,11 @@ function ExportMenu({ t, scope, project, toast }: {
     if (mirrorBusy) return
     setMirrorBusy(true)
     try {
-      const report = await api<{ rootDir: string; fileCount: number; memoryCount: number }>(`mirror?scope=${scope}${projectQuery}`)
+      const report = await api<{ rootDir: string; fileCount: number; memoryCount: number }>(`mirror?scope=${scope}${projectQuery}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      })
       toast.push('success', t('mirrorExportDone', { path: report.rootDir, files: report.fileCount, records: report.memoryCount }))
       setOpen(false)
     } catch (error) {
