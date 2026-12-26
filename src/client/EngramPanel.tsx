@@ -369,7 +369,8 @@ function RelChips({ ids }: { ids: readonly string[] }): React.ReactElement {
 }
 
 /** 行内审计区：属性网格 + 关系 chips + 操作时间线（review API）。 */
-function ReviewBody({ t, recordId, scope, project }: {
+function ReviewBody({ t, recordId, scope, project, onEdit }: {
+  onEdit: (record: MemoryRow) => void
   t: T
   recordId: string
   scope: 'user' | 'project' | 'shared'
@@ -408,6 +409,10 @@ function ReviewBody({ t, recordId, scope, project }: {
           </span>
         </div>
         <p className={styles.reviewContent}>{record.content}</p>
+        {record.imagery?.caption && <p>{record.imagery.caption}</p>}
+        {record.status === 'active' && (
+          <button type="button" className={styles.button} onClick={() => { onEdit(record) }}>{t('edit')}</button>
+        )}
         <dl className={styles.attrGrid}>
           <dt>{t('labelKind')}</dt>
           <dd><span className={roomPillClass(record.kind)}>{kindLabel(t, record.kind)}</span></dd>
@@ -474,16 +479,23 @@ function EditForm({ t, record, onClose, onSaved, toast }: {
   toast: ToastController
 }): React.ReactElement {
   const [content, setContent] = useState(record.content)
+  const [placard, setPlacard] = useState(record.imagery?.caption ?? '')
+  const [saving, setSaving] = useState(false)
   const [kind, setKind] = useState(record.kind)
   const [importance, setImportance] = useState(record.importance)
   const save = (): void => {
+    if (saving) return
+    setSaving(true)
     api('update', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: record.id, scope: record.scope, content, kind, importance }),
+      body: JSON.stringify({
+        id: record.id, scope: record.scope, content, kind, importance,
+        ...(placard === (record.imagery?.caption ?? '') ? {} : { placard }),
+      }),
     })
       .then(onSaved)
-      .catch((error: Error) => { toast.push('error', error.message) })
+      .catch((error: Error) => { setSaving(false); toast.push('error', error.message) })
   }
   return (
     <div className={styles.editForm}>
@@ -491,6 +503,10 @@ function EditForm({ t, record, onClose, onSaved, toast }: {
         <label className={styles.fieldLabel}>{t('labelContent')}</label>
         <textarea className={styles.input} rows={3} value={content} onChange={event => setContent(event.target.value)} />
       </div>
+      <label>
+        <span className={styles.fieldLabel}>{t('labelPlacard')}</span>
+        <input className={styles.input} value={placard} onChange={event => setPlacard(event.target.value)} />
+      </label>
       <div>
         <label className={styles.fieldLabel}>{t('labelKind')}</label>
         {/* option 的 value 保持数据层英文枚举，仅显示文本本地化。 */}
@@ -505,9 +521,10 @@ function EditForm({ t, record, onClose, onSaved, toast }: {
             onChange={event => setImportance(Number(event.target.value))} />
         </div>
       </div>
+      <p>{t(SCOPE_KEY[record.scope])} · {record.scope} · {t('editImpact')}</p>
       <div className={styles.modalFoot}>
         <button type="button" className={styles.button} onClick={onClose}>{t('cancel')}</button>
-        <button type="button" className={`${styles.button} ${styles.primary}`} onClick={save}>{t('saveWithHint')}</button>
+        <button type="button" className={`${styles.button} ${styles.primary}`} disabled={saving} onClick={save}>{t('saveWithHint')}</button>
       </div>
     </div>
   )
@@ -950,7 +967,6 @@ function RefurbCard({ t, scope, project, onSelect, onAfterAction, toast, lang }:
         }),
       })
         .then(() => {
-          reload()
           onAfterAction()
           toast.push('success', t('refurbDemoteDone'))
         })
@@ -967,20 +983,21 @@ function RefurbCard({ t, scope, project, onSelect, onAfterAction, toast, lang }:
       setBusy(true)
       // 透传 candidates：后端 runConsolidation 仅把这些 ids 当合并种子，其它条目仅在与种子相似时被并入。
       const candidates = [suggestion.primaryId, ...suggestion.candidates]
-      api<Record<string, unknown>>('consolidate', {
+      api<{ merged?: number; archived?: number; skipped?: number }>('consolidate', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ scope, candidates }),
       })
-        .then(() => {
-          reload()
+        .then((result) => {
           onAfterAction()
-          toast.push('success', t('refurbMergeDone'))
+          toast.push('success', t('refurbMergeDone', {
+            merged: result.merged ?? '—', archived: result.archived ?? '—', skipped: result.skipped ?? '—',
+          }))
         })
         .catch((error: Error) => { toast.push('error', t('refurbActionFailed', { msg: error.message })) })
         .finally(() => { setBusy(false) })
     }
-  }, [reload, onSelect, onAfterAction, toast.push, t, scope])
+  }, [onSelect, onAfterAction, toast.push, t, scope])
   if (failed !== null) return <LoadFailedLine t={t} msg={failed} onRetry={reload} />
   if (report === null) return <div className={styles.expandLoading}>{t('loading')}</div>
   return (
@@ -1005,7 +1022,13 @@ function RefurbCard({ t, scope, project, onSelect, onAfterAction, toast, lang }:
                       onClick={() => { onSelect(suggestion.primaryId) }}>
                       {labelOf(suggestion.action)}
                     </button>
-                    <div className={styles.refurbReason} title={suggestion.reason}>{suggestion.reason}</div>
+                    <div className={styles.refurbReason}>
+                      <div>{suggestion.reason}</div>
+                      <strong>{t(SCOPE_KEY[scope])} · {scope}</strong>
+                      {' · '}{suggestion.action === 'demote' ? t('refurbConfirmDemote')
+                        : suggestion.action === 'merge' ? t('refurbConfirmMerge', { n: suggestion.candidates.length + 1 })
+                        : t('refurbViewImpact')}
+                    </div>
                     <span className={styles.refurbConfidence}>{(suggestion.confidence * 100).toFixed(0)}%</span>
                     {suggestion.action === 'demote'
                       ? (
@@ -1029,7 +1052,7 @@ function RefurbCard({ t, scope, project, onSelect, onAfterAction, toast, lang }:
                           )
                         : (
                           <button type="button" className={`${styles.refurbExec} ${styles.button}`} disabled={busy}
-                            onClick={() => { execute(suggestion) }}>{t('refurbExecute')}</button>
+                            onClick={() => { execute(suggestion) }}>{t('refurbView')}</button>
                         )}
                   </div>
                   {primary !== null && (
@@ -2498,7 +2521,8 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
               </header>
               <div className={styles.drawerBody}>
                 {expanded.kind === 'review'
-                  ? <ReviewBody t={t} recordId={expanded.record.id} scope={expanded.record.scope} project={projectSelector} />
+                  ? <ReviewBody key={expanded.record.id} t={t} recordId={expanded.record.id} scope={expanded.record.scope}
+                      project={projectSelector} onEdit={record => { toggleRecord(record, 'edit') }} />
                   : <EditForm t={t} record={expanded.record} onClose={() => { setExpanded(null) }}
                       onSaved={() => { setExpanded(null); reload() }} toast={toast} />}
               </div>
@@ -2638,7 +2662,7 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
                   <h4 className={styles.sectionTitle}>{t('refurbTitle')}</h4>
                 </div>
                 <div className={styles.panelCard}>
-                  <RefurbCard t={t} scope={scope} project={projectSelector} onSelect={openReview} onAfterAction={reload} toast={toast} lang={lang} />
+                  <RefurbCard key={`${scope}-${projectSelector ?? ''}-${reloadTick}`} t={t} scope={scope} project={projectSelector} onSelect={openReview} onAfterAction={reload} toast={toast} lang={lang} />
                 </div>
               </section>
             </div>

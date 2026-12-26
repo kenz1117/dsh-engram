@@ -1946,7 +1946,8 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             if (body === null) return
             if (typeof body.id !== 'string' || body.id === '') { json(res, 400, { error: 'id required' }); return }
             adoptBodySelector(body)
-            const scope = scopeOf(typeof body.scope === 'string' ? body.scope : null, 'user')
+            // update 与 engram_update 的缺省作用域一致。面板始终显式传入记录的 scope。
+            const scope = scopeOf(typeof body.scope === 'string' ? body.scope : null, route === 'update' ? 'project' : 'user')
             const store = await storeFor(scope)
             if (route === 'update') {
               if (typeof body.content !== 'string' || body.content.trim() === '') { json(res, 400, { error: 'content required' }); return }
@@ -1955,6 +1956,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
                   id: body.id as never,
                   scope,
                   content: body.content,
+                  ...(typeof body.placard === 'string' ? { placard: body.placard } : {}),
                   ...(typeof body.kind === 'string' && ['fact', 'preference', 'decision', 'episode', 'skill'].includes(body.kind)
                     ? { kind: body.kind as EngramKind }
                     : {}),

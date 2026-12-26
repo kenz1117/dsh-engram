@@ -42,6 +42,7 @@ export interface TelemetrySnapshot {
 
 /** 列表/详情用的记忆视图（宿主 /api/engram/list 的行结构）。 */
 export interface MemoryRow {
+  readonly imagery?: { readonly caption: string }
   readonly id: string
   /** 稳定逻辑身份（v15）；修正后不变。列表行可能缺省（旧后端），显示层按 id 回退。 */
   readonly memoryId?: string

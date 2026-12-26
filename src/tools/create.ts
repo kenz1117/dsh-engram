@@ -1194,13 +1194,12 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
       const input = args as { id: string; content: string; scope?: unknown; kind?: EngramKind; placard?: unknown }
       const scope = scopeOf(input.scope, 'project')
       const store = await deps.openStore(scope)
-      const imagery = placardOf(input.placard)
       const record = await updateMemory({ store, embedder: deps.embedder }, {
         id: input.id as never,
         scope,
         content: input.content,
         ...(input.kind === undefined ? {} : { kind: input.kind }),
-        ...(imagery === undefined ? {} : { imagery }),
+        ...(typeof input.placard === 'string' ? { placard: input.placard } : {}),
       })
       if (record === undefined) throw new Error(message('tool.updateNotFound', { id: input.id, scope }))
       return { id: record.id, superseded: input.id }
