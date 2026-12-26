@@ -78,9 +78,10 @@ const ITEM = (selected) => `
 
 const REFURB_ARMED = `
 <div class="refurbItem"><div class="refurbRow"><button class="refurbBadge">合并</button>
-<div class="refurbReason">与 1 条记忆内容前 20 字重复，建议蒸馏合并。</div>
+<div class="refurbReason"><div>与 1 条记忆内容前 20 字重复。</div>
+<strong>项目 · project</strong> · 以这 2 条为起点整理本库。可能合并其他相似记忆并归档旧版，也会归档低重要性的旧记忆。</div>
 <span class="refurbConfidence">60%</span>
-<button class="refurbExec button confirmArmed">确认合并 2 条相似记忆？将触发 engram_distill 把它们归纳为 1 条高层规律。</button></div></div>`
+<button class="refurbExec button confirmArmed">确认整理当前项目中的相似记忆并归档旧版本与低重要性条目</button></div></div>`
 
 const DRAWER = `
 <div class="drawerLayer"><div class="drawer" style="position:relative">
@@ -142,6 +143,8 @@ r.headerOrder = title.top < subtitle.top && subtitle.top < tabs.top;
 const armed = document.querySelector('.confirmArmed');
 r.armedOverflow = box(armed).right > box(armed.closest('.refurbItem')).right;
 r.armedW = box(armed).width;
+const reason = document.querySelector('.refurbReason');
+r.reasonVisible = reason.scrollHeight <= reason.clientHeight + 1 && reason.scrollWidth <= reason.clientWidth + 1;
 // 5. 抽屉正文占满 + id 芯片单行
 const drawerBody = box(document.querySelector('.drawerBody'));
 const reviewContent = box(document.querySelector('.reviewContent'));
@@ -207,6 +210,7 @@ check(r.railW >= 120 && r.railW <= 150, 'rail 列宽固定不塌', `width=${r.ra
 check(r.titleCount === 1, '页面标题唯一（legend 泄漏会变成两个）', `count=${r.titleCount}`)
 check(r.headerOrder === true, '顺序：标题 → 副标题 → 二级导航', `order=${r.headerOrder}`)
 check(r.armedOverflow === false, '确认按钮长标签不撑出所在行', `overflow=${r.armedOverflow}`)
+check(r.reasonVisible, '翻新卡片的作用域与写入影响完整可见', 'impact clipped')
 check(r.armedW <= 280, '确认态按钮宽度有绝对上限（24em 截断，不随标签长度增长）', `width=${r.armedW}`)
 check(r.drawerContentW >= r.drawerBodyW - 40, '抽屉正文占满宽度（容差=两侧 padding）', `content=${r.drawerContentW} body=${r.drawerBodyW}`)
 check(r.identityCodeH < 20, '身份芯片单行（uuid 不拆两行）', `height=${r.identityCodeH}`)
