@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -5,6 +6,11 @@ import { resolveConfig } from '../src/config.ts'
 import type { EngramConfig } from '../src/config.ts'
 
 describe('resolveConfig', () => {
+  it('发布补丁不覆盖自动摄取的默认关闭状态（#86）', () => {
+    const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+    expect(patch).not.toMatch(/^\s*ingest\s*:/m)
+  })
+
   it('поля Jev прежнего формата не мешают разбору и предупреждают один раз', () => {
     // Конфигурация, написанная до переезда ключа к провайдеру хоста: разбор её пропускает,
     // но человеку один раз говорят, что ключ и адрес больше не читаются.

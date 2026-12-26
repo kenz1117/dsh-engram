@@ -1358,7 +1358,8 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             json(res, 200, { ...result, embedded })
             return
           }
-          if (req.method === 'GET' && route === 'mirror') {
+          if (req.method === 'POST' && route === 'mirror') {
+            if (!guardWrite(req, res, lan, trustedHosts)) return
             // 镜像导出：与 engram_export format=markdown-mirror 同语义，HTTP 路由版（面板「导出镜像」按钮 fetch 调用）。
             // attachment 头兜底：即使被当 URL 直开也走下载而不是 webview 顶层导航（实机报告导航会把面板带崩）。
             const scope = scopeOf(url.searchParams.get('scope'), 'user')
@@ -1852,7 +1853,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             // разойтись с тем, что реально ушло в запрос.
             json(res, 200, {
               ...await testJevConnection(connection),
-              ...(endpoint === undefined ? {} : { endpoint }),
+              endpoint: new URL(connection.endpoint).origin,
               model,
               timeoutMs: base.timeoutMs,
             })

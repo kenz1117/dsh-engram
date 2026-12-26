@@ -1,9 +1,11 @@
 /**
  * 导入 payload 的结构校验（engram_import 工具与面板 POST /api/engram/import 共用）。
- * 只做结构/枚举校验与字段裁剪，不触库；语义层面的去重分类在 store.importData。
+ * 做结构/枚举校验、字段裁剪与文本清洗，不触库；语义层面的去重分类在 store.importData。
  * @module @kenz1117/dsh-engram/store/import
  */
 
+import { redactSecrets } from '../security/redact.ts'
+import { sanitizeProtocolText } from '../security/sanitize.ts'
 import type { EngramEmbedder } from '../embedder/interface.ts'
 import { asEntityId, asMemoryId } from '../types.ts'
 import type { EngramScope, EngramEdgeType, EngramKind, EngramStatus, EntityRecord, ExportData, MemoryEdge, MemoryId, MemoryRecord } from '../types.ts'
@@ -21,12 +23,16 @@ const isStr = (v: unknown): v is string => typeof v === 'string'
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 const oneOf = <T extends string>(v: unknown, allowed: readonly T[]): v is T => isStr(v) && (allowed as readonly string[]).includes(v)
 
+// JSON 与 Markdown 的预览、去重和提交均使用同一份清洗后的文本。
+const cleanText = (text: string): string => redactSecrets(sanitizeProtocolText(text))
+
 const parseRecord = (raw: unknown, index: number): MemoryRecord | string => {
   if (!isObj(raw)) return `records[${index}] 不是对象`
   const id = raw.id
   if (!isStr(id) || id.trim() === '') return `records[${index}].id 缺失或为空`
-  const content = raw.content
-  if (!isStr(content)) return `records[${index}].content 不是字符串`
+  if (!isStr(raw.content)) return `records[${index}].content 不是字符串`
+  const content = cleanText(raw.content)
+  if (!content) return `records[${index}].content 清洗后为空`
   if (!oneOf(raw.scope, SCOPES)) return `records[${index}].scope 非法：${JSON.stringify(raw.scope)}`
   if (!oneOf(raw.kind, KINDS)) return `records[${index}].kind 非法：${JSON.stringify(raw.kind)}`
   if (!oneOf(raw.status, STATUSES)) return `records[${index}].status 非法：${JSON.stringify(raw.status)}`
@@ -79,8 +85,8 @@ const parseRecord = (raw: unknown, index: number): MemoryRecord | string => {
     ...(isObj(raw.imagery) && isStr(raw.imagery.caption) && Array.isArray(raw.imagery.sensoryTags)
       && isNum(raw.imagery.emotionalValence) && typeof raw.imagery.provisional === 'boolean' ? {
       imagery: {
-        caption: raw.imagery.caption,
-        sensoryTags: raw.imagery.sensoryTags.filter(isStr),
+        caption: cleanText(raw.imagery.caption),
+        sensoryTags: raw.imagery.sensoryTags.filter(isStr).map(cleanText).filter(Boolean),
         emotionalValence: raw.imagery.emotionalValence,
         provisional: raw.imagery.provisional,
       },
@@ -110,6 +116,8 @@ const parseEntity = (raw: unknown, index: number): EntityRecord | string => {
   if (!isObj(raw)) return `entities[${index}] 不是对象`
   if (!isStr(raw.id) || raw.id.trim() === '') return `entities[${index}].id 缺失或为空`
   if (!isStr(raw.name) || raw.name.trim() === '') return `entities[${index}].name 缺失或为空`
+  const name = cleanText(raw.name)
+  if (!name) return `entities[${index}].name 清洗后为空`
   if (!oneOf(raw.kind, ['person', 'project', 'tool', 'concept', 'other'] as const)) {
     return `entities[${index}].kind 非法：${JSON.stringify(raw.kind)}`
   }
@@ -120,9 +128,9 @@ const parseEntity = (raw: unknown, index: number): EntityRecord | string => {
   if (!isNum(entityUpdatedAt)) return `entities[${index}].updatedAt 不是有限数字`
   return {
     id: asEntityId(raw.id),
-    name: raw.name,
+    name,
     kind: raw.kind,
-    aliases: raw.aliases,
+    aliases: raw.aliases.map(cleanText).filter(Boolean),
     createdAt: entityCreatedAt,
     updatedAt: entityUpdatedAt,
   } satisfies EntityRecord
@@ -210,10 +218,10 @@ export function parseMarkdownExport(raw: string, scope: EngramScope): { data: Ex
     if (record === null) continue
     const status = record[1]
     const kind = record[2]
-    const content = record[3]
+    const content = cleanText(record[3] ?? '')
     const id = record[4]
     const importanceRaw = record[5]
-    if (status === undefined || kind === undefined || content === undefined || content === ''
+    if (status === undefined || kind === undefined || content === ''
       || id === undefined || id === '' || importanceRaw === undefined) continue
     if (!oneOf(status, STATUSES) || !oneOf(kind, KINDS)) continue
     const importance = Number(importanceRaw)

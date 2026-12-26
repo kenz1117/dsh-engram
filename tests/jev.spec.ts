@@ -147,36 +147,24 @@ describe('askNoul', () => {
     expect(((fetchMock.mock.calls[1] as [string, RequestInit])[1].headers as Record<string, string>)['x-opencode-session']).toBeUndefined()
   })
 
-  // #46：「失败（HTTP）」不给排查线索——MissingSessionID / Model is unavailable /
-  // Insufficient funds 三种处境的可操作信息全在上游响应体里，要摘录进错误文案。
-  it('#46 回归:HTTP 错误带上游 error.message 摘录（两种 JSON 形状）', async () => {
-    stubFetch({ error: { message: '400 MissingSessionID: missing x-opencode-session header' } }, 400)
-    await expect(askNoul(connection, 's', [{ id: 'q', instructions: 'i' }]))
-      .rejects.toThrow(/HTTP 400.*MissingSessionID: missing x-opencode-session header/)
-    stubFetch({ type: 'error', error: { message: 'Insufficient funds' } }, 402)
-    await expect(askNoul(connection, 's', [{ id: 'q', instructions: 'i' }]))
-      .rejects.toThrow(/HTTP 402.*Insufficient funds/)
-  })
-
-  it('#46 回归:非 JSON 错误体取原文截断（200 字符加省略号）', async () => {
-    const body = 'Model is unavailable. '.repeat(20)
-    // 直接给非 JSON 原文（stubFetch 会 stringify 成合法 JSON，走的是另一条摘录分支）。
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(body, { status: 503 })))
-    const caught: unknown = await askNoul(connection, 's', [{ id: 'q', instructions: 'i' }]).catch(
-      (reason: unknown) => reason,
-    )
-    expect(caught).toBeInstanceOf(JevCallError)
-    const error = caught as JevCallError
-    expect(error.kind).toBe('http')
-    expect(error.status).toBe(503)
-    expect(error.message).toContain(` — ${body.slice(0, 200)}…`)
-    expect(error.message.endsWith('…')).toBe(true)
-  })
-
-  it('#46 回归:空错误体不带摘录后缀', async () => {
+  it('空错误体只返回 HTTP 状态', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 500 })))
     await expect(askNoul(connection, 's', [{ id: 'q', instructions: 'i' }]))
-      .rejects.toThrow(`jev: HTTP 500 from ${connection.endpoint}`)
+      .rejects.toEqual(new JevCallError('http', 'jev: HTTP 500', 500))
+  })
+
+  it('#46 / #86 保留常见故障提示，不带上游原文和地址', async () => {
+    stubFetch({ error: { message: '400 MissingSessionID: missing x-opencode-session header' } }, 400)
+    await expect(askNoul(connection, 's', [{ id: 'q', instructions: 'i' }]))
+      .rejects.toThrow(/^jev: HTTP 400 — MissingSessionID$/)
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('Model is unavailable. private text', { status: 503 })))
+    expect((await testJevConnection(connection)).error).toBe('jev: HTTP 503 — Model is unavailable')
+  })
+
+  it.each(['systemone', 'chat'] as const)('连接测试 %s 不回显凭据、路径或未知错误体', async (protocol) => {
+    stubFetch({ error: { message: `invalid key: Bearer ${connection.apiKey}` } }, 401)
+    const result = await testJevConnection({ ...connection, protocol, endpoint: 'https://jev.test/private?key=secret' })
+    expect(result).toMatchObject({ ok: false, kind: 'http', status: 401, error: 'jev: HTTP 401' })
   })
 })
 
