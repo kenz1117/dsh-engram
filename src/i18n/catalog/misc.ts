@@ -46,7 +46,7 @@ export const zh = {
   'misc.refurbMergeReason': '与 {count} 条记忆内容前 20 字重复，建议蒸馏合并。',
   'misc.refurbReviewReason': '重要性 {importance} 但从未被参观，可能埋没在走廊，建议复习。',
   'misc.refurbSplitReason': '内容长度 {length} > 400，建议拆为多条独立记忆。',
-  'misc.refurbNoPlacardReason': '{slot}未挂门牌：宫殿纪律要求每个标记唯一、差异化、带日期，建议用 engram_update 的 placard 参数补挂。',
+  'misc.refurbNoPlacardReason': '{slot}未挂门牌：宫殿纪律要求每个标记唯一、差异化、带日期，可在详情中点「修缮」补挂。',
   'misc.refurbLowPlacardReason': '{slot}门牌得分 {score} < 0.5（不合唯一/差异化/带日期纪律），建议重写铭牌。',
   // imagery/score.ts
   // 2026-10-11, A-16: здесь стояло «imagery» — внутреннее имя поля (ImageryLabel, колонка
@@ -114,7 +114,7 @@ export const en = {
   'misc.refurbMergeReason': 'the first 20 characters duplicate {count} other memories; consider distilling and merging them.',
   'misc.refurbReviewReason': 'importance {importance} but never visited; it may be buried in a corridor, so review is recommended.',
   'misc.refurbSplitReason': 'content length {length} > 400; consider splitting it into several independent memories.',
-  'misc.refurbNoPlacardReason': '{slot}no placard yet: palace discipline requires every marker to be unique, distinctive and date-anchored; add one with the placard parameter of engram_update.',
+  'misc.refurbNoPlacardReason': '{slot}no placard yet. Open the details and edit the memory to add a distinctive placard with a date.',
   'misc.refurbLowPlacardReason': '{slot}placard score {score} < 0.5 (violates the unique/distinctive/date-anchored discipline); rewrite the placard.',
   // imagery/score.ts
   // 2026-10-11, A-16: полное пояснение — в китайском блоке выше; наружный параметр называется placard.

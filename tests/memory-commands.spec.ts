@@ -26,6 +26,19 @@ function embedderWith(embed: EngramEmbedder['embed']): EngramEmbedder {
 }
 
 describe('updateMemory application command', () => {
+  it('修缮门牌保留逻辑身份与感官信息，留空不清除已有门牌（#19）', async () => {
+    const imagery = { caption: '旧门牌', sensoryTags: ['灯光'], emotionalValence: 0.3, provisional: true }
+    const old = await store.write({ scope: 'user', kind: 'fact', content: '同一正文', imagery })
+    const deps = { store, embedder: Promise.resolve(undefined) }
+    const input = { scope: old.scope, content: old.content }
+    const updated = await updateMemory(deps, { ...input, id: old.id, placard: '新门牌' })
+    expect(updated?.imagery).toEqual({ ...imagery, caption: '新门牌', provisional: false })
+    expect(updated?.memoryId).toBe(old.memoryId)
+    expect((await store.get(old.id))?.status).toBe('archived')
+    const next = await updateMemory(deps, { ...input, id: updated!.id, placard: '  ' })
+    expect(next?.imagery).toEqual(updated?.imagery)
+  })
+
   it('统一剥离协议与脱敏，并用最终正文重嵌', async () => {
     const old = await store.write({
       scope: 'user',

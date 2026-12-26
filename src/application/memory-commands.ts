@@ -9,7 +9,7 @@ import { message } from '../i18n/messages.ts'
 import { redactSecrets } from '../security/redact.ts'
 import { sanitizeProtocolText } from '../security/sanitize.ts'
 import type { EngramStore } from '../store/interface.ts'
-import type { EngramKind, EngramScope, ImageryLabel, MemoryId, MemoryRecord } from '../types.ts'
+import type { EngramKind, EngramScope, MemoryId, MemoryRecord } from '../types.ts'
 import { EngramError } from '../types.ts'
 
 export interface UpdateMemoryCommand {
@@ -18,7 +18,7 @@ export interface UpdateMemoryCommand {
   readonly content: string
   readonly kind?: EngramKind
   readonly importance?: number
-  readonly imagery?: ImageryLabel
+  readonly placard?: string
 }
 
 export interface MemoryCommandDeps {
@@ -42,6 +42,13 @@ export async function updateMemory(
   const old = await deps.store.get(input.id) ?? await deps.store.getMemory(input.id)
   if (old === undefined) return undefined
 
+  // 只改门牌时保留原有的感官标签与情绪值。留空沿用旧门牌。
+  const caption = redactSecrets(sanitizeProtocolText(input.placard ?? ''))
+  const imagery = caption === '' ? undefined : {
+    caption, sensoryTags: old.imagery?.sensoryTags ?? [],
+    emotionalValence: old.imagery?.emotionalValence ?? 0, provisional: false,
+  }
+
   let embedding: Float32Array | null = null
   const embedder = await deps.embedder
   if (embedder !== undefined) {
@@ -55,6 +62,6 @@ export async function updateMemory(
     content,
     embedding,
     ...(input.importance === undefined ? {} : { importance: Math.min(1, Math.max(0, input.importance)) }),
-    ...(input.imagery === undefined ? {} : { imagery: input.imagery }),
+    ...(imagery === undefined ? {} : { imagery }),
   })
 }
