@@ -64,11 +64,10 @@ function finishError(finish: FinishReason): Error | undefined {
     case 'stop':
       return undefined
     case 'error':
-    case 'aborted': {
-      const error = new Error(finish.failure.message) as Error & { code?: string }
-      error.code = finish.failure.code
-      return error
-    }
+      // 与适配器直接抛出的 LlmError 保持一致，保留 HTTP 状态和原始错误码（#84）。
+      return Object.assign(new Error(finish.failure.message), { code: finish.failure.code, failure: finish.failure })
+    case 'aborted':
+      return Object.assign(new Error(finish.failure.message), { name: 'AbortError', code: finish.failure.code })
     case 'max-tokens': {
       // code 打上可判别标记：摄取端按 code 识别「输出超预算」并触发切块重试（#42 附带报告）。
       const error = new Error(message('llm.finishMaxTokens')) as Error & { code?: string }
@@ -101,6 +100,49 @@ export function isAbortError(error: unknown): boolean {
   if (error === null || typeof error !== 'object') return false
   const candidate = error as { code?: unknown; name?: unknown }
   return candidate.code === 'ABORTED' || candidate.code === 'ABORT_ERR' || candidate.name === 'AbortError'
+}
+
+/** 表示「目标模型不存在」的确定性错误码集合（统一大写比较，覆盖 model_not_found / MODEL_NOT_FOUND / UNKNOWN_MODEL）。 */
+const MODEL_NOT_FOUND_CODES: ReadonlySet<string> = new Set([
+  'MODEL_NOT_FOUND',
+  'UNKNOWN_MODEL',
+])
+
+/** 摄取重试和失败审计共用错误码。嵌套的 code 不应覆盖宿主明确报告的限流、超时等错误。 */
+export function llmErrorCode(error: unknown): string | undefined {
+  const err = error as { code?: unknown; failure?: { code?: unknown } } | null
+  if (typeof err?.code === 'string' && err.code !== '') return err.code
+  const code = err?.failure?.code
+  return typeof code === 'string' && code !== '' ? code : undefined
+}
+
+/** pi-ai 将提供商的错误对象序列化为「404: {…}」。仅解码宿主确认的 404，忽略自由文本。 */
+function isPiAiModelNotFound(failure: { status?: unknown; message?: unknown } | undefined): boolean {
+  const prefix = '404: '
+  if (failure?.status !== 404 || typeof failure.message !== 'string' || !failure.message.startsWith(prefix)) return false
+  try {
+    const body: unknown = JSON.parse(failure.message.slice(prefix.length))
+    if (body === null || typeof body !== 'object') return false
+    return ('code' in body && body.code === 'model_not_found') || ('type' in body && body.type === 'model_not_found')
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 判别「目标模型不存在」的确定性错误（#84）：模型已改名或下线时，用同一日志路由重放
+ * 只会反复报相同错误，持续空烧后端。按结构化错误码识别（adapter 抛 LlmError 的 code /
+ * failure.code，或 finishError 挂出的 failure.code），不匹配自由文本消息。
+ * 注意不包含 NO_ADAPTER（provider 未注册可能是启动期瞬时状态）或限流/超时/取消。
+ */
+export function isModelNotFoundError(error: unknown): boolean {
+  if (isAbortError(error)) return false
+  const code = llmErrorCode(error)
+  if (code === undefined) return false
+  if (MODEL_NOT_FOUND_CODES.has(code.toUpperCase())) return true
+  if (code !== 'INVALID_REQUEST' && code !== 'PI_AI_ERROR') return false
+  const candidate = error as { failure?: { status?: unknown; message?: unknown } }
+  return isPiAiModelNotFound(candidate.failure)
 }
 
 /** 一次辅助调用的收尾信息：终止原因与 token 用量（用量缺失时省略对应字段）。 */
