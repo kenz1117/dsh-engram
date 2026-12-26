@@ -141,6 +141,8 @@ export interface HistoryBackfillDeps {
   readonly embedder: EmbedderHandle
   readonly mode: Exclude<IngestMode, 'off'>
   readonly routeOverride: LlmRoute | undefined
+  /** 宿主实时默认路由：仅在无显式覆盖且日志路由命中 model_not_found 时做同 provider 单次 fallback（#84）。 */
+  readonly fallbackRoute?: LlmRoute
   readonly call: (params: Parameters<IngestDeps['call']>[0] & { sessionId: string }) => Promise<string>
   readonly logRequest: IngestDeps['logRequest']
   /**
@@ -460,6 +462,7 @@ export async function runHistoryBackfill(
           embedder: deps.embedder,
           mode: deps.mode,
           routeOverride,
+          ...(routeOverride === undefined && deps.fallbackRoute !== undefined ? { fallbackRoute: deps.fallbackRoute } : {}),
           call,
           logRequest: deps.logRequest,
           ...(judge === undefined ? {} : { judge }),
@@ -510,6 +513,7 @@ export async function runHistoryBackfill(
       logRequest: deps.logRequest,
       mode: deps.mode,
       routeOverride,
+      ...(routeOverride === undefined && deps.fallbackRoute !== undefined ? { fallbackRoute: deps.fallbackRoute } : {}),
       signal,
       // 摘要请求挂在会话最后一轮的 round 上（请求日志按轮次归档，摘要是会话级收尾动作）。
       round: candidate.turns[candidate.turns.length - 1],

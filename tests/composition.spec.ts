@@ -53,20 +53,24 @@ afterEach(async () => {
 })
 
 /** 记录 llm 替身收到的调用参数（断言辅助调用的路由与会话归属）。 */
-const llmCalls: { route?: unknown; provider?: unknown; model?: unknown; sessionId?: unknown }[] = []
+const llmCalls: { route?: unknown; provider?: unknown; model?: unknown; sessionId?: unknown; purpose?: unknown }[] = []
 
 /**
- * 替身的可切换行为：设置后 stream 先等 delayMs 再返回一段文本；不设置时仍是
- * 「离线即抛」（现有用例依赖这个默认）。#70 用例靠它制造「卸载先关库」的窗口。
+ * 替身的可切换行为：设置后 stream 先等 delayMs 再返回一段文本（或按 respond 回调按路由响应/抛错）；
+ * 不设置时仍是「离线即抛」（现有用例依赖这个默认）。#70 用例靠它制造「卸载先关库」的窗口。
  */
-let llmBehavior: { delayMs: number, text: string } | undefined
+let llmBehavior: {
+  delayMs: number
+  text?: string
+  respond?: (params: { provider?: string; model?: string; purpose?: string }) => string
+} | undefined
 
 /** llm 服务替身：辅助调用端点存在但不可用（摄取/蒸馏运行时失败路径不属于本测试）。 */
 const llmDouble = {
   name: 'test-engram-llm',
   apply(ctx: Context): void {
     ctx.provide('llm', {
-      stream: async function* (params: { route?: unknown; provider?: unknown; model?: unknown; sessionId?: unknown }) {
+      stream: async function* (params: { route?: unknown; provider?: string; model?: string; purpose?: string; sessionId?: unknown }) {
         llmCalls.push(params)
         const behavior = llmBehavior
         if (behavior === undefined) {
@@ -75,10 +79,11 @@ const llmDouble = {
           yield params
         }
         await new Promise(resolve => setTimeout(resolve, behavior.delayMs))
+        const text = behavior.respond !== undefined ? behavior.respond(params) : (behavior.text ?? '')
         // 最小合法流：block-start → text-delta → block-end → finish(stop)。
         yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: behavior.text }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: behavior.text } }
+        yield { type: 'text-delta', index: 0, text }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } }
         yield { type: 'finish', reason: { kind: 'stop' } }
       },
       // 模型清单（面板「辅助模型」下拉的数据源）。
@@ -1265,6 +1270,163 @@ describe('dsh-engram real Loader composition', () => {
       expect(llmCalls.length).toBeGreaterThan(0)
       expect(llmCalls.every(entry => entry.sessionId === 'sess-foreign-owner')).toBe(true)
       expect(llmCalls.some(entry => entry.sessionId === 'sess-first-sub')).toBe(false)
+    } finally {
+      llmBehavior = undefined
+    }
+  })
+
+  it('通过可选宿主服务 agentDefaultModel 做同 provider 单次 fallback，并遵循后置 model/selection（#84）', { timeout: 60_000 }, async () => {
+    llmCalls.length = 0
+    const loaded = await loadComposition(["    ingest: 'light'"])
+    loaded.provide('agentDefaultModel' as never, {
+      currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-v4-live' }),
+    } as never)
+    llmBehavior = {
+      delayMs: 10,
+      respond: (params) => {
+        if (params.model === 'deepseek-stale') {
+          throw Object.assign(new Error('model deepseek-stale not found'), { code: 'MODEL_NOT_FOUND' })
+        }
+        if (params.purpose === 'engram-dictionary-fill') return JSON.stringify({ 'Memory Profile': '记忆画像' })
+        return params.purpose === 'engram-session-summary'
+          ? '实时默认模型兜底生成的摘要'
+          : JSON.stringify([{ content: '通过同 provider fallback 写入的记忆', kind: 'fact', importance: 0.7 }])
+      },
+    }
+    try {
+      // 1. 旧 request/header 失效 → 经 ctx.get('agentDefaultModel').currentSelection() 同 provider 重试一次成功（含摘要）。
+      const staleSession = {
+        id: 'sess-stale-live-fallback',
+        header: { cwd: process.cwd() },
+        snapshotEvents: () => [
+          { type: 'turn/start', data: { turn: 1 }, seq: 1, time: Date.now() },
+          { type: 'user/message', data: { content: [{ type: 'text', text: '记住：生产环境使用 deepseek-v4-live。' }] }, seq: 2, time: Date.now() },
+          { type: 'request/header', data: { header: { config: { provider: 'deepseek', model: 'deepseek-stale' } } }, seq: 3, time: Date.now() },
+        ],
+      }
+      loaded.emit('session/disposed', staleSession as never)
+      await new Promise(resolve => setTimeout(resolve, 400))
+
+      // 2. 后置 model/selection 直接生效，无需走旧 header 也不触发失败重试。
+      const switchedSession = {
+        id: 'sess-switched-selection',
+        header: { cwd: process.cwd() },
+        snapshotEvents: () => [
+          { type: 'turn/start', data: { turn: 1 }, seq: 1, time: Date.now() },
+          { type: 'user/message', data: { content: [{ type: 'text', text: '切换模型后立即结束会话。' }] }, seq: 2, time: Date.now() },
+          { type: 'request/header', data: { header: { config: { provider: 'deepseek', model: 'deepseek-stale' } } }, seq: 3, time: Date.now() },
+          { type: 'model/selection', data: { provider: 'deepseek', model: 'deepseek-selected' }, seq: 4, time: Date.now() },
+        ],
+      }
+      loaded.emit('session/disposed', switchedSession as never)
+      await new Promise(resolve => setTimeout(resolve, 400))
+
+      // 3. 首轮尚无 request/header 时，preStep 仍可用 agentDefaultModel 补齐共享 state.route 供词典/回填复用。
+      const emitter = loaded as unknown as { emit: (name: string, ...args: unknown[]) => unknown }
+      await (emitter.emit('agent/pre-step', {
+        agent: { id: 'sess-cold-route', session: { id: 'sess-cold-route', header: { cwd: process.cwd() }, snapshotEvents: () => [] } },
+        step: 1,
+        turn: 1,
+        signal: new AbortController().signal,
+      }, async () => ({ kind: 'enter', messages: [] })) as Promise<unknown>)
+      llmCalls.length = 0
+      const filled = await call(loaded.webServer.port, 'POST', '/api/engram/dictionary-fill', { set: 'messages', terms: ['Memory Profile'] })
+      expect(filled.status).toBe(200)
+      expect(llmCalls.some(entry => entry.provider === 'deepseek' && entry.model === 'deepseek-v4-live')).toBe(true)
+
+      await loaded.fiber.dispose()
+      context = undefined
+      const { DatabaseSync } = await import('node:sqlite')
+      const userDb = new DatabaseSync(join(root!, 'engram', 'user.db'))
+      const projectDb = new DatabaseSync(join(root!, 'engram', resolveProjectIdentity(process.cwd()).dbName))
+      try {
+        const done1 = userDb.prepare('SELECT COUNT(*) AS n FROM op_log WHERE op = ? AND detail = ?').get(INGEST_DONE_OP, encodeTurnKey('sess-stale-live-fallback', 1)) as { n: number }
+        const done2 = userDb.prepare('SELECT COUNT(*) AS n FROM op_log WHERE op = ? AND detail = ?').get(INGEST_DONE_OP, encodeTurnKey('sess-switched-selection', 1)) as { n: number }
+        const reqRoutes = (userDb.prepare('SELECT detail FROM op_log WHERE op = ?').all('ingest-request') as { detail: string }[])
+          .map(row => (JSON.parse(row.detail) as { route?: { provider?: string; model?: string } }).route)
+        const summary = projectDb.prepare('SELECT summary FROM session_summaries WHERE session_id = ?').get('sess-stale-live-fallback') as { summary: string } | undefined
+        expect(done1.n).toBe(1)
+        expect(done2.n).toBe(1)
+        expect(summary?.summary).toBe('实时默认模型兜底生成的摘要')
+        // 实际尝试过的每条路由都落了 ingest-request 审计行。
+        expect(reqRoutes).toContainEqual({ provider: 'deepseek', model: 'deepseek-stale' })
+        expect(reqRoutes).toContainEqual({ provider: 'deepseek', model: 'deepseek-v4-live' })
+        expect(reqRoutes).toContainEqual({ provider: 'deepseek', model: 'deepseek-selected' })
+      } finally {
+        userDb.close()
+        projectDb.close()
+      }
+    } finally {
+      llmBehavior = undefined
+    }
+  })
+
+  it('agentDefaultModel 缺席（no-service）、路由未变（unchanged-route）、跨 provider 与显式覆盖均不越界重试（#84）', { timeout: 60_000 }, async () => {
+    llmCalls.length = 0
+    // 1. no-service：未挂载 agentDefaultModel 时插件照常加载，model_not_found 只调用 1 次即终态 skip。
+    const loadedNoSvc = await loadComposition(["    ingest: 'light'"])
+    llmBehavior = {
+      delayMs: 10,
+      respond: () => { throw Object.assign(new Error('missing model'), { code: 'MODEL_NOT_FOUND' }) },
+    }
+    try {
+      loadedNoSvc.emit('session/disposed', {
+        id: 'sess-no-svc',
+        header: { cwd: process.cwd() },
+        snapshotEvents: () => [
+          { type: 'turn/start', data: { turn: 1 }, seq: 1, time: Date.now() },
+          { type: 'user/message', data: { content: [{ type: 'text', text: '无服务场景测试内容' }] }, seq: 2, time: Date.now() },
+          { type: 'request/header', data: { header: { config: { provider: 'deepseek', model: 'deepseek-stale' } } }, seq: 3, time: Date.now() },
+        ],
+      } as never)
+      await new Promise(resolve => setTimeout(resolve, 350))
+      expect(llmCalls).toHaveLength(1)
+
+      // 2. unchanged-route + 跨 provider：挂载 agentDefaultModel 但返回同模型或不同 provider，均只调用 1 次。
+      let selection: { provider: string; model: string } = { provider: 'deepseek', model: 'deepseek-stale' }
+      loadedNoSvc.provide('agentDefaultModel' as never, { currentSelection: () => selection } as never)
+      llmCalls.length = 0
+      loadedNoSvc.emit('session/disposed', {
+        id: 'sess-unchanged',
+        header: { cwd: process.cwd() },
+        snapshotEvents: () => [
+          { type: 'turn/start', data: { turn: 1 }, seq: 1, time: Date.now() },
+          { type: 'user/message', data: { content: [{ type: 'text', text: '未变化路由场景测试内容' }] }, seq: 2, time: Date.now() },
+          { type: 'request/header', data: { header: { config: { provider: 'deepseek', model: 'deepseek-stale' } } }, seq: 3, time: Date.now() },
+        ],
+      } as never)
+      await new Promise(resolve => setTimeout(resolve, 350))
+      expect(llmCalls).toHaveLength(1)
+
+      selection = { provider: 'other-provider', model: 'other-model' }
+      llmCalls.length = 0
+      loadedNoSvc.emit('session/disposed', {
+        id: 'sess-cross-provider',
+        header: { cwd: process.cwd() },
+        snapshotEvents: () => [
+          { type: 'turn/start', data: { turn: 1 }, seq: 1, time: Date.now() },
+          { type: 'user/message', data: { content: [{ type: 'text', text: '跨 provider 拒绝场景测试内容' }] }, seq: 2, time: Date.now() },
+          { type: 'request/header', data: { header: { config: { provider: 'deepseek', model: 'deepseek-stale' } } }, seq: 3, time: Date.now() },
+        ],
+      } as never)
+      await new Promise(resolve => setTimeout(resolve, 350))
+      expect(llmCalls).toHaveLength(1)
+      expect(llmCalls[0]?.provider).toBe('deepseek')
+
+      await loadedNoSvc.fiber.dispose()
+      context = undefined
+      const { DatabaseSync } = await import('node:sqlite')
+      const db = new DatabaseSync(join(root!, 'engram', 'user.db'))
+      try {
+        for (const id of ['sess-no-svc', 'sess-unchanged', 'sess-cross-provider']) {
+          const skip = db.prepare('SELECT COUNT(*) AS n FROM op_log WHERE op = ? AND target_id = ? AND detail = ?').get('ingest-skip', 'model-not-found', encodeTurnKey(id, 1)) as { n: number }
+          const pending = db.prepare('SELECT COUNT(*) AS n FROM op_log WHERE op = ? AND detail = ?').get(INGEST_PENDING_OP, encodeTurnKey(id, 1)) as { n: number }
+          expect(skip.n).toBe(1)
+          expect(pending.n).toBe(0)
+        }
+      } finally {
+        db.close()
+      }
     } finally {
       llmBehavior = undefined
     }

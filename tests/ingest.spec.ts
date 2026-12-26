@@ -11,6 +11,7 @@ import {
 import type { IngestRequestEventData } from '../src/ingest/hook.ts'
 import { message } from '../src/i18n/messages.ts'
 import { EngramError } from '../src/types.ts'
+import type { LlmRoute } from '../src/llm/client.ts'
 import { openEngramStore } from '../src/store/sqlite.ts'
 import type { EngramStore } from '../src/store/interface.ts'
 
@@ -792,6 +793,184 @@ describe('ingestFinalTurn', () => {
       warn.mockRestore()
     }
   })
+
+  it('旧日志路由命中 model_not_found 时，仅对同 provider 的 live 路由重试一次并记录两次实际路由（#84）', async () => {
+    const calls: { provider: string; model: string }[] = []
+    const logged: IngestRequestEventData[] = []
+    const outcome = await ingestPreviousTurn(baseDeps({
+      fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4' },
+      logRequest: data => logged.push(data),
+      call: async ({ route }) => {
+        calls.push(route)
+        if (route.model === 'deepseek-v4-flash') throw Object.assign(new Error('old model'), { code: 'MODEL_NOT_FOUND' })
+        return VALID_LLM_OUTPUT
+      },
+    }))
+    expect(outcome.skipped).toBeNull()
+    expect(calls).toEqual([
+      { provider: 'deepseek', model: 'deepseek-v4-flash' },
+      { provider: 'deepseek', model: 'deepseek-v4' },
+    ])
+    expect(logged.map(entry => entry.route)).toEqual(calls)
+    expect(await store.hasAudit(INGEST_DONE_OP, encodeTurnKey('sess-ingest-1', 1))).toBe(true)
+  })
+
+  it('fallback 自身再次 model_not_found 时不超过一次重试，显式 override 仍只用指定路由（#84）', async () => {
+    const retryCalls: LlmRoute[] = []
+    await expect(ingestPreviousTurn(baseDeps({
+      fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4' },
+      call: async ({ route }) => {
+        retryCalls.push(route)
+        throw Object.assign(new Error('both models missing'), { code: 'MODEL_NOT_FOUND' })
+      },
+    }))).rejects.toThrow('both models missing')
+    expect(retryCalls).toEqual([
+      { provider: 'deepseek', model: 'deepseek-v4-flash' },
+      { provider: 'deepseek', model: 'deepseek-v4' },
+    ])
+
+    const overrideCalls: LlmRoute[] = []
+    await expect(ingestPreviousTurn(baseDeps({
+      routeOverride: { provider: 'zai', model: 'glm-4.5-air' },
+      fallbackRoute: { provider: 'zai', model: 'glm-4.5-flash' },
+      call: async ({ route }) => {
+        overrideCalls.push(route)
+        throw Object.assign(new Error('override model missing'), { code: 'MODEL_NOT_FOUND' })
+      },
+    }))).rejects.toThrow('override model missing')
+    expect(overrideCalls).toEqual([{ provider: 'zai', model: 'glm-4.5-air' }])
+  })
+
+  it('没有 live 路由服务时不改变旧行为，model_not_found 只调用一次', async () => {
+    const calls: LlmRoute[] = []
+    await expect(ingestPreviousTurn(baseDeps({
+      call: async ({ route }) => {
+        calls.push(route)
+        throw Object.assign(new Error('model missing'), { code: 'MODEL_NOT_FOUND' })
+      },
+    }))).rejects.toThrow('model missing')
+    expect(calls).toEqual([{ provider: 'deepseek', model: 'deepseek-v4-flash' }])
+  })
+
+  it('live 路由未变化时不重复调用，且跨 provider 不自动发送会话内容', async () => {
+    const cases: { fallbackRoute: LlmRoute; expected: number }[] = [
+      { fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4-flash' }, expected: 1 },
+      { fallbackRoute: { provider: 'zai', model: 'glm-4.5-air' }, expected: 1 },
+    ]
+    for (const testCase of cases) {
+      const calls: LlmRoute[] = []
+      await expect(ingestPreviousTurn(baseDeps({
+        fallbackRoute: testCase.fallbackRoute,
+        call: async ({ route }) => {
+          calls.push(route)
+          throw Object.assign(new Error('model missing'), { code: 'MODEL_NOT_FOUND' })
+        },
+      }))).rejects.toThrow('model missing')
+      expect(calls).toHaveLength(testCase.expected)
+      expect(calls[0]).toEqual({ provider: 'deepseek', model: 'deepseek-v4-flash' })
+    }
+  })
+
+  it('瞬态错误不触发 fallback，且 fallback 遇瞬态错误时保留 pending 可重试（#84）', async () => {
+    // 1. 主路由报 RATE_LIMIT：不切 fallback，保留 pending 待下次重试。
+    const primaryTransientCalls: LlmRoute[] = []
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      await ingestFinalTurn(baseDeps({
+        sessionId: 'sess-primary-transient',
+        fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4' },
+        call: async ({ route }) => {
+          primaryTransientCalls.push(route)
+          throw Object.assign(new Error('rate limited'), { code: 'RATE_LIMIT' })
+        },
+      }))
+      const key1 = encodeTurnKey('sess-primary-transient', 2)
+      expect(primaryTransientCalls).toEqual([{ provider: 'deepseek', model: 'deepseek-v4-flash' }])
+      expect(await store.hasAudit(INGEST_PENDING_OP, key1)).toBe(true)
+      expect(await store.hasAudit(INGEST_SKIP_OP, key1)).toBe(false)
+
+      // 2. 主路由报 model_not_found → 同 provider fallback 报 RATE_LIMIT → 不落终态 skip，保留 pending。
+      const fallbackTransientCalls: LlmRoute[] = []
+      await ingestFinalTurn(baseDeps({
+        sessionId: 'sess-fallback-transient',
+        fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4' },
+        call: async ({ route }) => {
+          fallbackTransientCalls.push(route)
+          if (route.model === 'deepseek-v4-flash') throw Object.assign(new Error('stale model'), { code: 'MODEL_NOT_FOUND' })
+          throw Object.assign(new Error('temporary 429'), { code: 'RATE_LIMIT' })
+        },
+      }))
+      const key2 = encodeTurnKey('sess-fallback-transient', 2)
+      expect(fallbackTransientCalls).toEqual([
+        { provider: 'deepseek', model: 'deepseek-v4-flash' },
+        { provider: 'deepseek', model: 'deepseek-v4' },
+      ])
+      expect(await store.hasAudit(INGEST_PENDING_OP, key2)).toBe(true)
+      expect(await store.hasAudit(INGEST_SKIP_OP, key2)).toBe(false)
+
+      // 3. 主路由与 fallback 都报 model_not_found → 终态 skip 并清 pending。
+      const bothMissingCalls: LlmRoute[] = []
+      await ingestFinalTurn(baseDeps({
+        sessionId: 'sess-both-missing',
+        fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4' },
+        call: async ({ route }) => {
+          bothMissingCalls.push(route)
+          throw Object.assign(new Error(`missing ${route.model}`), { code: 'MODEL_NOT_FOUND' })
+        },
+      }))
+      const key3 = encodeTurnKey('sess-both-missing', 2)
+      expect(bothMissingCalls).toEqual([
+        { provider: 'deepseek', model: 'deepseek-v4-flash' },
+        { provider: 'deepseek', model: 'deepseek-v4' },
+      ])
+      expect(await store.hasAudit(INGEST_PENDING_OP, key3)).toBe(false)
+      expect(await store.hasAudit(INGEST_SKIP_OP, key3)).toBe(true)
+      const failed = (await store.listAuditDetails(INGEST_FAILED_OP)).map(d => JSON.parse(d) as Record<string, unknown>)
+      const bothMissingFailed = failed.filter(row => typeof row.error === 'string' && row.error.startsWith('missing '))
+      expect(bothMissingFailed.map(row => row.route)).toEqual([
+        { provider: 'deepseek', model: 'deepseek-v4-flash' },
+        { provider: 'deepseek', model: 'deepseek-v4' },
+      ])
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('fallback 返回空答案时不再二次调用 fallback 路由，且保留 pending 可重试（#84）', async () => {
+    const calls: LlmRoute[] = []
+    const outcome = await ingestFinalTurn(baseDeps({
+      sessionId: 'sess-fallback-empty',
+      fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4' },
+      call: async ({ route }) => {
+        calls.push(route)
+        if (route.model === 'deepseek-v4-flash') throw Object.assign(new Error('stale'), { code: 'MODEL_NOT_FOUND' })
+        return ''
+      },
+    }))
+    const key = encodeTurnKey('sess-fallback-empty', 2)
+    expect(outcome?.skipped).toBe('empty-answer')
+    expect(calls).toEqual([
+      { provider: 'deepseek', model: 'deepseek-v4-flash' },
+      { provider: 'deepseek', model: 'deepseek-v4' },
+    ])
+    expect(await store.hasAudit(INGEST_PENDING_OP, key)).toBe(true)
+    expect(await store.hasAudit(INGEST_SKIP_OP, key)).toBe(false)
+  })
+
+  it('signal 已中止时即便抛出 model_not_found 也不触发 fallback 重试（#84）', async () => {
+    const controller = new AbortController()
+    const calls: LlmRoute[] = []
+    await expect(ingestPreviousTurn(baseDeps({
+      signal: controller.signal,
+      fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4' },
+      call: async ({ route }) => {
+        calls.push(route)
+        controller.abort()
+        throw Object.assign(new Error('late model_not_found after abort'), { code: 'MODEL_NOT_FOUND' })
+      },
+    }))).rejects.toThrow('late model_not_found after abort')
+    expect(calls).toEqual([{ provider: 'deepseek', model: 'deepseek-v4-flash' }])
+  })
 })
 
 describe('ensureSessionSummary', () => {
@@ -831,6 +1010,45 @@ describe('ensureSessionSummary', () => {
     await ensureSessionSummary(summaryDeps({ call: async () => { calls += 1; return '新摘要' } }))
     expect(calls).toBe(0)
     expect(await store.getSessionSummary('sess-ingest-1')).toBe('既有摘要')
+  })
+
+  it('摘要命中 model_not_found 时仅对同 provider 的 live 路由重试，并记录实际路由', async () => {
+    const calls: LlmRoute[] = []
+    const logged: IngestRequestEventData[] = []
+    await ensureSessionSummary(summaryDeps({
+      fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4' },
+      logRequest: data => logged.push(data),
+      call: async ({ route }) => {
+        calls.push(route)
+        if (route.model === 'deepseek-v4-flash') throw Object.assign(new Error('stale summary model'), { code: 'MODEL_NOT_FOUND' })
+        return '切换模型后完成部署排查摘要'
+      },
+    }))
+    expect(await store.getSessionSummary('sess-ingest-1')).toBe('切换模型后完成部署排查摘要')
+    expect(calls).toEqual([
+      { provider: 'deepseek', model: 'deepseek-v4-flash' },
+      { provider: 'deepseek', model: 'deepseek-v4' },
+    ])
+    expect(logged.map(entry => entry.route)).toEqual(calls)
+  })
+
+  it('摘要拒绝跨 provider、未变化路由和显式覆盖下的 fallback（#84）', async () => {
+    for (const overrides of [
+      { fallbackRoute: { provider: 'zai', model: 'glm-4.5' } },
+      { fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4-flash' } },
+      { routeOverride: { provider: 'deepseek', model: 'pinned-model' }, fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4' } },
+    ]) {
+      const calls: LlmRoute[] = []
+      await ensureSessionSummary(summaryDeps({
+        ...overrides,
+        call: async ({ route }) => {
+          calls.push(route)
+          throw Object.assign(new Error('missing'), { code: 'MODEL_NOT_FOUND' })
+        },
+      }))
+      expect(calls).toHaveLength(1)
+    }
+    expect(await store.getSessionSummary('sess-ingest-1')).toBeUndefined()
   })
 
   it('LLM 失败静默：不抛出、不写摘要', async () => {
@@ -1272,6 +1490,42 @@ describe('replayPendingIngests', () => {
       expect(outcome).toEqual({ replayed: 0, kept: 1 })
       expect(warn).toHaveBeenCalledTimes(1)
       expect(await store.hasAudit(INGEST_PENDING_OP, encodeTurnKey('sess-sub-fail', 2))).toBe(true)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('重放遇 model_not_found 时使用同 provider 的 fallback 重试一次，遇瞬态错误则保留 pending（#84）', async () => {
+    await markPendingIngest(store, 'sess-replay-fallback-ok', 2)
+    await markPendingIngest(store, 'sess-replay-fallback-429', 2)
+    const calls: { sessionId: string; route: LlmRoute }[] = []
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const outcome = await replayPendingIngests(replayDeps({
+        fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4' },
+        resolveSession: async () => ({ events: pendingEvents }),
+        call: async ({ route, sessionId }) => {
+          calls.push({ sessionId, route })
+          if (route.model === 'deepseek-v4-flash') throw Object.assign(new Error('stale'), { code: 'MODEL_NOT_FOUND' })
+          if (sessionId === 'sess-replay-fallback-ok') return VALID_LLM_OUTPUT
+          throw Object.assign(new Error('rate limited on fallback'), { code: 'RATE_LIMIT' })
+        },
+      }))
+      const okKey = encodeTurnKey('sess-replay-fallback-ok', 2)
+      const retryKey = encodeTurnKey('sess-replay-fallback-429', 2)
+      // 每次重试仍归属原会话，不依赖两个 pending 键的出队顺序。
+      expect(calls).toHaveLength(4)
+      for (const id of ['sess-replay-fallback-ok', 'sess-replay-fallback-429']) {
+        expect(calls.filter(call => call.sessionId === id).map(call => call.route)).toEqual([
+          { provider: 'deepseek', model: 'deepseek-v4-flash' },
+          { provider: 'deepseek', model: 'deepseek-v4' },
+        ])
+      }
+      expect(outcome).toEqual({ replayed: 1, kept: 1 })
+      expect(await store.hasAudit(INGEST_DONE_OP, okKey)).toBe(true)
+      expect(await store.hasAudit(INGEST_PENDING_OP, okKey)).toBe(false)
+      expect(await store.hasAudit(INGEST_PENDING_OP, retryKey)).toBe(true)
+      expect(await store.hasAudit(INGEST_SKIP_OP, retryKey)).toBe(false)
     } finally {
       warn.mockRestore()
     }

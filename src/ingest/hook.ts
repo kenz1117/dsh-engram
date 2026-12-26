@@ -341,6 +341,8 @@ export interface IngestDeps {
   readonly mode: Exclude<IngestMode, 'off'>
   /** 显式路由覆盖（Config provider+model 成对）；缺省从日志解析。 */
   readonly routeOverride: LlmRoute | undefined
+  /** 当前会话的 live 路由；仅在日志路由命中 model_not_found 时尝试一次。 */
+  readonly fallbackRoute?: LlmRoute
   /** 辅助 LLM 调用（由 index.ts 用 ctx.llm.stream 构造）。 */
   readonly call: (params: { route: LlmRoute; system: string; userText: string; maxTokens: number; purpose: string; signal: AbortSignal; onCallInfo?: (info: StreamCallInfo) => void }) => Promise<string>
   /** 辅助调用请求记入会话日志（model-visible ⟺ logged）。 */
@@ -611,6 +613,17 @@ export function turnSlice(events: readonly SessionEventLike[], turn: number): re
   return events.slice(starts[position]!.index, end)
 }
 
+/** 仅在无显式覆盖且候选路由与主路由同 provider、不同 model 时允许一次 fallback 重试（#84）。 */
+function resolveSameProviderFallback(
+  primary: LlmRoute | undefined,
+  routeOverride: LlmRoute | undefined,
+  fallbackRoute: LlmRoute | undefined,
+): LlmRoute | undefined {
+  if (routeOverride !== undefined || primary === undefined || fallbackRoute === undefined) return undefined
+  if (fallbackRoute.provider !== primary.provider || fallbackRoute.model === primary.model) return undefined
+  return fallbackRoute
+}
+
 /**
  * 执行一次摄取（默认上一轮；slice 指定末轮或显式轮次）。幂等：op_log 已存在
  * 该 (sessionId, turn) 的 done 键时直接跳过；成功完成后写入 done 键。
@@ -669,7 +682,10 @@ export async function ingestPreviousTurn(deps: IngestDeps): Promise<IngestOutcom
     return { scannedEvents: slice.length, candidates: 0, written: 0, merged: 0, deferred: 0, dropped: 0, skipped: 'no-user-content' }
   }
 
-  const route = deps.routeOverride ?? routeFromEvents(deps.events)
+  let route = deps.routeOverride ?? routeFromEvents(deps.events)
+  const fallbackRoute = resolveSameProviderFallback(route, deps.routeOverride, deps.fallbackRoute)
+  let fallbackAvailable = fallbackRoute !== undefined
+  let usedFallback = false
   if (route === undefined) {
     // 路由取自会话日志自身，对既有历史是确定性的：无路由头的历史轮不会再有路由。
     await auditStore.audit(INGEST_SKIP_OP, 'no-route-in-log', doneKey)
@@ -708,19 +724,20 @@ export async function ingestPreviousTurn(deps: IngestDeps): Promise<IngestOutcom
   // ExtractFailure，由 extractChunked 的调用方按 reason 分类报告。
   const callExtract = async (texts: readonly string[]): Promise<unknown[]> => {
     const userText = `${message('llm.ingestUserPrompt')}\n${JSON.stringify(texts)}${recallNote === '' ? '' : `\n${recallNote}`}`
-    deps.logRequest({ route, round, userText, maxTokens: INGEST_MAX_TOKENS, mode: deps.mode })
-    const args = {
-      route,
-      system: ingestSystemPrompt(),
-      userText,
-      maxTokens: INGEST_MAX_TOKENS,
-      purpose: 'engram-ingest',
-      signal: deps.signal,
-      onCallInfo: (info: StreamCallInfo) => { lastCallInfo = info },
-    }
     // LLM_EMPTY_OUTPUT 按 '' 处理（#75）：streamText 把空文本转成异常后，旧的空串判据
     // 在生产里永远摸不到，「空答案重试一次」成了死代码。测试的假 call 返回 '' 才蒙混过关。
     const invoke = async (): Promise<string> => {
+      const attemptRoute = route!
+      deps.logRequest({ route: attemptRoute, round, userText, maxTokens: INGEST_MAX_TOKENS, mode: deps.mode })
+      const args = {
+        route: attemptRoute,
+        system: ingestSystemPrompt(),
+        userText,
+        maxTokens: INGEST_MAX_TOKENS,
+        purpose: 'engram-ingest',
+        signal: deps.signal,
+        onCallInfo: (info: StreamCallInfo) => { lastCallInfo = info },
+      }
       try {
         return await deps.call(args)
       } catch (error) {
@@ -734,15 +751,26 @@ export async function ingestPreviousTurn(deps: IngestDeps): Promise<IngestOutcom
         if (isMaxTokensError(error)) throw error
         // 取消（窗口关闭/请求中止）是正常收尾，不是失败：不落 call-error 行（#81）。
         if (isAbortError(error)) throw error
-        await writeFailureRow('call-error', callErrorExtra(error))
+        await writeFailureRow('call-error', { ...callErrorExtra(error), route: attemptRoute })
         throw error
       }
     }
-    let raw = await invoke()
+    const invokeWithFallback = async (): Promise<string> => {
+      try {
+        return await invoke()
+      } catch (error) {
+        if (deps.signal.aborted || !fallbackAvailable || !isModelNotFoundError(error)) throw error
+        fallbackAvailable = false
+        usedFallback = true
+        route = fallbackRoute!
+        return await invoke()
+      }
+    }
+    let raw = await invokeWithFallback()
     let parsed = parseIngestCandidates(raw)
-    if (parsed === undefined && raw.trim() === '') {
-      deps.logRequest({ route, round, userText, maxTokens: INGEST_MAX_TOKENS, mode: deps.mode })
-      raw = await invoke()
+    // fallback 路由严格只尝试一次：若 fallback 返回空答案，保留 pending 等下轮重试，不再二次调用 fallback（#84）。
+    if (!usedFallback && parsed === undefined && raw.trim() === '') {
+      raw = await invokeWithFallback()
       parsed = parseIngestCandidates(raw)
     }
     if (parsed === undefined) throw new ExtractFailure(raw)
@@ -1069,6 +1097,8 @@ export interface SessionSummaryDeps {
   readonly mode: Exclude<IngestMode, 'off'>
   /** 显式路由覆盖；缺省从日志解析。 */
   readonly routeOverride: LlmRoute | undefined
+  /** 当前会话的 live 路由；仅在日志路由命中 model_not_found 时尝试一次。 */
+  readonly fallbackRoute?: LlmRoute
   /** 取消信号。 */
   readonly signal: AbortSignal
   /** 摘要请求挂在的轮次号（请求日志按轮次归档；缺省按 0 记）。 */
@@ -1083,23 +1113,37 @@ export interface SessionSummaryDeps {
  */
 export async function ensureSessionSummary(deps: SessionSummaryDeps): Promise<void> {
   if (deps.signal.aborted) return
-  const route = deps.routeOverride ?? routeFromEvents(deps.events)
+  let route = deps.routeOverride ?? routeFromEvents(deps.events)
+  const fallbackRoute = resolveSameProviderFallback(route, deps.routeOverride, deps.fallbackRoute)
+  let fallbackAvailable = fallbackRoute !== undefined
   if (route === undefined) return
   const dialog = collectSessionText(deps.events)
   if (dialog === '') return
   const store = await deps.openStore()
   if (await store.getSessionSummary(deps.sessionId) !== undefined) return
   const userText = `${message('llm.sessionSummaryUserPrompt')}\n${dialog}`
-  deps.logRequest({ route, round: deps.round ?? 0, userText, maxTokens: SESSION_SUMMARY_MAX_TOKENS, mode: deps.mode })
-  try {
-    const raw = await deps.call({
-      route,
+  const callSummary = async (): Promise<string> => {
+    const attemptRoute = route!
+    deps.logRequest({ route: attemptRoute, round: deps.round ?? 0, userText, maxTokens: SESSION_SUMMARY_MAX_TOKENS, mode: deps.mode })
+    return deps.call({
+      route: attemptRoute,
       system: sessionSummarySystemPrompt(),
       userText,
       maxTokens: SESSION_SUMMARY_MAX_TOKENS,
       purpose: 'engram-session-summary',
       signal: deps.signal,
     })
+  }
+  try {
+    let raw: string
+    try {
+      raw = await callSummary()
+    } catch (error) {
+      if (deps.signal.aborted || !fallbackAvailable || !isModelNotFoundError(error)) return
+      fallbackAvailable = false
+      route = fallbackRoute!
+      raw = await callSummary()
+    }
     const summary = raw.trim()
     if (summary === '') return
     await store.setSessionSummary(deps.sessionId, summary)
@@ -1127,6 +1171,8 @@ export interface ReplayIngestDeps {
   readonly includeSubagents?: boolean
   /** 显式路由覆盖；缺省从日志解析。 */
   readonly routeOverride: LlmRoute | undefined
+  /** 当前会话的 live 路由；仅在日志路由命中 model_not_found 时尝试一次。 */
+  readonly fallbackRoute?: LlmRoute
   /** 辅助 LLM 调用（按待补做轮次所属历史会话传递 sessionId，避免借用当前触发会话，#84/#87）。 */
   readonly call: (params: Parameters<IngestDeps['call']>[0] & { sessionId: string }) => Promise<string>
   /** 辅助调用请求审计。 */
@@ -1211,6 +1257,7 @@ export async function replayPendingIngests(deps: ReplayIngestDeps): Promise<Repl
         embedder: deps.embedder,
         mode: deps.mode,
         routeOverride: deps.routeOverride,
+        ...(deps.fallbackRoute === undefined ? {} : { fallbackRoute: deps.fallbackRoute }),
         call: params => deps.call({ ...params, sessionId: key.sessionId }),
         logRequest: deps.logRequest,
         ...(deps.resolveJudge === undefined ? {} : { resolveJudge: deps.resolveJudge }),
