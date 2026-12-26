@@ -303,8 +303,8 @@ export interface EngramStore {
    * 读由只读核查（registry/base-census.ts）直连完成，不经仓储，避免为看一眼就打开并迁移别人的库。
    */
   writeMeta(key: string, value: string): Promise<void>
-  /** 幂等键查重：op_log 中是否已存在指定 op+detail 的记录。 */
-  hasAudit(op: string, detail: string): Promise<boolean>
+  /** 幂等键查重：op_log 中是否已存在指定 op+detail 的记录；可选按 target_id 精确过滤或排除。 */
+  hasAudit(op: string, detail: string, options?: { readonly target?: string; readonly excludeTarget?: string }): Promise<boolean>
   /** 列出指定 op 的全部 detail（按写入顺序；pending 队列枚举用）。 */
   listAuditDetails(op: string): Promise<string[]>
   /** 清除指定 op+detail 的全部记录（pending 队列出队）。 */

@@ -670,6 +670,8 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
   const sqlCountOpsSince = db.prepare('SELECT op, COUNT(*) AS n FROM op_log WHERE seq > ? GROUP BY op')
   const sqlLatestAuditSeq = db.prepare('SELECT MAX(seq) AS s FROM op_log WHERE op = ?')
   const sqlHasAudit = db.prepare('SELECT 1 AS x FROM op_log WHERE op = ? AND detail = ? LIMIT 1')
+  const sqlHasAuditWithTarget = db.prepare('SELECT 1 AS x FROM op_log WHERE op = ? AND detail = ? AND target_id = ? LIMIT 1')
+  const sqlHasAuditExcludingTarget = db.prepare('SELECT 1 AS x FROM op_log WHERE op = ? AND detail = ? AND target_id != ? LIMIT 1')
   const sqlListAudit = db.prepare('SELECT detail FROM op_log WHERE op = ? AND detail IS NOT NULL ORDER BY seq')
   const sqlClearAudit = db.prepare('DELETE FROM op_log WHERE op = ? AND detail = ?')
   const sqlLogSize = db.prepare(`SELECT COUNT(*) AS rows,
@@ -2399,7 +2401,14 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       return row?.s == null ? undefined : Number(row.s)
     },
 
-    async hasAudit(op: string, detail: string) {
+    async hasAudit(op: string, detail: string, options?: { readonly target?: string; readonly excludeTarget?: string }) {
+      if (options?.target !== undefined) {
+        if (options.excludeTarget !== undefined && options.target === options.excludeTarget) return false
+        return sqlHasAuditWithTarget.get(op, detail, options.target) !== undefined
+      }
+      if (options?.excludeTarget !== undefined) {
+        return sqlHasAuditExcludingTarget.get(op, detail, options.excludeTarget) !== undefined
+      }
       return sqlHasAudit.get(op, detail) !== undefined
     },
 
