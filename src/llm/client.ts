@@ -30,12 +30,20 @@ export interface SessionEventLike {
   readonly seq?: number
 }
 
-/** 从会话事件流解析最近一条模型路由（request/header → header.config）。 */
+/** 从会话事件流解析当前模型路由。
+ *
+ * `model/selection` 是尚未被新的 `request/header` 消费的后续选择，因此从后往前扫描时
+ * 它自然优先于旧 header。若后面已经出现新的 header，header 会先被命中，表示该选择已经
+ * 真正用于请求。旧日志没有 selection 事件时仍保持原来的 header 语义。
+ */
 export function routeFromEvents(events: readonly SessionEventLike[]): LlmRoute | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i]
-    if (event?.type !== 'request/header') continue
-    const config = (event.data as { header?: { config?: { provider?: unknown; model?: unknown } } } | null)?.header?.config
+    const config = event?.type === 'request/header'
+      ? (event.data as { header?: { config?: { provider?: unknown; model?: unknown } } } | null)?.header?.config
+      : event?.type === 'model/selection'
+        ? event.data as { provider?: unknown; model?: unknown } | null
+        : undefined
     if (typeof config?.provider === 'string' && typeof config?.model === 'string' && config.provider !== '' && config.model !== '') {
       return { provider: config.provider, model: config.model }
     }

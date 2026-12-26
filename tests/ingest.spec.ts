@@ -11,6 +11,7 @@ import {
 import type { IngestRequestEventData } from '../src/ingest/hook.ts'
 import { message } from '../src/i18n/messages.ts'
 import { EngramError } from '../src/types.ts'
+import type { LlmRoute } from '../src/llm/client.ts'
 import { openEngramStore } from '../src/store/sqlite.ts'
 import type { EngramStore } from '../src/store/interface.ts'
 
@@ -792,6 +793,83 @@ describe('ingestFinalTurn', () => {
       warn.mockRestore()
     }
   })
+
+  it('旧日志路由命中 model_not_found 时，仅对同 provider 的 live 路由重试一次并记录两次实际路由（#84）', async () => {
+    const calls: { provider: string; model: string }[] = []
+    const logged: IngestRequestEventData[] = []
+    const outcome = await ingestPreviousTurn(baseDeps({
+      fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4' },
+      logRequest: data => logged.push(data),
+      call: async ({ route }) => {
+        calls.push(route)
+        if (route.model === 'deepseek-v4-flash') throw Object.assign(new Error('old model'), { code: 'MODEL_NOT_FOUND' })
+        return VALID_LLM_OUTPUT
+      },
+    }))
+    expect(outcome.skipped).toBeNull()
+    expect(calls).toEqual([
+      { provider: 'deepseek', model: 'deepseek-v4-flash' },
+      { provider: 'deepseek', model: 'deepseek-v4' },
+    ])
+    expect(logged.map(entry => entry.route)).toEqual(calls)
+    expect(await store.hasAudit(INGEST_DONE_OP, encodeTurnKey('sess-ingest-1', 1))).toBe(true)
+  })
+
+  it('fallback 自身再次 model_not_found 时不超过一次重试，显式 override 仍只用指定路由（#84）', async () => {
+    const retryCalls: LlmRoute[] = []
+    await expect(ingestPreviousTurn(baseDeps({
+      fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4' },
+      call: async ({ route }) => {
+        retryCalls.push(route)
+        throw Object.assign(new Error('both models missing'), { code: 'MODEL_NOT_FOUND' })
+      },
+    }))).rejects.toThrow('both models missing')
+    expect(retryCalls).toEqual([
+      { provider: 'deepseek', model: 'deepseek-v4-flash' },
+      { provider: 'deepseek', model: 'deepseek-v4' },
+    ])
+
+    const overrideCalls: LlmRoute[] = []
+    await expect(ingestPreviousTurn(baseDeps({
+      routeOverride: { provider: 'zai', model: 'glm-4.5-air' },
+      fallbackRoute: { provider: 'zai', model: 'glm-4.5-flash' },
+      call: async ({ route }) => {
+        overrideCalls.push(route)
+        throw Object.assign(new Error('override model missing'), { code: 'MODEL_NOT_FOUND' })
+      },
+    }))).rejects.toThrow('override model missing')
+    expect(overrideCalls).toEqual([{ provider: 'zai', model: 'glm-4.5-air' }])
+  })
+
+  it('没有 live 路由服务时不改变旧行为，model_not_found 只调用一次', async () => {
+    const calls: LlmRoute[] = []
+    await expect(ingestPreviousTurn(baseDeps({
+      call: async ({ route }) => {
+        calls.push(route)
+        throw Object.assign(new Error('model missing'), { code: 'MODEL_NOT_FOUND' })
+      },
+    }))).rejects.toThrow('model missing')
+    expect(calls).toEqual([{ provider: 'deepseek', model: 'deepseek-v4-flash' }])
+  })
+
+  it('live 路由未变化时不重复调用，且跨 provider 不自动发送会话内容', async () => {
+    const cases: { fallbackRoute: LlmRoute; expected: number }[] = [
+      { fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4-flash' }, expected: 1 },
+      { fallbackRoute: { provider: 'zai', model: 'glm-4.5-air' }, expected: 1 },
+    ]
+    for (const testCase of cases) {
+      const calls: LlmRoute[] = []
+      await expect(ingestPreviousTurn(baseDeps({
+        fallbackRoute: testCase.fallbackRoute,
+        call: async ({ route }) => {
+          calls.push(route)
+          throw Object.assign(new Error('model missing'), { code: 'MODEL_NOT_FOUND' })
+        },
+      }))).rejects.toThrow('model missing')
+      expect(calls).toHaveLength(testCase.expected)
+      expect(calls[0]).toEqual({ provider: 'deepseek', model: 'deepseek-v4-flash' })
+    }
+  })
 })
 
 describe('ensureSessionSummary', () => {
@@ -831,6 +909,26 @@ describe('ensureSessionSummary', () => {
     await ensureSessionSummary(summaryDeps({ call: async () => { calls += 1; return '新摘要' } }))
     expect(calls).toBe(0)
     expect(await store.getSessionSummary('sess-ingest-1')).toBe('既有摘要')
+  })
+
+  it('摘要命中 model_not_found 时仅对同 provider 的 live 路由重试，并记录实际路由', async () => {
+    const calls: LlmRoute[] = []
+    const logged: IngestRequestEventData[] = []
+    await ensureSessionSummary(summaryDeps({
+      fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4' },
+      logRequest: data => logged.push(data),
+      call: async ({ route }) => {
+        calls.push(route)
+        if (route.model === 'deepseek-v4-flash') throw Object.assign(new Error('stale summary model'), { code: 'MODEL_NOT_FOUND' })
+        return '切换模型后完成部署排查摘要'
+      },
+    }))
+    expect(await store.getSessionSummary('sess-ingest-1')).toBe('切换模型后完成部署排查摘要')
+    expect(calls).toEqual([
+      { provider: 'deepseek', model: 'deepseek-v4-flash' },
+      { provider: 'deepseek', model: 'deepseek-v4' },
+    ])
+    expect(logged.map(entry => entry.route)).toEqual(calls)
   })
 
   it('LLM 失败静默：不抛出、不写摘要', async () => {
