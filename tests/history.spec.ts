@@ -607,4 +607,39 @@ describe('提取失败熔断（issue #75）', () => {
     expect(result.error).toBeUndefined()
     expect(result.turnsDone).toBeLessThan(8)
   })
+
+  it('显式历史回填开启 includeSubagents 时，不受实时过滤器写入的 subagent skip 阻挡（仍遵守其余确定性 skip，#84）', async () => {
+    const source = makeSource([
+      { id: 'sub-drained', createdAt: NOW, cwd: '/repo/a', origin: 'subagent', turns: [1, 2] },
+    ])
+    const userStore = await storeFor('user')
+    // 模拟实时重放曾为 turn 1 落过 subagent skip，而 turn 2 因 low-activity 被确定性跳过。
+    await userStore.audit(INGEST_SKIP_OP, 'subagent', encodeTurnKey('sub-drained', 1))
+    await userStore.audit(INGEST_SKIP_OP, 'low-activity', encodeTurnKey('sub-drained', 2))
+
+    const estimate = await estimateHistoryBackfill(
+      { ...makeDeps(source, { count: 0 }), now: () => NOW },
+      DEFAULTS,
+      { includeSubagents: true },
+    )
+    expect(estimate.candidates).toBe(1)
+    expect(estimate.eligibleTurns).toBe(2)
+    expect(estimate.alreadyIngested).toBe(1)
+    expect(estimate.pendingTurns).toBe(1)
+
+    const calls = { count: 0 }
+    const result = await runHistoryBackfill(
+      { ...makeDeps(source, calls), now: () => NOW },
+      DEFAULTS,
+      { includeSubagents: true },
+      () => undefined,
+      new AbortController().signal,
+    )
+    expect(result.state).toBe('done')
+    expect(result.memoriesWritten).toBe(1)
+    expect(result.turnsSkipped).toBe(1)
+    expect(result.skipReasons['already-ingested']).toBe(1)
+    expect(await userStore.hasAudit(INGEST_DONE_OP, encodeTurnKey('sub-drained', 1))).toBe(true)
+    expect(await userStore.hasAudit(INGEST_DONE_OP, encodeTurnKey('sub-drained', 2))).toBe(false)
+  })
 })

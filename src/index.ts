@@ -381,19 +381,22 @@ async function preStep(
   // Реплик может ещё не быть (первый ход) — тогда сигнала просто нет.
   const observed = dominantLanguage(userTexts(agent.session.snapshotEvents() as unknown as readonly SessionEventLike[]))
   if (observed !== undefined) onDialogueLanguage(observed.language)
+  const subagent = isSubagentSession(agent.session)
   // 记录当前会话在用的路由：历史回填优先复用它——历史日志里的 provider/model 是当年的，
   // 在当前环境可能已不可用（如换过提供商），用当前模型才跑得通。
+  // 子代理会话即使显式开启 ingestIncludeSubagents 也不得覆盖共享 state.route（#84）：
+  // 子代理常冻结旧模型或专用路由，避免污染历史回填、词典填充与工具侧路由。
   if (step === 1) {
     const currentRoute = resolved.routeOverride ?? routeFromEvents(agent.session.snapshotEvents() as unknown as readonly SessionEventLike[])
     if (currentRoute !== undefined) {
       sessionState.route = currentRoute
-      state.route = currentRoute
+      if (!subagent) state.route = currentRoute
     }
   }
   const mode = resolved.ingest
   // 写入路由：本会话有 cwd 时默认进项目宫殿、逐条采纳模型的 scope 判定；无 cwd 只能进私人宫殿。
   const routing = ingestWriteRouting(sessionCwd(agent.session), openStoreForProjectCwd, openStore)
-  if (step === 1 && mode !== 'off') {
+  if (step === 1 && mode !== 'off' && (!subagent || resolved.ingestIncludeSubagents)) {
     // 重放待补做的末轮摄取（上次会话 disposed 失败/超时的 pending 键）。
     if (!state.pendingReplayed) {
       state.pendingReplayed = true
@@ -405,10 +408,12 @@ async function preStep(
         resolveStore: openStoreForProjectCwd,
         embedder,
         mode,
+        includeSubagents: resolved.ingestIncludeSubagents,
         routeOverride: resolved.routeOverride,
         // Провайдер Jev: панель → cordis.yml → маршрут этой сессии (тот же, что у извлечения).
         ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => sessionState.route?.provider),
-        call: params => streamText(ctx, { ...params, sessionId: agent.session.id }),
+        // 按每条 pending 所属的历史会话传递 sessionId，避免借用当前触发会话（#84/#87）。
+        call: params => streamText(ctx, params),
         logRequest,
         signal,
       }).catch((error: unknown) => {
@@ -430,6 +435,7 @@ async function preStep(
         routeOverride: resolved.routeOverride,
         // Провайдер Jev: панель → cordis.yml → маршрут этой сессии (тот же, что у извлечения).
         ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => sessionState.route?.provider),
+        ...(resolved.ingestIncludeSubagents ? { ignoreSubagentSkip: true } : {}),
         call: params => streamText(ctx, { ...params, sessionId: agent.session.id }),
         logRequest,
         signal,
@@ -613,8 +619,8 @@ async function preStep(
 interface PersistenceReadHandle {
   /** 读取一段连续日志；缺省参数 = 从 0 读到末尾。 */
   read(offset?: number, length?: number): Promise<{ events: readonly unknown[] }>
-  /** 会话 header（真实句柄必给；测试替身可能省略）——取 cwd 决定补做轮次写进哪座项目宫殿。 */
-  readonly header?: { readonly cwd?: string | undefined } | undefined
+  /** 会话 header（真实句柄必给；测试替身可能省略）——取 cwd 决定写入落点，取 origin 过滤子代理。 */
+  readonly header?: { readonly cwd?: string | undefined; readonly origin?: string | undefined } | undefined
   /** 释放句柄（幂等；不释放会在后端持有本地资源）。 */
   close(): Promise<void>
 }
@@ -636,6 +642,16 @@ interface PersistenceServiceView {
 function sessionCwd(session: { readonly header?: { readonly cwd?: string | undefined } | undefined } | undefined): string | undefined {
   const cwd = session?.header?.cwd
   return cwd === undefined || cwd === '' ? undefined : cwd
+}
+
+/** 会话来源标记（真实 Session.header.origin 可为 `'subagent'`；测试替身可能省略 header）。 */
+function sessionOrigin(session: { readonly header?: { readonly origin?: string | undefined } | undefined } | undefined): string | undefined {
+  return session?.header?.origin
+}
+
+/** 判断会话是否为子代理会话（`header.origin === 'subagent'`）。 */
+function isSubagentSession(session: { readonly header?: { readonly origin?: string | undefined } | undefined } | undefined): boolean {
+  return sessionOrigin(session) === 'subagent'
 }
 
 /**
@@ -667,12 +683,13 @@ async function withReadHandle<T>(
 function makeSessionResolver(
   ctx: Context,
   agent: Agent,
-): (sessionId: string) => Promise<{ events: readonly SessionEventLike[]; cwd?: string | undefined } | undefined> {
+): (sessionId: string) => Promise<{ events: readonly SessionEventLike[]; cwd?: string | undefined; origin?: string | undefined } | undefined> {
   return async sessionId => {
     if (sessionId === String(agent.id)) {
       return {
         events: agent.session.snapshotEvents() as unknown as readonly SessionEventLike[],
         cwd: sessionCwd(agent.session),
+        origin: sessionOrigin(agent.session),
       }
     }
     // 可选服务，engram 不硬依赖：缺席时跨会话 pending 保留到该会话被恢复。
@@ -682,6 +699,7 @@ function makeSessionResolver(
       return await withReadHandle(persistence, sessionId, async handle => ({
         events: (await handle.read()).events as readonly SessionEventLike[],
         cwd: sessionCwd(handle),
+        origin: sessionOrigin(handle),
       }))
     } catch {
       return undefined
@@ -2015,6 +2033,8 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
     ctx.on('session/disposed', (session) => {
       const mode = resolved.ingest
       if (mode === 'off') return
+      // 默认跳过子代理会话的实时末轮摄取与会话摘要，热路径静默返回（#84）。
+      if (isSubagentSession(session) && !resolved.ingestIncludeSubagents) return
       // dispose 后事件源可能 detach：事件快照与 cwd 在同步段取一次，摄取与摘要共用。
       const events = session.snapshotEvents() as unknown as readonly SessionEventLike[]
       const sessionId = String(session.id)
@@ -2034,6 +2054,7 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
         mode,
         routeOverride: resolved.routeOverride,
         ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => (resolved.routeOverride ?? routeFromEvents(events))?.provider),
+        ...(resolved.ingestIncludeSubagents ? { ignoreSubagentSkip: true } : {}),
         call: params => streamText(ctx, { ...params, sessionId: session.id }),
         logRequest: logIngestRequest,
         signal: AbortSignal.timeout(FINAL_INGEST_TIMEOUT_MS),

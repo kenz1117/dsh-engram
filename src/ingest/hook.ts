@@ -361,6 +361,8 @@ export interface IngestDeps {
   readonly openAuditStore?: () => Promise<EngramStore>
   /** 历史回填模式：写入不进入 SM-2 复习调度（避免一次性回填的条目同时涌入今日复习队列）。 */
   readonly history?: boolean
+  /** 忽略由实时子代理过滤器写入的 `ingest-skip(target_id='subagent')`，用于显式开启子代理摄取/回填时保持独立（#84）。 */
+  readonly ignoreSubagentSkip?: boolean
   /**
    * Поставщик судьи Jev: спрашивается в начале обработки, поэтому включение Jev и выбор
    * провайдера, модели или адреса в панели действуют без перезапуска. Отсутствует или
@@ -642,7 +644,9 @@ export async function ingestPreviousTurn(deps: IngestDeps): Promise<IngestOutcom
   }
   // 已被确定性规则跳过过的轮次同样直接跳过（issue #40）：不查这个键，回填每跑一次
   // 都把它们重新扫描、重新判定、重新跳过，估算的「待处理」永远不动。
-  if (await auditStore.hasAudit(INGEST_SKIP_OP, doneKey)) {
+  // 显式开启子代理摄取或历史回填包含子代理时，忽略仅由实时过滤器留下的 `subagent` skip（#84）。
+  const skipCheck = deps.ignoreSubagentSkip === true ? { excludeTarget: 'subagent' } : undefined
+  if (await auditStore.hasAudit(INGEST_SKIP_OP, doneKey, skipCheck)) {
     return { scannedEvents: slice.length, candidates: 0, written: 0, merged: 0, deferred: 0, dropped: 0, skipped: 'already-ingested' }
   }
 
@@ -896,28 +900,41 @@ export async function ingestPreviousTurn(deps: IngestDeps): Promise<IngestOutcom
  * 留有可重放凭据，把「彻底丢失」降级为「下个会话补做」。确定性已判定的轮次（skip 键
  * 在）不再承诺——那种轮次重放也不会摄取，写 pending 只是诱导重放白跑一趟。
  */
-export async function markPendingIngest(store: EngramStore, sessionId: string, turn: number): Promise<void> {
+export async function markPendingIngest(
+  store: EngramStore,
+  sessionId: string,
+  turn: number,
+  options?: { readonly ignoreSubagentSkip?: boolean },
+): Promise<void> {
   const key = encodeTurnKey(sessionId, turn)
   if (await store.hasAudit(INGEST_DONE_OP, key)) return
-  if (await store.hasAudit(INGEST_SKIP_OP, key)) return
+  const skipCheck = options?.ignoreSubagentSkip === true ? { excludeTarget: 'subagent' } : undefined
+  if (await store.hasAudit(INGEST_SKIP_OP, key, skipCheck)) return
   if (await store.hasAudit(INGEST_PENDING_OP, key)) return
   await store.audit(INGEST_PENDING_OP, sessionId, key)
 }
 
 /**
- * 模型不存在（model_not_found / UNKNOWN_MODEL）时的终态收口（#84）：写 ingest-skip
- * 标记并清除 ingest-pending，阻断 replayPendingIngests 在后续会话里反复重放同一失效路由。
- * 失败静默：终态清理尽力而为，不升级异常。
+ * 终态跳过收口（#84）：写入 `ingest-skip`（target_id 记具体原因，如 `model-not-found` /
+ * `subagent`）并清除 `ingest-pending`，阻断 replayPendingIngests 反复重放。
+ * 失败记录告警并返回 false，由调用方按实际结果记入 `kept` 而非静默吞掉。
  */
-async function markModelNotFoundSkipped(openAudit: () => Promise<EngramStore>, detail: string): Promise<void> {
+async function markTerminalSkipped(
+  openAudit: () => Promise<EngramStore>,
+  reason: string,
+  detail: string,
+): Promise<boolean> {
   try {
     const auditStore = await openAudit()
-    if (!(await auditStore.hasAudit(INGEST_SKIP_OP, detail))) {
-      await auditStore.audit(INGEST_SKIP_OP, 'model-not-found', detail)
+    if (!(await auditStore.hasAudit(INGEST_SKIP_OP, detail, { target: reason }))) {
+      await auditStore.audit(INGEST_SKIP_OP, reason, detail)
     }
     await auditStore.clearAudit(INGEST_PENDING_OP, detail)
-  } catch {
-    // 清理失败不升级：若 skip 键已落，重放入口的 skip 查重会自行出队。
+    return true
+  } catch (error) {
+    // 清理失败不升级异常，但保留告警与 false 返回值：调用方据此计入 kept，待下次重放补清。
+    console.warn(`[dsh-engram] 终态跳过清理失败（${reason}）：`, detail, error)
+    return false
   }
 }
 
@@ -941,7 +958,12 @@ export async function ingestFinalTurn(deps: IngestDeps): Promise<IngestOutcome |
   const persistPending = async (): Promise<void> => {
     if (round === undefined) return
     try {
-      await markPendingIngest(await openAudit(), deps.sessionId, round)
+      await markPendingIngest(
+        await openAudit(),
+        deps.sessionId,
+        round,
+        deps.ignoreSubagentSkip === true ? { ignoreSubagentSkip: true } : undefined,
+      )
     } catch {
       // pending 落库失败：摄取本就尽力而为，不再升级。
     }
@@ -980,7 +1002,7 @@ export async function ingestFinalTurn(deps: IngestDeps): Promise<IngestOutcome |
     const cancelled = deps.signal.aborted || isAbortError(error)
     if (!cancelled && isModelNotFoundError(error)) {
       if (round !== undefined) {
-        await markModelNotFoundSkipped(openAudit, encodeTurnKey(deps.sessionId, round))
+        await markTerminalSkipped(openAudit, 'model-not-found', encodeTurnKey(deps.sessionId, round))
       }
       console.warn(message('ingest.modelNotFoundSkip'), deps.sessionId, round, error instanceof Error ? error.message : error)
       return null
@@ -1091,20 +1113,22 @@ export interface ReplayIngestDeps {
   /** 幂等/审计键（pending、done）所在分库；也是无 cwd 会话的写入落点。 */
   readonly openStore: () => Promise<EngramStore>
   /**
-   * 按 sessionId 解析会话日志与它的 cwd；无法解析返回 undefined（保留 pending 到下次）。
-   * cwd 决定该会话的待补做轮次写进哪座项目宫殿。
+   * 按 sessionId 解析会话日志、cwd 与来源标记（origin）；无法解析返回 undefined（保留 pending 到下次）。
+   * cwd 决定该会话的待补做轮次写进哪座项目宫殿；origin === 'subagent' 在未显式开启子代理摄取时用于出队遗留 pending。
    */
-  readonly resolveSession: (sessionId: string) => Promise<{ events: readonly SessionEventLike[]; cwd?: string | undefined } | undefined>
+  readonly resolveSession: (sessionId: string) => Promise<{ events: readonly SessionEventLike[]; cwd?: string | undefined; origin?: string | undefined } | undefined>
   /** 按会话 cwd 解析项目分库（模型判 project 时的落点）。 */
   readonly resolveStore: (cwd: string) => Promise<EngramStore>
   /** 嵌入器承诺。 */
   readonly embedder: EmbedderHandle
   /** 档位。 */
   readonly mode: Exclude<IngestMode, 'off'>
+  /** 是否重放子代理会话（origin=subagent）的待补做轮次；默认 false（将 ≤0.13.22 遗留 pending 写审计 skip 并出队）。 */
+  readonly includeSubagents?: boolean
   /** 显式路由覆盖；缺省从日志解析。 */
   readonly routeOverride: LlmRoute | undefined
-  /** 辅助 LLM 调用。 */
-  readonly call: IngestDeps['call']
+  /** 辅助 LLM 调用（按待补做轮次所属历史会话传递 sessionId，避免借用当前触发会话，#84/#87）。 */
+  readonly call: (params: Parameters<IngestDeps['call']>[0] & { sessionId: string }) => Promise<string>
   /** 辅助调用请求审计。 */
   readonly logRequest: IngestDeps['logRequest']
   /** Поставщик судьи Jev; отсутствует или вернул undefined = 纯规则四态. */
@@ -1146,6 +1170,8 @@ function replayStale(session: { events: readonly SessionEventLike[] }): boolean 
 export async function replayPendingIngests(deps: ReplayIngestDeps): Promise<ReplayOutcome> {
   const store = await deps.openStore()
   const pendings = await store.listAuditDetails(INGEST_PENDING_OP)
+  const includeSubagents = deps.includeSubagents === true
+  const skipCheck = includeSubagents ? { excludeTarget: 'subagent' } : undefined
   let replayed = 0
   let kept = 0
   for (const detail of pendings) {
@@ -1156,13 +1182,20 @@ export async function replayPendingIngests(deps: ReplayIngestDeps): Promise<Repl
     const key = decodeTurnKey(detail)
     if (key === undefined
       || (await storeNow.hasAudit(INGEST_DONE_OP, detail))
-      || (await storeNow.hasAudit(INGEST_SKIP_OP, detail))) {
+      || (await storeNow.hasAudit(INGEST_SKIP_OP, detail, skipCheck))) {
       await storeNow.clearAudit(INGEST_PENDING_OP, detail)
       continue
     }
     const session = await deps.resolveSession(key.sessionId)
     if (session === undefined) {
       kept += 1
+      continue
+    }
+    if (session.origin === 'subagent' && !includeSubagents) {
+      // 遗留 pending（<= 0.13.22 落盘的子代理末轮）：写审计 skip（target_id='subagent'）
+      // 并清 pending 出队，不再起辅助调用（#84）。
+      const skipped = await markTerminalSkipped(deps.openStore, 'subagent', detail)
+      if (!skipped) kept += 1
       continue
     }
     const stale = replayStale(session)
@@ -1178,9 +1211,10 @@ export async function replayPendingIngests(deps: ReplayIngestDeps): Promise<Repl
         embedder: deps.embedder,
         mode: deps.mode,
         routeOverride: deps.routeOverride,
-        call: deps.call,
+        call: params => deps.call({ ...params, sessionId: key.sessionId }),
         logRequest: deps.logRequest,
         ...(deps.resolveJudge === undefined ? {} : { resolveJudge: deps.resolveJudge }),
+        ...(includeSubagents ? { ignoreSubagentSkip: true } : {}),
         signal: deps.signal,
       })
       if (outcome.skipped === 'unparseable-output' || outcome.skipped === 'empty-answer' || outcome.skipped === 'all-candidates-failed') {
@@ -1200,7 +1234,8 @@ export async function replayPendingIngests(deps: ReplayIngestDeps): Promise<Repl
       // 此处记终态 skip 并立刻出队，不再保留 pending 反复重放，也不阻塞队列其余键。
       const cancelled = deps.signal.aborted || isAbortError(error)
       if (!cancelled && isModelNotFoundError(error)) {
-        await markModelNotFoundSkipped(deps.openStore, detail)
+        const skipped = await markTerminalSkipped(deps.openStore, 'model-not-found', detail)
+        if (!skipped) kept += 1
         console.warn(message('ingest.modelNotFoundSkip'), key.sessionId, key.turn, error instanceof Error ? error.message : error)
         continue
       }

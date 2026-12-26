@@ -1199,6 +1199,83 @@ describe('replayPendingIngests', () => {
       warn.mockRestore()
     }
   })
+
+  it('遗留子代理 pending 默认写审计 skip（target_id=subagent）并清 pending，零 LLM 调用且不阻塞同批主会话（#84）', async () => {
+    await markPendingIngest(store, 'sess-sub-legacy', 2)
+    await markPendingIngest(store, 'sess-main-healthy', 2)
+    let calls = 0
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const outcome = await replayPendingIngests(replayDeps({
+        resolveSession: async (sessionId) => {
+          if (sessionId === 'sess-sub-legacy') return { events: pendingEvents, origin: 'subagent' }
+          if (sessionId === 'sess-main-healthy') return { events: pendingEvents }
+          return undefined
+        },
+        call: async () => {
+          calls += 1
+          return VALID_LLM_OUTPUT
+        },
+      }))
+      const subKey = encodeTurnKey('sess-sub-legacy', 2)
+      const mainKey = encodeTurnKey('sess-main-healthy', 2)
+      expect(outcome).toEqual({ replayed: 1, kept: 0 })
+      expect(calls).toBe(1)
+      expect(await store.hasAudit(INGEST_PENDING_OP, subKey)).toBe(false)
+      expect(await store.hasAudit(INGEST_SKIP_OP, subKey, { target: 'subagent' })).toBe(true)
+      expect(await store.hasAudit(INGEST_DONE_OP, subKey)).toBe(false)
+      expect(await store.hasAudit(INGEST_DONE_OP, mainKey)).toBe(true)
+      expect(warn).not.toHaveBeenCalled()
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('includeSubagents=true 时重放子代理 pending，并忽略历史 subagent skip 但仍遵守 model-not-found skip（#84）', async () => {
+    const subKey = encodeTurnKey('sess-sub-optin', 2)
+    const missingModelKey = encodeTurnKey('sess-sub-gone', 2)
+    await store.audit(INGEST_SKIP_OP, 'subagent', subKey)
+    await store.audit(INGEST_PENDING_OP, 'sess-sub-optin', subKey)
+    await store.audit(INGEST_SKIP_OP, 'model-not-found', missingModelKey)
+    await store.audit(INGEST_PENDING_OP, 'sess-sub-gone', missingModelKey)
+    const seenSessionIds: string[] = []
+    const outcome = await replayPendingIngests(replayDeps({
+      includeSubagents: true,
+      resolveSession: async () => ({ events: pendingEvents, origin: 'subagent' }),
+      call: async (params) => {
+        seenSessionIds.push(params.sessionId)
+        return VALID_LLM_OUTPUT
+      },
+    }))
+    expect(outcome).toEqual({ replayed: 1, kept: 0 })
+    expect(seenSessionIds).toEqual(['sess-sub-optin'])
+    expect(await store.hasAudit(INGEST_PENDING_OP, subKey)).toBe(false)
+    expect(await store.hasAudit(INGEST_DONE_OP, subKey)).toBe(true)
+    expect(await store.hasAudit(INGEST_PENDING_OP, missingModelKey)).toBe(false)
+    expect(await store.hasAudit(INGEST_DONE_OP, missingModelKey)).toBe(false)
+  })
+
+  it('遗留子代理 pending 审计落库失败时记告警并计入 kept（不静默假装出队，#84）', async () => {
+    await markPendingIngest(store, 'sess-sub-fail', 2)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const failingAuditStore = new Proxy(store, {
+        get(target, prop, receiver) {
+          if (prop === 'audit') return async () => { throw new Error('disk full') }
+          return Reflect.get(target, prop, receiver)
+        },
+      })
+      const outcome = await replayPendingIngests(replayDeps({
+        openStore: async () => failingAuditStore,
+        resolveSession: async () => ({ events: pendingEvents, origin: 'subagent' }),
+      }))
+      expect(outcome).toEqual({ replayed: 0, kept: 1 })
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(await store.hasAudit(INGEST_PENDING_OP, encodeTurnKey('sess-sub-fail', 2))).toBe(true)
+    } finally {
+      warn.mockRestore()
+    }
+  })
 })
 
 describe('摄取写入四态', () => {
