@@ -5,7 +5,7 @@
  * @module @kenz1117/dsh-engram
  */
 
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -1671,6 +1671,8 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
       return { set, provider: route?.provider ?? '', model: route?.model ?? '', translations: [] }
     }
     if (route === undefined) throw new EngramError('DICTIONARY_FILL_NO_ROUTE', message('llm.dictionaryFillNoRoute'))
+    // 面板没有会话。一轮填充及其分批重试共用独立标识，避免借用用户的聊天会话。
+    const sessionId = `engram-dictionary-${randomUUID()}`
     const sources = { set, language: resolved.language, dbDir: resolved.dbDir }
     const known = readDictionarySet(sources).rows
     let glossary: readonly FillPair[] = glossaryPairs(known)
@@ -1703,8 +1705,7 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
           route,
           system: prompt.system,
           userText: prompt.userText,
-          // Своей сессии у панели нет: пустой id — как у исторического бэкфилла (см. buildHistoryDeps).
-          sessionId: '',
+          sessionId,
           maxTokens: FILL_MAX_TOKENS,
           purpose: 'engram-dictionary-fill',
           signal: AbortSignal.timeout(FILL_TIMEOUT_MS),
@@ -1797,8 +1798,7 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
     mode: resolved.ingest === 'off' ? 'light' : resolved.ingest,
     // 优先用当前可用路由（配置覆盖 > 当前会话在用的模型）——历史日志里的旧 provider/model 可能已不可用。
     routeOverride: resolved.routeOverride ?? preStepState.route,
-    // 辅助调用归属：审计经 logRequest 带会话 id 落 op_log，streamText 只需一个稳定标识。
-    call: callParams => streamText(ctx, { ...callParams, sessionId: '' }),
+    call: callParams => streamText(ctx, callParams),
     logRequest: logIngestRequest,
     // 面板覆盖免缓存装配：每次回填运行时读 jev-config.json，面板保存立即生效。
     ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => (resolved.routeOverride ?? preStepState.route)?.provider),

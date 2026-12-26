@@ -410,6 +410,26 @@ describe('runHistoryBackfill', () => {
     expect(result.skipReasons['low-activity']).toBe(1)
   })
 
+  it('回填提炼与摘要都传递各自的历史会话 id（#87）', async () => {
+    const source = makeSource(['a', 'b'].map((id, index) => ({
+      id, createdAt: NOW - 1000 - index, cwd: '/repo/alpha', turns: [1],
+    })))
+    const seen: string[] = []
+    const deps: HistoryBackfillDeps = {
+      ...makeDeps(source, { count: 0 }),
+      now: () => NOW,
+      call: async ({ purpose, sessionId }) => {
+        seen.push(`${sessionId}/${purpose}`)
+        if (purpose === 'engram-session-summary') return `摘要 ${sessionId}`
+        return JSON.stringify([{ kind: 'fact', content: `提炼事实 ${sessionId}`, importance: 0.6 }])
+      },
+    }
+    const result = await runHistoryBackfill(deps, DEFAULTS, {}, () => undefined, new AbortController().signal)
+    expect(result.turnsFailed).toBe(0)
+    expect(result.memoriesWritten).toBe(2)
+    expect(seen.sort()).toEqual(['a/engram-ingest', 'a/engram-session-summary', 'b/engram-ingest', 'b/engram-session-summary'])
+  })
+
   it('会话收尾生成一句话摘要，落在会话主库；重跑不再调摘要', async () => {
     const source = makeSource([{ id: 'a', createdAt: NOW - 1000, cwd: '/repo/alpha', turns: [1, 2] }])
     const calls = { count: 0 }
