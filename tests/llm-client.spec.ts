@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
-import { isAbortError, isModelNotFoundError, streamText } from '../src/llm/client.ts'
+import { isAbortError, isModelNotFoundError, routeFromEvents, streamText } from '../src/llm/client.ts'
 import type { StreamCallInfo } from '../src/llm/client.ts'
 import { EngramError } from '../src/types.ts'
 
@@ -311,5 +311,32 @@ describe('streamText · onCallInfo（issue #75 可观测性）', () => {
     expect(infos).toHaveLength(1)
     expect(infos[0]).toEqual({ finish: 'stop' })
     expect('outputTokens' in infos[0]!).toBe(false)
+  })
+})
+
+describe('routeFromEvents · live model selection（issue #84）', () => {
+  it('后置 model/selection 优先于旧 request/header', () => {
+    const route = routeFromEvents([
+      { type: 'request/header', data: { header: { config: { provider: 'deepseek', model: 'old-model' } } } },
+      { type: 'model/selection', data: { provider: 'deepseek', model: 'new-model' } },
+      { type: 'user/message', data: {} },
+    ])
+    expect(route).toEqual({ provider: 'deepseek', model: 'new-model' })
+  })
+
+  it('新的 request/header 消费后置 selection 后，以 header 为当前路由', () => {
+    const route = routeFromEvents([
+      { type: 'model/selection', data: { provider: 'deepseek', model: 'selected-model' } },
+      { type: 'request/header', data: { header: { config: { provider: 'deepseek', model: 'used-model' } } } },
+    ])
+    expect(route).toEqual({ provider: 'deepseek', model: 'used-model' })
+  })
+
+  it('没有 selection 事件时保持旧日志兼容行为', () => {
+    const route = routeFromEvents([
+      { type: 'request/header', data: { header: { config: { provider: 'zai', model: 'glm-old' } } } },
+      { type: 'request/header', data: { header: { config: { provider: 'zai', model: 'glm-latest' } } } },
+    ])
+    expect(route).toEqual({ provider: 'zai', model: 'glm-latest' })
   })
 })

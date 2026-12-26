@@ -328,6 +328,7 @@ interface PreStepSessionState {
   lastProfileCompactions: number | null
   lastAssessReminder: string | null
   route: LlmRoute | undefined
+  liveRoute: LlmRoute | undefined
 }
 
 interface PreStepState {
@@ -347,6 +348,7 @@ function preStepSession(state: PreStepState, sessionId: string): PreStepSessionS
     lastProfileCompactions: null,
     lastAssessReminder: null,
     route: undefined,
+    liveRoute: undefined,
   }
   state.sessions.set(sessionId, created)
   return created
@@ -381,10 +383,16 @@ async function preStep(
   // Реплик может ещё не быть (первый ход) — тогда сигнала просто нет.
   const observed = dominantLanguage(userTexts(agent.session.snapshotEvents() as unknown as readonly SessionEventLike[]))
   if (observed !== undefined) onDialogueLanguage(observed.language)
+  // 模型可以在首步之后切换。每个 pre-step 都刷新 sessionState 的 live route，
+  // 末轮摄取/摘要才能在旧日志模型失效时 fallback 到真正当前的选择。
+  const liveRoute = currentAgentRoute(agent)
+  if (liveRoute !== undefined) sessionState.liveRoute = liveRoute
   // 记录当前会话在用的路由：历史回填优先复用它——历史日志里的 provider/model 是当年的，
   // 在当前环境可能已不可用（如换过提供商），用当前模型才跑得通。
   if (step === 1) {
-    const currentRoute = resolved.routeOverride ?? routeFromEvents(agent.session.snapshotEvents() as unknown as readonly SessionEventLike[])
+    const currentRoute = resolved.routeOverride
+      ?? liveRoute
+      ?? routeFromEvents(agent.session.snapshotEvents() as unknown as readonly SessionEventLike[])
     if (currentRoute !== undefined) {
       sessionState.route = currentRoute
       state.route = currentRoute
@@ -406,6 +414,9 @@ async function preStep(
         embedder,
         mode,
         routeOverride: resolved.routeOverride,
+        ...(resolved.routeOverride === undefined && sessionState.liveRoute !== undefined
+          ? { fallbackRoute: sessionState.liveRoute }
+          : {}),
         // Провайдер Jev: панель → cordis.yml → маршрут этой сессии (тот же, что у извлечения).
         ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => sessionState.route?.provider),
         call: params => streamText(ctx, { ...params, sessionId: agent.session.id }),
@@ -428,6 +439,9 @@ async function preStep(
         embedder,
         mode,
         routeOverride: resolved.routeOverride,
+        ...(resolved.routeOverride === undefined && sessionState.liveRoute !== undefined
+          ? { fallbackRoute: sessionState.liveRoute }
+          : {}),
         // Провайдер Jev: панель → cordis.yml → маршрут этой сессии (тот же, что у извлечения).
         ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => sessionState.route?.provider),
         call: params => streamText(ctx, { ...params, sessionId: agent.session.id }),
@@ -638,6 +652,20 @@ function sessionCwd(session: { readonly header?: { readonly cwd?: string | undef
   return cwd === undefined || cwd === '' ? undefined : cwd
 }
 
+/** 读取宿主暴露的当前会话模型。宿主旧版本没有 agent.model 时返回 undefined。 */
+function currentAgentRoute(agent: Agent): LlmRoute | undefined {
+  const model = (agent as unknown as { readonly model?: { readonly current?: () => unknown } }).model
+  if (typeof model?.current !== 'function') return undefined
+  try {
+    const selection = model.current() as { provider?: unknown; model?: unknown } | undefined
+    if (typeof selection?.provider !== 'string' || selection.provider === '') return undefined
+    if (typeof selection.model !== 'string' || selection.model === '') return undefined
+    return { provider: selection.provider, model: selection.model }
+  } catch {
+    // 当前模型服务是可选能力，读取失败时继续使用日志路由。
+    return undefined
+  }
+}
 /**
  * 只读打开会话日志 → 交给调用方读取 → 必关闭句柄。
  * close 失败不掩盖读取结果（读取成功而 close 失败时仍返回成功值）。
@@ -2003,7 +2031,9 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
   ctx.on('session/disposed', (session) => {
     const sessionId = String(session.id)
     evidenceBatches.clear(sessionId)
-    preStepState.sessions.delete(sessionId)
+    // 其余 disposed 观察器仍需读取 pre-step 捕获的 live route。清理延后到本轮同步
+    // listener 全部执行完，避免末轮摄取在模型切换后退回旧 request/header。
+    queueMicrotask(() => { preStepState.sessions.delete(sessionId) })
   })
 
   if (resolved.ingest !== 'off') {
@@ -2019,6 +2049,7 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
       const events = session.snapshotEvents() as unknown as readonly SessionEventLike[]
       const sessionId = String(session.id)
       const cwd = sessionCwd(session)
+      const liveRoute = preStepState.sessions.get(sessionId)?.liveRoute
       // 登记进在飞登记簿（issue #70）：宿主不等待本观察器，headless 秒退时卸载会先
       // 关库；drain 让末轮摄取有机会在关库前把 done 键写完。
       void ingests.track(ingestFinalTurn({
@@ -2033,6 +2064,9 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
         embedder,
         mode,
         routeOverride: resolved.routeOverride,
+        ...(resolved.routeOverride === undefined && liveRoute !== undefined
+          ? { fallbackRoute: liveRoute }
+          : {}),
         ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => (resolved.routeOverride ?? routeFromEvents(events))?.provider),
         call: params => streamText(ctx, { ...params, sessionId: session.id }),
         logRequest: logIngestRequest,
@@ -2049,6 +2083,9 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
             sessionId,
             // 摘要落会话主库（与历史回填口径一致）：有 cwd 落该项目库，无 cwd 落 user 库。
             openStore: () => (cwd === undefined ? openStore('user') : openStoreForProjectCwd(cwd)),
+            ...(resolved.routeOverride === undefined && liveRoute !== undefined
+              ? { fallbackRoute: liveRoute }
+              : {}),
             call: params => streamText(ctx, { ...params, sessionId: session.id }),
             logRequest: logIngestRequest,
             mode,
