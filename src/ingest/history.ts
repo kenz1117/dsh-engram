@@ -141,7 +141,7 @@ export interface HistoryBackfillDeps {
   readonly embedder: EmbedderHandle
   readonly mode: Exclude<IngestMode, 'off'>
   readonly routeOverride: LlmRoute | undefined
-  readonly call: IngestDeps['call']
+  readonly call: (params: Parameters<IngestDeps['call']>[0] & { sessionId: string }) => Promise<string>
   readonly logRequest: IngestDeps['logRequest']
   /**
    * Поставщик судьи Jev: спрашивается в начале прогона, поэтому включение Jev и выбор
@@ -441,6 +441,8 @@ export async function runHistoryBackfill(
       onProgress({ ...progress, currentSession: candidate.header.id })
       continue
     }
+    // OpenCode Go 等适配器按会话路由，提炼与摘要须绑定同一历史会话（#87）。
+    const call: IngestDeps['call'] = params => deps.call({ ...params, sessionId: candidate.header.id })
     for (const turn of candidate.turns) {
       if (signal.aborted) break
       try {
@@ -456,7 +458,7 @@ export async function runHistoryBackfill(
           embedder: deps.embedder,
           mode: deps.mode,
           routeOverride,
-          call: deps.call,
+          call,
           logRequest: deps.logRequest,
           ...(judge === undefined ? {} : { judge }),
           signal,
@@ -500,7 +502,7 @@ export async function runHistoryBackfill(
       events,
       sessionId: candidate.header.id,
       openStore: () => candidate.openStore(),
-      call: deps.call,
+      call,
       logRequest: deps.logRequest,
       mode: deps.mode,
       routeOverride,
