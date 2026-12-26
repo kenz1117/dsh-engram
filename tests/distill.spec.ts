@@ -143,15 +143,19 @@ describe('distillMemories 分批与输出预算自愈（#55）', () => {
   }
 
   it('取材超过单批上限时分批调用：每批一次辅助调用、日志逐批记录', async () => {
-    await writeMany(12) // 10 + 2 → 两批（topActive 新到在前：第一批 条目11..条目2，第二批 条目1、条目0）
+    await writeMany(12) // 10 + 2 → 两批（同毫秒写入时 topActive 并列回退 id ASC，次序不定）
     const logRequests: string[] = []
     const outcome = await distill(async () => '[]', logRequests)
     expect(logRequests).toHaveLength(2)
-    // 每批的取材列表只含本批条目（LLM 只见过本批 id）。
-    const sizes = logRequests.map(text => (text.match(/^\[/gm) ?? []).length)
-    expect(sizes).toEqual([10, 2])
-    expect(logRequests[0]).not.toContain('条目0')
-    expect(logRequests[1]).toContain('条目0')
+    // 每批的取材列表只含本批条目（LLM 只见过本批 id）。同毫秒写入的 12 条
+    // importance/created_at 全等，排序回退到 id ASC（随机 UUID）——批次内的具体
+    // 成员与先后都不定，断言只看两批规模与并集（顺序无关）。
+    const batches = logRequests.map(text => [...text.matchAll(/条目(\d+)/g)].map(match => Number(match[1])))
+    expect(batches.map(batch => batch.length)).toEqual([10, 2])
+    const flat = batches.flat()
+    expect(flat).toHaveLength(12)
+    // 两批不相交，并集恰为全部 12 条（条目0..条目11）。
+    expect([...new Set(flat)].sort((a, b) => a - b)).toEqual(Array.from({ length: 12 }, (_, index) => index))
     // 空数组是合法回答（无可合并簇）：不失败、不计 failed。
     expect(outcome).toMatchObject({ input: 12, distilled: 0, superseded: 0, failed: 0 })
     expect(await store.topActive('user', 20)).toHaveLength(12)

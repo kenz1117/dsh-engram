@@ -12,7 +12,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 // Type-only: merges the ctx.webServer service declaration.
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import type { EngramEntityKind, EngramKind, EngramScope, EngramStatus, EpisodeTimelineAroundResponse, EpisodeTimelineGroupsResponse, ExportData, ListFilter, MemoryRecord, ObservationStatus } from './types.ts'
+import type { EngramEntityKind, EngramKind, EngramScope, EngramStatus, EpisodeTimelineAroundResponse, EpisodeTimelineGroupsResponse, ExportData, ListFilter, MemoryRecord, ObservationStatus, StoreStats } from './types.ts'
 import { updateMemory } from './application/memory-commands.ts'
 import { asMemoryId, asObservationId, EngramError } from './types.ts'
 import type { EngramStore } from './store/interface.ts'
@@ -39,13 +39,40 @@ import { isDictionarySet } from './i18n/dictionary-terms.ts'
 import type { DictionarySet } from './i18n/dictionary-terms.ts'
 import { createBackup, restoreBackup, BACKUP_SCHEMA_VERSION } from './backup/tar.ts'
 import { runConsolidation } from './consolidation/run.ts'
-import { aggregateTelemetry } from './telemetry/aggregate.ts'
+import { aggregateTelemetry, StoreAbsentError } from './telemetry/aggregate.ts'
 import { buildTourProposal } from './tour-proposal.ts'
 import { gatherRefurbSuggestions, DEFAULT_REFURB_OPTIONS } from './refurb.ts'
 
 /** 回环地址：IPv4 127/8、IPv6 ::1、IPv4-mapped IPv6。 */
 function isLoopbackAddress(address: string): boolean {
   return address === '::1' || address.startsWith('127.') || address.startsWith('::ffff:127.')
+}
+
+/**
+ * shared 库文件尚不存在时给 GET 路由用的零分部：打开不存在的 sqlite 文件会凭空
+ * 建出 shared.db，GET 只读不建——零值就是「还没有共享数据」的真话（与空库 stats 同形）。
+ */
+const EMPTY_SHARED_STATS: StoreStats = {
+  total: 0, active: 0, archived: 0, forgotten: 0, redacted: 0,
+  byKind: {}, edges: 0, opLogCount: 0, signalRatio: 0,
+}
+
+/**
+ * EngramError 码 → HTTP 状态：语义明确的输入类码回 400、不存在类码回 404。
+ * 未列出的码与非 EngramError 一律 500——那可能是配置/嵌入器/迁移问题，面板要
+ * 看见原样错误而不是当成自己发错了请求。
+ */
+const ENGRAM_ERROR_STATUS: Readonly<Record<string, number>> = {
+  BAD_INPUT: 400,
+  EMPTY_CONTENT: 400,
+  EMPTY_ENTITY_NAME: 400,
+  JOB_INVALID: 400,
+  VECTOR_TARGET_BAD_NAME: 400,
+  EMBEDDER_INVALID_VECTOR: 400,
+  DICTIONARY_FILL_TOO_MANY: 400,
+  NOT_FOUND: 404,
+  JOB_NOT_FOUND: 404,
+  LANGUAGE_GUIDE_MISSING: 404,
 }
 
 /** RFC1918 私网 IPv4 字面量（10/8、172.16/12、192.168/16；每段 ≤255 才算字面量）。 */
@@ -445,6 +472,10 @@ export interface BaseView {
   readonly foreign: number
   /** Длины векторов по убыванию числа записей. */
   readonly dims: readonly number[]
+  /** Версия схемы самой базы (`meta.schema_version`); файла нет или не читается — null. */
+  readonly schemaVersion: number | null
+  /** Всего строк в `nodes` — честный счёт даже у непроверяемой (старой) схемы; таблицы или файла нет — null. */
+  readonly memoriesCount: number | null
   /** Состояние проверено; false — объявление схемы описывает другую версию базы. */
   readonly checked: boolean
   readonly problems: readonly { readonly kind: string, readonly detail: string }[]
@@ -691,6 +722,22 @@ export interface RouteDeps {
    */
   readonly baseStates: () => Promise<{ readonly bases: readonly BaseView[], readonly pendingBases: number }>
   /**
+   * Версия схемы, которую поддерживает этот плагин (`SCHEMA_VERSION` из store/sqlite).
+   * Верх реестра отдаёт её как `schemaCurrent`: панель сверяет с `schemaVersion` каждой
+   * базы и старым предлагает «Обновить сейчас» вместо красной строки без действия.
+   */
+  readonly schemaCurrent: number
+  /**
+   * Поднять схему базы до текущей версии. Открытие — тем же путём, что и у обычных
+   * баз: перед миграцией снимается snapshot `.pre-migration`, магазин остаётся
+   * открытым в кэше соединений. Бросает как есть (SCHEMA_INCOMPATIBLE, если база
+   * новее плагина) — маршрут переводит отказ в 409.
+   */
+  readonly upgradeBase: (file: string) => Promise<{
+    readonly schemaVersion: number
+    readonly memoriesCount: number
+  }>
+  /**
    * Язык дворца глазами панели: считается на каждый запрос, потому что язык диалога
    * появляется посреди работы, а метку базы меняет кнопка в соседней карточке (21.10).
    */
@@ -845,7 +892,13 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             // shared 必须在内（#19 后续发现）：scope 选择器提供「共享」，速览却因
             // parts 缺 shared 分部而永远显示 0——一行修复前它是真实的幽灵 scope。
             const scopes: EngramScope[] = ['user', 'project', 'shared']
-            const parts = await Promise.all(scopes.map(async (scope) => ({ scope, stats: await (await storeFor(scope)).stats() })))
+            // GET 不建库：shared 文件还没创建时给零分部，不为速览凭空建出 shared.db。
+            const parts = await Promise.all(scopes.map(async (scope) => ({
+              scope,
+              stats: scope === 'shared' && !existsSync(join(deps.dbDir, 'shared.db'))
+                ? EMPTY_SHARED_STATS
+                : await (await storeFor(scope)).stats(),
+            })))
             json(res, 200, { parts })
             return
           }
@@ -854,7 +907,9 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             const sessionId = url.searchParams.get('sessionId') ?? undefined
             const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') ?? 50) || 50))
             const store = await storeFor(scope)
-            json(res, 200, { items: await store.listInjections({ ...(sessionId === undefined ? {} : { sessionId }), limit }) })
+            const filter = sessionId === undefined ? {} : { sessionId }
+            // total 与列表同一过滤口径：面板据此显示「显示 N / 共 M」，不被 limit 截断误导。
+            json(res, 200, { items: await store.listInjections({ ...filter, limit }), total: await store.countInjections(filter) })
             return
           }
           if (req.method === 'GET' && route === 'injection') {
@@ -1203,7 +1258,9 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             // 最近活动：合并三库 op_log 倒序（摄取/检索改写/压缩/蒸馏/条目操作全貌）。
             const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit') ?? 20) || 20))
             const scopes: EngramScope[] = ['user', 'project', 'shared']
+            // GET 不建库：shared 文件还没创建时按「无活动」合并（空数组），不开库。
             const merged = (await Promise.all(scopes.map(async scope => {
+              if (scope === 'shared' && !existsSync(join(deps.dbDir, 'shared.db'))) return []
               const ops = await (await storeFor(scope)).recentOps(limit)
               return ops.map(op => ({ ...op, scope }))
             }))).flat().sort((a, b) => b.at - a.at).slice(0, limit)
@@ -1389,10 +1446,13 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
               ? [rawScope]
               : ['user', 'project', 'shared']
             const parts = (await Promise.all(scopes.map(async scope => {
+              // GET 不建库：shared 文件还没创建时按空库跳过（total=0 本来就不计分）。
+              if (scope === 'shared' && !existsSync(join(deps.dbDir, 'shared.db'))) return null
               const store = await storeFor(scope)
               const s = await store.stats()
               if (scope === 'shared' && s.total === 0) return null
-              const edgeCount = (await store.exportAll()).edges.length
+              // 边数 stats() 已带（COUNT(*)），不再为它物化整库导出（曾把十万行明细拖进 JS）。
+              const edgeCount = s.edges
               const total = Math.max(s.total, 1)
               const signal = s.signalRatio
               const activeRatio = s.active / total
@@ -1469,7 +1529,12 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             const scopeFilter: 'user' | 'project' | 'shared' | undefined =
               rawScope === 'user' ? 'user' : rawScope === 'project' ? 'project' : rawScope === 'shared' ? 'shared' : undefined
             // 项目 scope 的遥测也随选择器走（面板切工作区时计数同步切换）。
-            const snapshot = await aggregateTelemetry(scope => storeFor(scope), windowDays, scopeFilter)
+            // GET 不建库：shared 文件还没创建时抛哨兵（打开不存在的 sqlite 文件会建库），
+            // 聚合安静跳过该库。
+            const snapshot = await aggregateTelemetry(async scope => {
+              if (scope === 'shared' && !existsSync(join(deps.dbDir, 'shared.db'))) throw new StoreAbsentError(scope)
+              return storeFor(scope)
+            }, windowDays, scopeFilter)
             json(res, 200, snapshot)
             return
           }
@@ -1558,6 +1623,10 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             json(res, 200, {
               ...view,
               dictionaryLanguages: deps.dictionaryLanguages(modelLanguages),
+              // Версия схемы, которую поддерживает этот плагин: панель сверяет её с
+              // schemaVersion каждой базы и старым показывает «будет обновлена при
+              // следующем использовании» с кнопкой, а не красную строку без действия.
+              schemaCurrent: deps.schemaCurrent,
               // Язык дворца пересчитывается здесь вместе с базами: и то и другое меняется
               // на ходу, а снимок из сборки плагина этого не знает.
               palace: deps.palaceLanguage(states.bases),
@@ -1565,6 +1634,35 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
               pendingBases: states.pendingBases,
               convertAvailable: deps.convertAvailable,
             })
+            return
+          }
+          if (req.method === 'POST' && route === 'base-upgrade') {
+            if (!guardWrite(req, res, lan, trustedHosts)) return
+            const body = await readBody(req, res, deps.language)
+            if (body === null) return
+            // Форма имени отсекает пути и чужие файлы: только наши базы (user/shared
+            // и проектные по хэшу cwd). Перечисление ниже отсекает существующие, но
+            // не наши файлы — тот же список, что читает GET registry.
+            const file = typeof body.file === 'string' ? body.file : ''
+            if (!/^(user|shared)\.db$/.test(file) && !/^project-[0-9a-f]{24}\.db$/.test(file)) {
+              json(res, 400, { error: 'file must be user.db, shared.db or project-<24 hex>.db' })
+              return
+            }
+            const { bases } = await deps.baseStates()
+            if (!bases.some(base => base.file === file)) {
+              json(res, 404, { error: 'unknown base' })
+              return
+            }
+            try {
+              const result = await deps.upgradeBase(file)
+              json(res, 200, { ok: true, file, ...result })
+            } catch (upgradeError) {
+              // Отказ открытия (база новее плагина, повреждение) — конфликт состояния,
+              // а не ошибка панели: 409 с кодом хранилища, чтобы панель говорила словами.
+              const code = upgradeError instanceof EngramError ? upgradeError.code : 'OPEN_FAILED'
+              const errorText = upgradeError instanceof Error ? upgradeError.message : String(upgradeError)
+              json(res, 409, { error: errorText, code })
+            }
             return
           }
           if (req.method === 'GET' && route === 'locales') {
@@ -1985,7 +2083,20 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
         } catch (error) {
           // 未知项目选择器：面板传了不认识的 dbName（工作区已删/改名）→ 明确 404 而不是 500。
           if (error instanceof UnknownProjectError) { json(res, 404, { error: 'unknown project' }); return }
-          json(res, 500, { error: error instanceof Error ? error.message : String(error) })
+          // EngramError 带机器可读码：输入类码 400 / 不存在类码 404（ENGRAM_ERROR_STATUS），
+          // 其余码照旧 500 但响应里带 code，面板能按码说话而不是只能显示一段话。
+          if (error instanceof EngramError) {
+            const status = ENGRAM_ERROR_STATUS[error.code] ?? 500
+            if (status >= 500) {
+              // 5xx 只报路由与方法与码，不落请求体或记忆内容（消息是给人看的本地化串，可能带路径）。
+              console.warn(`dsh-engram: api ${req.method} /api/engram/${route} → 500 ${error.code}`)
+            }
+            json(res, status, { error: error.message, code: error.code })
+            return
+          }
+          const messageText = error instanceof Error ? error.message : String(error)
+          console.warn(`dsh-engram: api ${req.method} /api/engram/${route} → 500 ${messageText}`)
+          json(res, 500, { error: messageText })
         }
       },
     }),

@@ -24,6 +24,7 @@ import { CorridorPanel, SpiralPanel } from './views/memory/AtlasPanel.tsx'
 import { EntityView } from './views/memory/EntitiesPanel.tsx'
 import { EpisodeTimelineView } from './views/memory/TimelinePanel.tsx'
 import { ConfirmButton } from './ui/ConfirmButton.tsx'
+import { useDebouncedValue } from './ui/useDebouncedValue.ts'
 import { EmptyState, kindLabel, KINDS, LoadFailedLine, Metric, PageHeader, roomClass, roomPillClass, SelectField, type T } from './ui/panel-kit.tsx'
 import {
   fmtTime,
@@ -114,7 +115,7 @@ interface StatsPart {
 export { makeT, ruPluralForm } from './translate.ts'
 import { makeT, type PanelLang } from './translate.ts'
 
-import { api, setActiveProjectSelector, setProjectHealHandler } from './rpc.ts'
+import { api, isProjectResolvingError, setActiveProjectSelector, setProjectHealHandler, setProjectResolving } from './rpc.ts'
 // 跟随解析（#74）：会话四级解析 + 分库匹配 + 快照订阅，纯函数层在 follow.ts（可单测）。
 import { matchSessionPalace, pickFollowSession, subscribeSnapshot } from './follow.ts'
 import type { SessionListLike } from './follow.ts'
@@ -416,9 +417,9 @@ function ReviewBody({ t, recordId, scope, project, onEdit }: {
         <dl className={styles.attrGrid}>
           <dt>{t('labelKind')}</dt>
           <dd><span className={roomPillClass(record.kind)}>{kindLabel(t, record.kind)}</span></dd>
-          <dt title={t('hintStatusForgotten')}>{t('labelStatus')}</dt>
+          <dt>{t('labelStatus')}</dt>
           <dd><span className={`${styles.pill} ${styles[`status${record.status.charAt(0).toUpperCase()}${record.status.slice(1)}`] ?? ''}`}
-            title={t(STATUS_HINT_KEY[record.status])}>{t(STATUS_KEY[record.status])}</span></dd>
+            title={t((STATUS_HINT_KEY as Readonly<Record<string, EngramKey>>)[record.status] ?? 'hintStatusActive')}>{t((STATUS_KEY as Readonly<Record<string, EngramKey>>)[record.status] ?? 'labelStatus')}</span></dd>
           <dt title={t('hintImportance')}>{t('importance')}</dt>
           <dd>{record.importance.toFixed(2)}<Meter value={record.importance} /></dd>
           <dt title={t('hintConfidence')}>{t('confidence')}</dt>
@@ -583,9 +584,13 @@ function ProfileCard({ t, scope, project }: { t: T; scope: 'user' | 'project' | 
         setBaseVersion(view.versions.length > 1 ? view.versions[1]!.version : null)
         setTargetVersion(view.versions.length > 0 ? view.versions[0]!.version : null)
       })
-      .catch(() => { if (!cancelled) setFailed(true) })
+      .catch((cause: unknown) => {
+        // 清单解析中：保持加载态（U4）；其余失败照旧标记。
+        if (cancelled || isProjectResolvingError(cause)) return
+        setFailed(true)
+      })
     return () => { cancelled = true }
-  }, [scope, project])
+  }, [scope, scope === 'project' ? project : null])
   if (failed) {
     return <div className={styles.expandLoading}>{t('profileLoadFailed')}</div>
   }
@@ -849,9 +854,13 @@ function TourProposalCard({ t, scope, project, onSelect }: {
       : `tour-proposal?scope=${scope}&focusKind=${focusKind}`
     api<Proposal>(path)
       .then((data) => { if (!cancelled) { setProposal(data); setFailed(null) } })
-      .catch((error: Error) => { if (!cancelled) setFailed(error.message) })
+      .catch((error: Error) => {
+        // 清单解析中：保持加载态，选择器就绪后依赖变化会重取（U4）。
+        if (cancelled || isProjectResolvingError(error)) return
+        setFailed(error.message)
+      })
     return () => { cancelled = true }
-  }, [t, scope, project, focusKind, reloadTick])
+  }, [t, scope, scope === 'project' ? project : null, focusKind, reloadTick])
   const labelKind = (kind: string): string => {
     if (kind === '') return t('tourFocusAll')
     const key = KIND_KEY[kind]
@@ -934,9 +943,13 @@ function RefurbCard({ t, scope, project, onSelect, onAfterAction, toast, lang }:
     setBusy(true)
     api<RefurbReport>(`refurb?scope=${scope}&lang=${lang}`)
       .then((data) => { setReport(data); setFailed(null) })
-      .catch((error: Error) => { setFailed(error.message) })
+      .catch((error: Error) => {
+        // 清单解析中：保持加载态，选择器就绪后 project 变化会重取（U4）。
+        if (isProjectResolvingError(error)) return
+        setFailed(error.message)
+      })
       .finally(() => { setBusy(false) })
-  }, [scope, project, lang])
+  }, [scope, scope === 'project' ? project : null, lang])
   useEffect(() => { reload() }, [reload])
   const labelOf = (action: Suggestion['action']): string => {
     switch (action) {
@@ -1098,8 +1111,9 @@ interface BeliefRow {
   readonly lastValidatedAt: number
 }
 
-/** 信念状态 → 词典键 + pill 配色类（复用记忆状态色：active 绿 / stale 琥珀 / refuted 红）。 */
-const BELIEF_STATUS: Readonly<Record<'active' | 'stale' | 'refuted', { key: EngramKey; pill: 'statusActive' | 'statusArchived' | 'statusForgotten' }>> = {
+/** 信念状态 → 词典键 + pill 配色类（复用记忆状态色：active 绿 / stale 琥珀 / refuted 红）。
+ *  键面放宽为 string：服务端比客户端新时会带来未知枚举，取不到就回退通用 pill（U13）。 */
+const BELIEF_STATUS: Readonly<Record<string, { key: EngramKey; pill: 'statusActive' | 'statusArchived' | 'statusForgotten' }>> = {
   active: { key: 'beliefStatusActive', pill: 'statusActive' },
   stale: { key: 'beliefStatusStale', pill: 'statusArchived' },
   refuted: { key: 'beliefStatusRefuted', pill: 'statusForgotten' },
@@ -1143,11 +1157,17 @@ function BeliefsView({ t, scope, project, reloadTick, toast }: {
     if (status !== 'all') params.set('status', status)
     api<{ items: readonly BeliefRow[]; total: number }>(`observations?${params.toString()}`)
       .then(d => { if (!cancelled) { setData(d); setFailed(null) } })
-      .catch((err: Error) => { if (!cancelled) setFailed(err.message) })
+      .catch((err: Error) => {
+        // 清单解析中：保持加载态（U4）。
+        if (cancelled || isProjectResolvingError(err)) return
+        setFailed(err.message)
+      })
       .finally(() => { if (!cancelled) setListBusy(false) })
     return () => { cancelled = true }
   }, [scope, project, status, reloadTick, localTick])
 
+  /** 证据请求令牌：只有最新一次点击的响应才落state——连点 A→B 时 A 的慢响应不能顶到 B 下面（U11）。 */
+  const evidenceToken = useRef(0)
   /** 展开/收起证据链：ids 逗号拼 query（上限 50，store 端截断兜底）；切换时清旧证据。 */
   const toggleEvidence = (row: BeliefRow): void => {
     if (openId === row.id) { setOpenId(null); setEvidence(null); return }
@@ -1155,9 +1175,16 @@ function BeliefsView({ t, scope, project, reloadTick, toast }: {
     setEvidence(null)
     setConfirmKey(null)
     setEvidenceBusy(true)
+    const token = ++evidenceToken.current
     api<{ items: readonly MemoryRow[] }>(`observation-evidence?scope=${scope}&ids=${encodeURIComponent(row.sourceIds.join(','))}`)
-      .then(d => { setEvidence(d.items); setEvidenceBusy(false); setFailed(null) })
-      .catch((err: Error) => { setFailed(err.message); setEvidenceBusy(false) })
+      .then(d => {
+        if (token !== evidenceToken.current) return
+        setEvidence(d.items); setEvidenceBusy(false); setFailed(null)
+      })
+      .catch((err: Error) => {
+        if (token !== evidenceToken.current) return
+        setFailed(err.message); setEvidenceBusy(false)
+      })
   }
 
   /**
@@ -1206,11 +1233,14 @@ function BeliefsView({ t, scope, project, reloadTick, toast }: {
       {failed !== null && <div className={styles.expandLoading}>{t('loadFailed', { msg: failed })}</div>}
       {data === null && failed === null && <div className={styles.expandLoading}>{t('loading')}</div>}
       {data !== null && data.items.length === 0 && <EmptyState title={t('beliefNone')} hint={t('emptyHint')} />}
-      {data?.items.map(row => (
+      {data?.items.map(row => {
+        // 未知状态回退通用 pill + 原文枚举（不抛错）：服务端比客户端新时会带来新枚举（U13）。
+        const beliefView = BELIEF_STATUS[row.status]
+        return (
         <section key={row.id} className={`${styles.panelCard} ${styles.beliefCard}`}>
           <p className={styles.beliefText}>{row.belief}</p>
           <div className={styles.beliefMeta}>
-            <span className={`${styles.pill} ${styles[BELIEF_STATUS[row.status].pill]}`}>{t(BELIEF_STATUS[row.status].key)}</span>
+            <span className={`${styles.pill} ${styles[beliefView?.pill ?? 'statusArchived']}`}>{beliefView === undefined ? row.status : t(beliefView.key)}</span>
             <span className={styles.beliefDots} aria-hidden="true">
               {Array.from({ length: 6 }, (_, i) => (
                 <i key={i} className={i < Math.min(row.proofCount, 6) ? styles.beliefDotOn : styles.beliefDot} />
@@ -1252,7 +1282,8 @@ function BeliefsView({ t, scope, project, reloadTick, toast }: {
             </div>
           )}
         </section>
-      ))}
+        )
+      })}
     </>
   )
 }
@@ -1311,6 +1342,7 @@ function usePalaceOverview(scope: 'user' | 'project' | 'shared', project: string
     health: HealthReport | null
     failed: string | null
   }>({ stats: null, byKind: {}, telemetry: null, health: null, failed: null })
+  // biome-ignore lint/correctness/useExhaustiveDependencies: project（仅 project 作用域）与 reloadTick 只作重载信号——选择器由 api() 渲染期注入，函数体不读它们
   useEffect(() => {
     let cancelled = false
     Promise.all([
@@ -1326,10 +1358,14 @@ function usePalaceOverview(scope: 'user' | 'project' | 'shared', project: string
         setState({ stats, byKind: stats?.byKind ?? {}, telemetry: tele, health, failed: null })
       })
       .catch((error: Error) => {
-        if (!cancelled) setState(current => ({ ...current, failed: error.message }))
+        // 清单解析中：保留加载态（数据留 null），选择器就绪后依赖变化会重取。
+        if (isProjectResolvingError(error) || cancelled) return
+        setState(current => ({ ...current, failed: error.message }))
       })
     return () => { cancelled = true }
-  }, [scope, project, reloadTick])
+    // project 只在 project 作用域下才是重载信号：user/shared 作用域的请求与选择器无关，
+    // 否则 follow 模式下 workspaces 一返回（选择器 null → 分库名）这批请求就白重发一遍。
+  }, [scope, scope === 'project' ? project : null, reloadTick])
   return state
 }
 
@@ -1387,7 +1423,6 @@ function useConsoleAttention(scope: 'user' | 'project' | 'shared', project: stri
   }>({
     jobs: null, jobsUnavailable: false, governanceTotal: null, failed: null,
   })
-  // biome-ignore lint/correctness/useExhaustiveDependencies: project 只作重载信号——实际选择器由 api() 在渲染期注入，scope=project 命中不同分库时需重新取数
   useEffect(() => {
     let cancelled = false
     void (async () => {
@@ -1396,6 +1431,8 @@ function useConsoleAttention(scope: 'user' | 'project' | 'shared', project: stri
         api<GovernanceSummaryView>(`governance?scope=${scope}&limit=50`),
       ])
       if (cancelled) return
+      // 清单解析中：governance 侧是 project 请求会被抑制——整体保持加载态，选择器就绪后重取。
+      if (governanceResult.status === 'rejected' && isProjectResolvingError(governanceResult.reason)) return
       const jobs = jobsResult.status === 'fulfilled' ? jobsResult.value : null
       const jobsUnavailable = jobsResult.status === 'rejected' && isMissingRoute(jobsResult.reason)
       const governanceTotal = governanceResult.status === 'fulfilled' ? governanceResult.value.total : null
@@ -1410,7 +1447,8 @@ function useConsoleAttention(scope: 'user' | 'project' | 'shared', project: stri
       })
     })()
     return () => { cancelled = true }
-  }, [scope, project, reloadTick])
+    // project 只在 project 作用域下才是重载信号（jobs 不分库；governance 仅 project 时随选择器变）。
+  }, [scope, scope === 'project' ? project : null, reloadTick])
   return state
 }
 
@@ -1467,6 +1505,15 @@ function TodayHero({ t, overview, dueCount, attention }: {
   const counts = telemetry.counts
   // 只有真实日序列才画 sparkline；0.13 起不再用合成曲线冒充趋势。
   const sparkWrites = (telemetry.dailyWrites ?? []).slice(-30).map(d => d.count)
+  // U5：取数窗口是 182 天，counts.writes 是整个窗口的量；标签写「7 天」就得用
+  // 日序列末 7 天求和。序列缺席（旧服务端）时退回全窗量并把标签改成真实窗口。
+  const daily = telemetry.dailyWrites ?? []
+  let writes7d: number | null = null
+  if (daily.length > 0) {
+    const lastDay = Math.max(...daily.map(d => d.dayMs))
+    const cutoff = lastDay - 6 * 86_400_000
+    writes7d = daily.filter(d => d.dayMs >= cutoff).reduce((sum, d) => sum + d.count, 0)
+  }
   const exposures = counts.searchExposures ?? 0
   const answered = counts.reviewAnswers
   const jobs = attention.jobs
@@ -1487,7 +1534,10 @@ function TodayHero({ t, overview, dueCount, attention }: {
         <div className={styles.heroMetrics}>
           <Metric label={t('kpiTotal')} value={stats?.total ?? 0}
             spark={sparkWrites} color="var(--room-episode)"
-            delta={t('heroDelta7d', { n: counts.writes })} deltaTone={counts.writes > 0 ? 'up' : 'flat'} />
+            delta={writes7d !== null
+              ? t('heroDelta7d', { n: writes7d })
+              : t('heroDeltaWindow', { n: counts.writes })}
+            deltaTone={counts.writes > 0 ? 'up' : 'flat'} />
           <Metric label={t('kpiActive')} value={stats?.active ?? 0}
             delta={t('heroDeltaForgotten', { n: stats?.forgotten ?? 0 })} deltaTone="flat" />
           <Metric label={t('kpiSignal')} value={`${String(Math.round((stats?.signalRatio ?? 0) * 100))}%`}
@@ -1556,58 +1606,6 @@ function TodayHero({ t, overview, dueCount, attention }: {
     </section>
   )
 }
-
-/** 历史回填 API 的估算结构（GET /api/engram/history-backfill）。 */
-
-/** 宿主已注册的 provider 与模型清单（GET /api/engram/models）。 */
-
-/** 历史回填任务状态（GET /api/engram/history-backfill/status）。 */
-
-/** 跳过原因（摄取管线的英文枚举）→ 词典键。 */
-
-/** 跳过原因的本地化标签（未知枚举回退原值）。 */
-
-/**
- * 历史回填：导入规则由用户选择（时间窗 / 轮数上限 / 三类会话过滤），
- * 先估算（零成本）再执行；运行中每 1.5 秒轮询进度，可暂停续做。
- */
-
-/** Модель в подсказках поля (из настроек провайдера). */
-
-/** Провайдер DSH с шаблоном адреса System One и моделями из своих настроек. */
-
-/** Jev panel view (response body of GET/POST /api/engram/jev-config). The provider and its key live in DSH; nothing secret is echoed here. */
-
-/**
- * Замер связи Jev: то, что печатает строка состояния под переключателем.
- *
- * Хранится у человека (localStorage), а не в процессе сервера: «когда проверяли и чем
- * кончилось» — это наблюдение панели, и после перезапуска DSH оно остаётся правдой,
- * пока не устареет по времени. Поэтому в записи лежат и параметры замера: строка
- * говорит, чем мерили, а не чем померили бы сейчас.
- */
-
-/** Разбор сохранённого замера: битое значение — «не проверялось», а не падение панели. */
-
-/** Хост из адреса: строка состояния печатает «куда проверяли», а не URL с путём. */
-
-/**
- * Jev verdict configuration: the panel only chooses which provider and model do the adjudicating,
- * plus the timeout. The provider list, the endpoint template and the API key all come from the host —
- * the key never reaches this panel and is never stored by the plugin, so there is exactly one place
- * in DSH where providers and tokens are configured. The endpoint field is pre-filled from the chosen
- * provider's template but stays editable, and the model field accepts any name (the "load models"
- * button asks the provider for its live list and offers it as suggestions).
- */
-
-/** 近期裁决观测行视图（GET /api/engram/jev-observations 的 items 元素）。 */
-
-/** verdict → 徽标文案键（动态模板字符串在 EngramKey union 下不可静态检查，改用映射表）。 */
-
-/**
- * 近期裁决观测：轮询 /api/engram/jev-observations（1.5s），展示判定结果 / Jev 是否给出答案 /
- * 耗时 / 回落原因，帮助排查「这条为什么被搁置」。数据只存进程内存，重启清空。
- */
 
 /** 导入预览条目与汇总（POST /api/engram/import dryRun=true 的响应形状）。 */
 interface ImportEntryView {
@@ -1701,165 +1699,13 @@ function ExportMenu({ t, scope, project, toast }: {
           <button type="button" role="menuitem" className={styles.exportItem} disabled={mirrorBusy}
             onClick={() => { void exportMirror() }}>
             <span className={styles.exportItemLabel}>{t('exportMirror')}</span>
-            <span className={styles.exportItemHint}>{mirrorBusy ? t('importImporting') : t('exportMirrorHint')}</span>
+            <span className={styles.exportItemHint}>{mirrorBusy ? t('exportWorking') : t('exportMirrorHint')}</span>
           </button>
         </div>
       )}
     </div>
   )
 }
-
-/**
- * Ответ ручек починки (`base-label`, `base-convert`).
- *
- * Обе возвращают сделанное и не сделанное списками: `written` — базы, которым записали
- * метку, `converted` — сколько строк пересчитали векторы, `failed` — что не вышло и
- * почему. Код ответа при этом 200, поэтому «сервер отказал» видно только здесь.
- */
-
-/** Одна база дворца в ответе `registry` (host 侧 BaseView). */
-
-/** GET /api/engram/registry 的返回（host 侧 RegistryView，字段名与响应一一对应）。 */
-
-/**
- * Языки дворца, которые можно выбрать: приходят с сервера (`GET registry`).
- *
- * Своего списка в клиенте нет намеренно. Раньше здесь лежала копия тройки
- * `zh|en|ru`, и язык, добавленный файлом `registry/languages.json`, появлялся на
- * сервере, но не в списке выбора — то есть «язык как данные» не доходил до человека.
- */
-
-/**
- * Код языка по форме: две-три латинские буквы, при желании с подтегами (`zh-Hans`).
- *
- * Повторяет проверку сервера (`i18n/language.ts`, `isLanguageCode`). Нужен здесь
- * для одного случая — четвёртый выбор передаёт локаль машины как есть (`fr`), и
- * отправлять на сервер строку, которую он заведомо отвергнет, незачем.
- */
-
-/**
- * Окно предохранителя до ответа сервера, секунды.
- *
- * Рабочее значение — настройка `palaceChangeWindowSec`: она приходит в снимке
- * обслуживания, и по ней же считает сервер. Это число нужно только для первой
- * отрисовки окна проверки, пока снимок не пришёл, — и совпадает с умолчанием настройки.
- */
-
-/**
- * Состояние базы → ключ文案: динамическая строка под union `EngramKey` статически
- * не проверяется, поэтому таблица, а не шаблон. Состояния приходят с сервера теми
- * же именами, что в `registry/base-state.ts`.
- */
-
-/**
- * Обслуживание: чем считается содержимое дворца и откуда взялись слова.
- *
- * Карточка намеренно только смотрит: выбор модели и правка словарей — отдельные
- * операции со своими последствиями (пересборка векторов), и решать их должна
- * явная форма, а не эта. Здесь видно состояние: какая модель выбрана, по какому
- * правилу, что лежит в каталоге и какие файлы словарей прочитаны.
- *
- * Тексты берутся из вшитых словарей панели (locales/*.ts): в них уже есть все
- * ключи обслуживания, и они переключаются вместе с языком панели.
- */
-/**
- * Название языка для списка: из реестра, а если языка там нет — из справочника браузера.
- *
- * `Intl.DisplayNames` — стандартная часть браузера, а не данные плагина. Свой список
- * названий на полсотни языков пришлось бы заводить и переводить руками на каждый язык,
- * тогда как браузер уже знает, как называется `de` по-русски и по-китайски.
- *
- * Справочник создаётся один раз на язык панели и запоминается: это не бесплатная операция,
- * а вызывается она на каждый рендер строки словарей.
- */
-
-/**
- * Блок «Язык дворца и базы»: состояние памяти (язык, модель, каждая база) и действия
- * над ним — сменить язык, починить векторы.
- *
- * Отдельная карточка, а не половина одной общей: таблицы моделей и баз живут в широкой
- * колонке, словари — в узкой. Снимок обслуживания приходит сверху, общий.
- */
-
-/**
- * Блок «Язык Плагина»: язык самой панели, её словари и заведение нового.
- */
-
-/**
- * Вкладка «Обслуживание»: четыре инструмента на двух колонках — как на главной.
- *
- * Слева (широкая колонка) то, чему нужна ширина: язык дворца с таблицами моделей и баз
- * и догрузка истории. Справа (узкая, липкая) то, что помещается: словари панели и裁决.
- * Снимок обслуживания один на обе карточки — читать его дважды незачем.
- */
-
-/** Наборы словаря: имена те же, что на сервере (см. src/i18n/dictionary-terms.ts). */
-
-/**
- * Поле выбора языка со своим списком.
- *
- * Родной `<datalist>` здесь не годится по двум причинам, обе видны на невысоком окне:
- * список рисует сам браузер отдельным окном поверх приложения — у него нет своей
- * прокрутки, и его обрезает край окна DSH. Свой список рисуется в слое поверх страницы
- * (`position: fixed` + портал в `body`): он не подчиняется прокрутке панели, сам
- * ограничивает высоту по свободному месту и встаёт над полем, если снизу места нет.
- *
- * Поиск — тот же, что был у `datalist`: набранный текст отсеивает строки по подписи и
- * по коду языка, а пустое поле показывает весь список.
- */
-
-/** Строка таблицы правки (ответ GET /api/engram/dictionary). */
-
-/**
- * Сверка программы с файлом (считает сервер при каждом открытии словаря).
- *
- * `program` и `file` — две независимые величины: ключи в коде и строки в файле.
- * Совпадение чисел ничего не доказывает, поэтому рядом стоят находки — ключ без
- * перевода и строка без ключа.
- */
-
-/** Набор словаря, каким его видит таблица: термины, слои файлов, претензии разбора и сверка. */
-
-/**
- * Счётчик одного набора в блоке «Язык Плагина»: набор, ключ его названия и то, что
- * прочитано с диска. Отдельный вид, потому что название берётся из словаря панели, а
- * не приходит с сервера: сервер знает имена наборов, а не их подписи.
- */
-
-/**
- * Сколько строк набора заполнено: правая клетка непустая.
- *
- * Пустая клетка — не «пустой перевод», а «правки нет»: тогда показывается текст
- * поставки или вшитый набор. Поэтому «заполнено» — это ровно те строки, у которых
- * перевод есть, и сравнивать их надо с числом терминов набора.
- */
-
-/**
- * Ответ POST dictionary: куда легли правки и как набор выглядит после записи.
- * Представление приходит тем же ответом — таблица обязана показывать записанное.
- */
-
-/** Ответ POST dictionary-fill: переводы партии и маршрут, который отвечал. */
-
-/**
- * Строка таблицы правки: английский термин слева, клетка перевода справа.
- *
- * memo — не украшение: терминов больше четырёхсот, и без него правка одной клетки
- * перерисовывала бы весь список. Сравниваются только значение и признак правки.
- */
-
-/**
- * Экран правки словаря: перекрывает окно плагина целиком (см. .overlayHost/.dictScreen в CSS).
- *
- * Слева — английская строка ровно как она стоит в коде: это ключ словаря, поэтому
- * её показывают, а не правят. Справа — перевод, который видит выбранный язык;
- * клетки правятся здесь же, а уходят в пользовательский слой файла только по «Сохранить».
- *
- * Заполнение ИИ пишет в тот же черновик, что и человек, и партиями: файл меняет только
- * «Сохранить», поэтому работа модели ничего не портит молча и её можно отменить. Партии
- * (а не один запрос на весь словарь) — потому что партия это единица прогресса и то,
- * что можно прервать; повторное нажатие на кнопку останавливает заполнение.
- */
 
 /** 导入按钮：与导出同款的独立下拉（置于导出前），两项显式格式入口。
  *  JSON 走 engram_export format=json 的无损回路；Markdown 走服务端回解析（有损，补缺省字段）。
@@ -2107,28 +1953,31 @@ function replayHashShort(hash: string): string {
  * 上下文回放工作面（0.12.0）：列表只取 head，正文按 id 按需读取。
  * 事实源是 `injection_snapshots.packet`；这里不做“相似重建”，避免回放 UI 与模型所见分叉。
  */
-function ContextReplayView({ t, scope, reloadTick }: {
+function ContextReplayView({ t, scope, project, reloadTick }: {
   readonly t: T
   readonly scope: 'user' | 'project' | 'shared'
+  /** 项目宫殿选择器（仅作重载依赖；注入在 api() 里做）。 */
+  readonly project: string | null
   readonly reloadTick: number
 }): React.ReactElement {
   const [session, setSession] = useState('')
   const [selected, setSelected] = useState<string | null>(null)
   const [detail, setDetail] = useState<InjectionSnapshotView | null>(null)
   const [detailFailed, setDetailFailed] = useState<string | null>(null)
-  const query = session.trim()
+  // 输入防抖（U10）：打字期间不发请求，250ms 静默后才取数；输入框仍由原文驱动。
+  const debouncedSession = useDebouncedValue(session, 250)
+  const query = debouncedSession.trim()
   const listPath = query === ''
     ? `injections?scope=${scope}&limit=50&tick=${String(reloadTick)}`
     : `injections?scope=${scope}&sessionId=${encodeURIComponent(query)}&limit=50&tick=${String(reloadTick)}`
-  const { data, failed } = useApi<{ items: readonly InjectionSnapshotHeadView[] }>(listPath)
+  const { data, failed } = useApi<{ items: readonly InjectionSnapshotHeadView[]; total?: number }>(listPath, [project])
   const items = data?.items ?? []
 
   useEffect(() => {
-    if (selected === null) {
-      setDetail(null)
-      setDetailFailed(null)
-      return
-    }
+    // 换卡先清旧包：上一次的 packet 不能顶着新开的卡显示（U11）。
+    setDetail(null)
+    setDetailFailed(null)
+    if (selected === null) return
     let cancelled = false
     api<InjectionSnapshotView>(`injection?scope=${scope}&id=${encodeURIComponent(selected)}`)
       .then((packetDetail) => { if (!cancelled) { setDetail(packetDetail); setDetailFailed(null) } })
@@ -2146,11 +1995,15 @@ function ContextReplayView({ t, scope, reloadTick }: {
           <input className={`${styles.input} ${styles.search}`} placeholder={t('replayFilterPlaceholder')}
             value={session} onChange={(event) => { setSession(event.target.value); setSelected(null) }} />
         </label>
-        <span className={styles.toolbarCount}>{t('replayCount', { n: items.length })}</span>
+        <span className={styles.toolbarCount}>{data?.total !== undefined && data.total > items.length
+          ? t('listShowingTotal', { shown: items.length, total: data.total })
+          : t('replayCount', { n: items.length })}</span>
       </div>
 
       {failed !== null && <div className={styles.empty}>{t('replayFailed')}</div>}
-      {failed === null && items.length === 0 && <EmptyState title={t('replayEmpty')} />}
+      {/* 加载与空态分开：清单没回来不画「还没有注入快照」（U2）。 */}
+      {failed === null && data === null && <div className={styles.expandLoading}>{t('loading')}</div>}
+      {failed === null && data !== null && items.length === 0 && <EmptyState title={t('replayEmpty')} />}
 
       <div className={styles.replayList}>
         {items.map(item => {
@@ -2280,19 +2133,26 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
   /** 清单重取依赖：归属工作区 id 优先；跟随匹配不出工作区时退分库名——目标一变清单就重拉。 */
   const workspaceId = ownerWorkspace?.workspaceId ?? followedProject?.dbName ?? ''
 
+  /** 清单是否已解析过（成功或失败都算）：follow 模式在解析完成前抑制 project 请求（U4）。 */
+  const [workspacesResolved, setWorkspacesResolved] = useState(false)
   /** 拉取 host 项目宫殿清单（挂载 / 跟随目标切换 / 固定值变化 / 手动重访）：失败静默，只影响标签与下拉。 */
   useEffect(() => {
     let cancelled = false
     api<EngramWorkspacesView>('workspaces')
       .then((data) => { if (!cancelled) setWorkspaceList(data) })
       .catch(() => { /* 清单失败保持上一次：选择器仍可工作（跟随按记忆/最近会话兜底） */ })
+      .finally(() => { if (!cancelled) setWorkspacesResolved(true) })
     return () => { cancelled = true }
   }, [workspaceId, projectMode, reloadTick])
 
   /** 实际选择器：follow + 解析出目标 → 该分库；follow + 全部落空 → null（不注入 = 进程默认库）。 */
   const projectSelector = projectMode === 'follow' ? followedProject?.dbName ?? null : projectMode
+  // follow + project + 清单未解析：抑制 project 请求（见 setProjectResolving），
+  // 否则首批请求静默落进程默认库，跟着选择器就绪再重发一遍（实机实测 10→9 双发）。
+  const followResolving = scope === 'project' && projectMode === 'follow' && !workspacesResolved
   // 渲染期挂到 api() 的注入点：父先渲染，保证子组件 effect 的首批请求已带上选择器。
   setActiveProjectSelector(projectSelector)
+  setProjectResolving(followResolving)
   /** 固定的 dbName 不在 host 清单里（工作区被删除 / 只从会话 cwd 见过）：下拉补一项避免选中态丢失。 */
   const pinnedMissing = projectMode !== 'follow'
     && !(workspaceList?.items ?? []).some(item => item.dbName === projectMode)
@@ -2316,7 +2176,8 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
       setExpanded(null)
       reload()
     })
-    return () => { setProjectHealHandler(null) }
+    // 卸载时解除抑制：模块级标志跨挂载存活，面板在清单解析完成前被卸载会把它留在 true。
+    return () => { setProjectHealHandler(null); setProjectResolving(false) }
   }, [projectMode, reload, setProjectMode])
   useEffect(() => {
     if (projectMode === 'follow') healingRef.current = false
@@ -2329,8 +2190,12 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
         setDueCount(data.items.length)
         setDueIds(new Set(data.items.map(item => item.id)))
       })
-      .catch(() => { setDueCount(0); setDueIds(new Set()) })
-  }, [scope, projectSelector])
+      .catch((dueError: unknown) => {
+        // 清单解析中：保持现状，选择器就绪后随依赖重取，不算「没有到期」。
+        if (isProjectResolvingError(dueError)) return
+        setDueCount(0); setDueIds(new Set())
+      })
+  }, [scope, scope === 'project' ? projectSelector : null])
   useEffect(() => { refreshDue() }, [refreshDue])
 
   /** 角标点击：切到记忆工作面的条目列表并启用「今日到期」筛选（复习调度的消费者是 agent，面板只做观测）。 */
@@ -2541,6 +2406,7 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
               style={{ left: `${String(segIndicator.left)}px`, width: `${String(segIndicator.width)}px`, opacity: segIndicator.opacity }} />
             {(['user', 'shared', 'project'] as const).map(option => (
               <button key={option} type="button" ref={node => { segRefs.current.set(option, node) }}
+                aria-pressed={scope === option}
                 className={scope === option ? `${styles.segItem} ${styles.on}` : styles.segItem}
                 onClick={() => { setScope(option); setExpanded(null) }}>
                 <Icon name={option === 'user' ? 'user' : option === 'project' ? 'project' : 'shared'} className={styles.scopeIcon} />
@@ -2662,7 +2528,7 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
                   <h4 className={styles.sectionTitle}>{t('refurbTitle')}</h4>
                 </div>
                 <div className={styles.panelCard}>
-                  <RefurbCard key={`${scope}-${projectSelector ?? ''}-${reloadTick}`} t={t} scope={scope} project={projectSelector} onSelect={openReview} onAfterAction={reload} toast={toast} lang={lang} />
+                  <RefurbCard key={`${scope}-${reloadTick}`} t={t} scope={scope} project={projectSelector} onSelect={openReview} onAfterAction={reload} toast={toast} lang={lang} />
                 </div>
               </section>
             </div>
@@ -2737,12 +2603,12 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
       {activeWorkface === 'governance' && governanceTab === 'conflicts' && (
         <div className={styles.tabPanel}>
           <section className={styles.section}>
-            <GovernanceView t={t} scope={scope} reloadTick={reloadTick} onChanged={reload} />
+            <GovernanceView t={t} scope={scope} project={projectSelector} reloadTick={reloadTick} onChanged={reload} />
           </section>
         </div>
       )}
 
-      {activeWorkface === 'replay' && <ContextReplayView t={t} scope={scope} reloadTick={reloadTick} />}
+      {activeWorkface === 'replay' && <ContextReplayView t={t} scope={scope} project={projectSelector} reloadTick={reloadTick} />}
 
       {activeWorkface === 'memory' && memoryTab === 'timeline' && (
         <div className={styles.tabPanel}>

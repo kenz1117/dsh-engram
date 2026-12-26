@@ -11,6 +11,17 @@ import type { EngramStore } from '../store/interface.ts'
 /** 聚合窗口（默认 7 天，可由路由 query 覆盖）。 */
 const DEFAULT_WINDOW_DAYS = 7
 
+/**
+ * 「库文件尚不存在」哨兵：openStore 侧抛出（GET 路由不建库），聚合安静跳过该库。
+ * 其余失败不再吞掉——快照带 errors，把真故障与「没数据」区分开。
+ */
+export class StoreAbsentError extends Error {
+  constructor(scope: string) {
+    super(`store file absent: ${scope}`)
+    this.name = 'StoreAbsentError'
+  }
+}
+
 /** 聚合指标视图。 */
 export interface TelemetrySnapshot {
   readonly windowDays: number
@@ -48,6 +59,8 @@ export interface TelemetrySnapshot {
    * 取不到时不返回（undefined），UI 端走降级（不画 / 画灰格子）。
    */
   readonly dailyWrites?: ReadonlyArray<{ readonly dayMs: number; readonly count: number }>
+  /** 逐库聚合失败记录（库文件不存在不算失败，走 StoreAbsentError 静默跳过）。可选字段：旧客户端按缺省兜底。 */
+  readonly errors?: ReadonlyArray<{ readonly scope: 'user' | 'project' | 'shared'; readonly message: string }>
   /**
    * 嵌入调用计数（issue #60 失败可见性）：进程级「本次运行」计数，与 op_log
    * 窗口聚合不同源——重启即清零。可选字段：客户端要容忍旧服务端不下发
@@ -109,6 +122,8 @@ export async function aggregateTelemetry(
   const scopeViews: ScopeView[] = []
   // 每日写入聚合：跨库合并 Map 累加（同一日 0 点对齐）
   const dailyTotals = new Map<number, number>()
+  // errors 局部可变（push），返回时满足 TelemetrySnapshot['errors'] 的 readonly 形状。
+  const errors: { scope: 'user' | 'project' | 'shared'; message: string }[] = []
   for (const scope of scopes) {
     try {
       const store = await openStore(scope)
@@ -134,8 +149,11 @@ export async function aggregateTelemetry(
       countsAgg.reviewAnswers += counts['review-answer'] ?? 0
       scopeViews.push({ scope, active: stats.active, total: stats.total, signalRatio: stats.signalRatio })
       for (const [day, n] of daily) dailyTotals.set(day, (dailyTotals.get(day) ?? 0) + n)
-    } catch {
-      // shared 库可能尚未创建，跳过；不影响其他 scope。
+    } catch (error) {
+      // 库文件尚未创建（openStore 侧哨兵，GET 不建库）：安静跳过，不影响其他 scope。
+      // 其余失败必须留痕——吞成「速览全 0」会把真故障伪装成没数据。
+      if (error instanceof StoreAbsentError) continue
+      errors.push({ scope, message: error instanceof Error ? error.message : String(error) })
     }
   }
   // 按 dayMs 升序排成数组（v0.8.1+ 热力日历直接用）
@@ -149,6 +167,7 @@ export async function aggregateTelemetry(
     counts: countsAgg,
     scopes: scopeViews,
     dailyWrites,
+    ...(errors.length === 0 ? {} : { errors }),
     // 嵌入计数是进程级的，不随 scopeFilter 分库：任何一次聚合都带上同一份。
     embeds: embedderStatsSnapshot(),
   }

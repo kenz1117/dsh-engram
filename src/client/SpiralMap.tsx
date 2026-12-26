@@ -18,6 +18,7 @@ import { useMemo } from 'react'
 import type { ReactElement } from 'react'
 import { KIND_COLOR } from './CorridorMap.tsx'
 import type { EngramKey } from './locales/index.ts'
+import { kindLabel } from './ui/panel-kit.tsx'
 import styles from './spiral.module.css'
 
 /** 时间线端点返回的单条记忆（与 /api/engram/timeline 的 records 字段对齐）。
@@ -135,10 +136,11 @@ export function SpiralMap({ t, records, windowMs }: SpiralMapProps): ReactElemen
       <aside className={styles.side}>
         <h4 className={styles.sideTitle}>{t('spiralSideTitle')}</h4>
         <div className={styles.legend}>
+          {/* 0.13.24 (U12)：图例用词典标签，不再裸显 kind 枚举值。 */}
           {Object.entries(KIND_COLOR).map(([kind, color]) => (
             <div key={kind} className={styles.legendItem}>
               <span className={styles.legendDot} style={{ background: color }} />
-              <span>{kind}</span>
+              <span>{kindLabel(t, kind)}</span>
             </div>
           ))}
         </div>
@@ -157,7 +159,8 @@ export function SpiralMap({ t, records, windowMs }: SpiralMapProps): ReactElemen
           </div>
           <div className={styles.stat}>
             <div className={styles.statLabel}>{t('spiralStatRadius')}</div>
-            <div className={`${styles.statValue} ${styles.statFaint}`}>log(1 + 天数差)</div>
+            {/* 0.13.24 (U12)：公式也走词典，中文界面之外不再夹汉字。 */}
+            <div className={`${styles.statValue} ${styles.statFaint}`}>{t('spiralRadiusLegend')}</div>
           </div>
           <div className={styles.stat}>
             <div className={styles.statLabel}>{t('spiralStatCount')}</div>

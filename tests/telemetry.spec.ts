@@ -2,7 +2,7 @@ import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { aggregateTelemetry } from '../src/telemetry/aggregate.ts'
+import { aggregateTelemetry, StoreAbsentError } from '../src/telemetry/aggregate.ts'
 import { openEngramStore } from '../src/store/sqlite.ts'
 import type { EngramStore } from '../src/store/interface.ts'
 
@@ -89,5 +89,20 @@ describe('本地遥测 aggregateTelemetry', () => {
     // 失败不是活动：热力日历（writeOps 列表）不得把失败行算进去。
     const dailyTotal = (snapshot.dailyWrites ?? []).reduce((sum, day) => sum + day.count, 0)
     expect(dailyTotal).toBe(0)
+  })
+
+  it('库文件不存在（StoreAbsentError 哨兵）安静跳过；其余失败记录进 errors', async () => {
+    // shared 库尚未创建：openStore 抛哨兵 → 跳过，无 errors（GET 路由不建库的配套契约）。
+    const absent = await aggregateTelemetry(async scope => {
+      if (scope === 'shared') throw new StoreAbsentError(scope)
+      return user
+    }, 7)
+    expect(absent.errors).toBeUndefined()
+    // 真故障：必须留痕，不能吞成「速览全 0」。
+    const failed = await aggregateTelemetry(async scope => {
+      if (scope === 'shared') throw new Error('disk on fire')
+      return user
+    }, 7)
+    expect(failed.errors).toEqual([{ scope: 'shared', message: 'disk on fire' }])
   })
 })

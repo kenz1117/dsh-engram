@@ -31,8 +31,9 @@ import type {
 import type { EngramStore, RoomState, VectorTarget } from './interface.ts'
 
 /** 当前 schema 版本；结构性变更必须 +1。可空列与伴随表走增量迁移（见 openEngramStore 的迁移段）。
- *  v12→v13 是纯数据迁移（历史房名归一化），但同样借版本号作为「只跑一次」的开关。 */
-const SCHEMA_VERSION = 15
+ *  v12→v13 是纯数据迁移（历史房名归一化），但同样借版本号作为「只跑一次」的开关。
+ *  导出给面板链路（registry 的 schemaCurrent / base-upgrade 响应）作「插件当前版本」的单一事实源。 */
+export const SCHEMA_VERSION = 15
 /** 增量迁移表：key 为起始版本，value 为升到下一版本的 SQL（可多语句）。
  *  v2 → v3：nodes 补可空列 outcome（使用效果回报）。
  *  v3 → v4：新增 nodes_revisions 修订表（update 归档旧条目时的内容快照）。
@@ -605,6 +606,13 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
     db.exec(`CREATE INDEX IF NOT EXISTS op_log_op_detail ON op_log (op, detail);
       CREATE INDEX IF NOT EXISTS op_log_target ON op_log (target_id);
       CREATE INDEX IF NOT EXISTS op_log_at ON op_log (at);`)
+    // 向量矩阵代数的种子：旧库没有该键，从 0 起步——开库后缓存本就是空的，安全。
+    // 不占 schema 版本（meta 键补种是幂等数据操作，非结构迁移）。
+    db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('vector_gen', '0')").run()
+    // 遗留自环边清理（0.13.23 前 callers 不跳过 from === to，真实库里存在 contradicts
+    // 自环，治理界面把一条记忆与自己判成矛盾）。开库即清一次：干净库上是 no-op，幂等；
+    // 只清 contradicts，其他边型的自环不属于本修复范围。
+    db.prepare('DELETE FROM edges WHERE type = \'contradicts\' AND from_id = to_id').run()
     storedDim = computeStoredDim()
   } catch (error) {
     // 审计 N3：打开/迁移中途失败的句柄必须就地关掉——否则进程握着写锁直到退出，
@@ -707,7 +715,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
     FROM edges e
     JOIN nodes first ON first.id = e.from_id AND first.status = 'active'
     JOIN nodes second ON second.id = e.to_id AND second.status = 'active'
-    WHERE e.type = 'contradicts'
+    WHERE e.type = 'contradicts' AND e.from_id <> e.to_id
     ORDER BY e.created_at DESC LIMIT ?`)
   const sqlContradictionPair = db.prepare(`SELECT from_id, to_id, created_at FROM edges
     WHERE type = 'contradicts'
@@ -803,6 +811,8 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
     compaction_count, LENGTH(CAST(packet AS BLOB)) AS packet_bytes, created_at FROM injection_snapshots`
   const sqlInjectionList = db.prepare(`${sqlInjectionHead} ORDER BY created_at DESC, id DESC LIMIT ?`)
   const sqlInjectionListSession = db.prepare(`${sqlInjectionHead} WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`)
+  const sqlInjectionCount = db.prepare('SELECT COUNT(*) AS n FROM injection_snapshots')
+  const sqlInjectionCountSession = db.prepare('SELECT COUNT(*) AS n FROM injection_snapshots WHERE session_id = ?')
   const sqlInjectionGet = db.prepare(`SELECT id, session_id, packet_hash, packet, memory_ids_json, has_curated,
     compaction_count, LENGTH(CAST(packet AS BLOB)) AS packet_bytes, created_at FROM injection_snapshots WHERE id = ?`)
   const sqlInjectionPrune = db.prepare('DELETE FROM injection_snapshots WHERE created_at < ?')
@@ -917,17 +927,22 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
    * 15MB 垃圾、380 万次乘加，scope=all 一次检索最多十二连扫。打包成单个 Float32Array
    * 后用紧凑点积循环一次算完：一次分配、零逐行对象、无函数调用开销。
    *
-   * 失效：gen 取 op_log 的 MAX(seq)（PK 上 O(1)）。所有会改变候选集的写路径都写 op_log
-   * （insertRecord/update/forget/forgetWithTombstone/restore/import/decay/reinforce），
-   * 例外只有 attachEmbeddings / rewriteVectors / purge 三个——它们各自显式
-   * bumpVectorMatrix()。新增会改 nodes.embedding 或 status 的写路径时必须补失效，
-   * 否则检索对着旧矩阵打分——这条约定与「加列走 MIGRATIONS」同级，忘不得。
+   * 失效：gen 取 meta.vector_gen（写侧自增，见 sqlVectorGenBump）。所有会改变候选集的
+   * 写路径都必须显式 bumpVectorMatrix()：op_log 写侧路径（insertRecord/update/forget/
+   * forgetWithTombstone/restore/import/decay/reinforce）与排桩（assignSlot/backfillSlots，
+   * 房间过滤随 slot_room 走）各自调用；例外只有 attachEmbeddings / rewriteVectors /
+   * purge 三个——它们原本就显式调用。新增会改 nodes.embedding / status / slot_room 的
+   * 写路径时必须补失效，否则检索对着旧矩阵打分——这条约定与「加列走 MIGRATIONS」同级，忘不得。
    *
    * 上限：超过 VECTOR_MATRIX_MAX_ROWS 不缓存（常数内存上界），调用方回落逐行流式扫描
    * ——那个量级该上 sqlite-vec，而不是把 150MB 钉在进程里。
    */
   const VECTOR_MATRIX_MAX_ROWS = 50_000
-  const sqlMatrixGen = db.prepare('SELECT COALESCE(MAX(seq), 0) AS g FROM op_log')
+  // 代数只由写侧推动（meta.vector_gen，PK 单行读，与旧 MAX(seq) 同量级）：读侧审计行
+  // （search-exposure 等）不再推动——否则每次检索都让下一次检索重打包一次矩阵，
+  // engram_search 一次工具调用最多 3 查询 × 3 scope 连环重建。键在开库时补种（见迁移段后）。
+  const sqlVectorGen = db.prepare("SELECT value FROM meta WHERE key = 'vector_gen'")
+  const sqlVectorGenBump = db.prepare("UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'vector_gen'")
   // 行数用 COUNT 先探（索引范围扫、零物化）：超限直接判 overflow，不把 6 万行 ×
   // 1.5KB 的 BLOB 拖进内存再扔掉——那会让回落路径比旧实现还多一次全池物化。
   const sqlMatrixCount = db.prepare(`SELECT COUNT(*) AS n FROM nodes WHERE status = 'active' AND embedding IS NOT NULL AND LENGTH(embedding) % ${Float32Array.BYTES_PER_ELEMENT} = 0`)
@@ -946,10 +961,18 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
   let vecMatrix: VectorMatrix | undefined
   /** overflow 判定按 gen 缓存：超限库里每次查询都 COUNT 一次（O(索引)），不再物化全池。 */
   let vecOverflowGen = -1
+  /** 实际打包次数（测试观测点 __vectorMatrixPacks 读取；非功能计数）。 */
+  let vectorMatrixPacks = 0
   const roomTable = new Map<string, number>()
-  const bumpVectorMatrix = (): void => { vecMatrix = undefined; vecOverflowGen = -1 }
+  const bumpVectorMatrix = (): void => {
+    // 写侧代数自增 + 缓存作废。自增落 meta：共用 dbDir 的其他进程也能看到代数推进。
+    sqlVectorGenBump.run()
+    vecMatrix = undefined
+    vecOverflowGen = -1
+  }
   const vectorMatrix = (): VectorMatrix | 'overflow' | undefined => {
-    const gen = Number((sqlMatrixGen.get() as unknown as { g: number }).g)
+    const genRow = sqlVectorGen.get() as unknown as { value: string } | undefined
+    const gen = genRow === undefined ? 0 : Number(genRow.value)
     if (vecMatrix !== undefined && vecMatrix.gen === gen) return vecMatrix
     if (vecOverflowGen === gen) return 'overflow'
     const count = Number((sqlMatrixCount.get() as unknown as { n: number }).n)
@@ -994,6 +1017,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       }
     }
     vecMatrix = { gen, dim, ids: rows.map(row => row.id), packed, scopeIdx, roomIdx }
+    vectorMatrixPacks += 1
     return vecMatrix
   }
   /** 归一化副本（零向量原样返回）。查询侧每次调用做一次，行侧在打包时已归一。 */
@@ -1035,6 +1059,8 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
     sourceSessionId: string | null, embedding: Float32Array | Uint8Array | null,
     imagery: ImageryLabel | undefined, op: string,
   ): void => {
+    // 写入即失效向量矩阵（write/update/supersedeMany 经此处统一覆盖）。
+    bumpVectorMatrix()
     // 维度不符的向量连落库的机会都不给：截断比较会把两条本不可比的记录当成相似。
     if (embedding !== null) guardDimension(embedding)
     // Float32Array 不是合法 BLOB 参数，落库前转字节视图；Uint8Array 直传。
@@ -1147,7 +1173,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       return { record, content, classification: 'new' as const }
     })
 
-  return {
+  const store: EngramStore = {
     async write(input: WriteInput) {
       const content = input.content.trim()
       if (content === '') throw new EngramError('EMPTY_CONTENT', message('store.contentEmpty'))
@@ -1453,6 +1479,13 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       return (rows as unknown as InjectionSnapshotRow[]).map(rowToInjectionHead)
     },
 
+    async countInjections(filter: InjectionSnapshotFilter): Promise<number> {
+      const row = filter.sessionId === undefined
+        ? sqlInjectionCount.get()
+        : sqlInjectionCountSession.get(filter.sessionId)
+      return Number((row as { n: unknown }).n)
+    },
+
     async getInjection(id: string): Promise<InjectionSnapshot | undefined> {
       const row = sqlInjectionGet.get(id) as unknown as InjectionSnapshotDetailRow | undefined
       return row === undefined ? undefined : { ...rowToInjectionHead(row), packet: row.packet }
@@ -1502,6 +1535,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
     async forget(id: MemoryId) {
       const row = getRow(id)
       if (row === undefined) throw new EngramError('NOT_FOUND', message('store.entryNotFound', { id }))
+      bumpVectorMatrix()
       sqlSetStatus.run('forgotten', Date.now(), id)
       sqlLog.run(Date.now(), 'forget', id, null)
       // 归档传播：证据死亡的信念扣源/降级（#48）。
@@ -1512,6 +1546,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
     async forgetWithTombstone(id: MemoryId, tombstone: ForgettingTombstone) {
       const row = getRow(id)
       if (row === undefined) throw new EngramError('NOT_FOUND', message('store.entryNotFound', { id }))
+      bumpVectorMatrix()
       const at = Date.now()
       // 墓志铭三问脱敏清洗（避免闭馆时把会话密钥一并封进 op_log）。
       const cleaned = {
@@ -1602,6 +1637,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
     },
 
     async assignSlot(id: MemoryId, slot: Slot) {
+      bumpVectorMatrix()
       sqlSetSlot.run(slot.room, slot.index, id)
       sqlLog.run(Date.now(), 'slot-assign', id, JSON.stringify(slot))
     },
@@ -1628,6 +1664,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
         }
         sqlLog.run(now, 'slot-backfill', 'BATCH', JSON.stringify({ assigned: rows.length }))
       })
+      bumpVectorMatrix()
       return rows.length
     },
 
@@ -1704,6 +1741,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
     async restore(id: MemoryId) {
       const row = getRow(id)
       if (row === undefined) throw new EngramError('NOT_FOUND', message('store.entryNotFound', { id }))
+      bumpVectorMatrix()
       const at = Date.now()
       withTransaction(() => {
         const memoryId = row.memory_id ?? row.id
@@ -1909,6 +1947,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
           entitiesMerged++
         }
         if (eligible.length > 0 || (data.edges ?? []).length > 0) {
+          bumpVectorMatrix()
           sqlLog.run(at, 'import', 'BATCH', JSON.stringify({
             imported: eligible.length, edges: edgesLinked, dangling: edgesDangling, exportedAt: data.exportedAt,
           }))
@@ -1992,6 +2031,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       const result = sqlDecay.run(options.importanceBelow, cutoff)
       const changed = Number(result.changes)
       if (changed > 0) {
+        bumpVectorMatrix()
         sqlLog.run(Date.now(), 'decay', 'BATCH', JSON.stringify({ archived: changed }))
         // 归档传播：证据死亡的信念扣源/降级（#48）。
         detachArchivedEvidence(victims)
@@ -2053,6 +2093,15 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
         | undefined
       if (forward === undefined) throw new EngramError('NOT_FOUND', message('store.entryNotFound', { id: input.firstId }))
       const at = Date.now()
+      // 遗留自环（开库清理前登记的旧引用）：两侧是同一条记忆，「输家」无处可寻——
+      // 两个动作都只删边，不遗忘任何节点，dismiss 也不给它造 related 自环。
+      if (forward.from_id === forward.to_id) {
+        sqlEdgeDelete.run(forward.from_id, forward.to_id, 'contradicts')
+        sqlLog.run(at, 'governance', 'AUX', JSON.stringify({
+          action: input.action, selfLoop: true, from: forward.from_id, to: forward.to_id,
+        }))
+        return input.action === 'dismiss' ? { dismissed: true } : { dismissed: false }
+      }
       if (input.action === 'dismiss') {
         withTransaction(() => {
           // 改判保留方向语义（from 是当初的“新声明”），只替换边类型，不凭空造第三条记忆。
@@ -2072,6 +2121,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
         throw new EngramError('NOT_FOUND', message('store.entryNotFound', { id: input.loserId ?? input.firstId }))
       }
       // 不走 this.forget：对象字面量自引用在接口推断下不稳定；直接复用同一软删/证据死亡语义。
+      bumpVectorMatrix()
       sqlSetStatus.run('forgotten', at, loser.id)
       sqlLog.run(at, 'forget', loser.id, null)
       detachArchivedEvidence([loser.id])
@@ -2079,6 +2129,8 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
     },
 
     async linkEdge(from: MemoryId, to: MemoryId, type: EngramEdgeType) {
+      // 一条记忆不能与自身构成任何关系：自环边只会让治理界面把记忆与自己判成矛盾。
+      if (from === to) return
       sqlEdgeUpsert.run(from, to, type, Date.now())
     },
 
@@ -2113,6 +2165,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       if (sqlGet.get(id) === undefined) return undefined
       // 真实反馈路径：复述并入才强化（accessCount+1 / confidence+0.05 / 刷新最近访问）。
       // 与 search 的曝光行互不相干——曝光永不调用本语句。
+      bumpVectorMatrix()
       sqlReinforce.run(Date.now(), id)
       sqlLog.run(Date.now(), 'write-merge', id, note)
       return rowToRecord(sqlGet.get(id) as unknown as NodeRow)
@@ -2487,4 +2540,11 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       db.close()
     },
   }
+  // 测试观测点（非枚举：不进 JSON/日志/浅拷贝）：向量矩阵实际打包次数。断言
+  // 「两次检索只打包一次」这类缓存行为用——生产代码不得读取。
+  Object.defineProperty(store, '__vectorMatrixPacks', {
+    get: () => vectorMatrixPacks,
+    enumerable: false,
+  })
+  return store
 }

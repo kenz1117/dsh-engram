@@ -7,7 +7,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import styles from '../../panel.module.css'
 import spiralStyles from '../../spiral.module.css'
-import { api } from '../../rpc.ts'
+import { api, isProjectResolvingError } from '../../rpc.ts'
 import { usePersistedState } from '../../UiStorage.ts'
 import { CorridorMap, EDGE_STYLE, FloorplanMap, KIND_COLOR } from '../../CorridorMap.tsx'
 import { SpiralMap, type SpiralRecord } from '../../SpiralMap.tsx'
@@ -55,8 +55,13 @@ export function CorridorPanel({ t, scope, project, onSelect, onOpenRoom }: {
   useEffect(() => {
     let cancelled = false
     api<CorridorGraph>(`corridor?status=active,archived&scope=${scope}`)
-      .then(data => { if (!cancelled) setGraph(data); setFailed(null) })
-      .catch((err: Error) => { if (!cancelled) setFailed(err.message) })
+      // setFailed(null) 收进守卫（U11）：迟到的失败响应不该清掉新一轮的失败标记。
+      .then(data => { if (!cancelled) { setGraph(data); setFailed(null) } })
+      .catch((err: Error) => {
+        // 清单解析中：保持加载态（U4）。
+        if (cancelled || isProjectResolvingError(err)) return
+        setFailed(err.message)
+      })
     return () => { cancelled = true }
   }, [scope, project])
   if (failed !== null) return <div className={styles.expandLoading}>{t('corridorFailed')}：{failed}</div>
@@ -189,7 +194,11 @@ export function SpiralPanel({ t, scope, project, reloadTick }: {
     setFailed(null)
     api<SpiralTimelineView>(`timeline?scope=${scope}&limit=500`)
       .then(data => { if (!cancelled) setRecords(data.records) })
-      .catch(err => { if (!cancelled) setFailed(err instanceof Error ? err.message : String(err)) })
+      .catch(err => {
+        // 清单解析中：保持加载态（U4）。
+        if (cancelled || isProjectResolvingError(err)) return
+        setFailed(err instanceof Error ? err.message : String(err))
+      })
     return () => { cancelled = true }
   }, [scope, project, reloadTick])
 
@@ -223,8 +232,9 @@ export function SpiralPanel({ t, scope, project, reloadTick }: {
       {failed !== null && (
         <div className={styles.panelCard}><EmptyState title={t('spiralFailed')} hint={failed} /></div>
       )}
+      {/* 加载与空态分开：宫殿空态插画不再顶替「读取中」（U2）。 */}
       {failed === null && records === null && (
-        <div className={styles.panelCard}><EmptyState title={t('spiralLoading')} /></div>
+        <div className={styles.panelCard}><div className={styles.expandLoading}>{t('loading')}</div></div>
       )}
       {failed === null && records !== null && records.length === 0 && (
         <div className={styles.panelCard}><EmptyState title={t('spiralEmpty')} hint={t('emptyHint')} /></div>

@@ -5,10 +5,11 @@
  * @module @kenz1117/dsh-engram/client/views/memory/RecordsPanel
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
 import styles from '../../panel.module.css'
-import { api } from '../../rpc.ts'
+import { api, isProjectResolvingError } from '../../rpc.ts'
+import { useDebouncedValue } from '../../ui/useDebouncedValue.ts'
 import { usePersistedState, usePersistedString } from '../../UiStorage.ts'
 import { EmptyState, kindLabel, KINDS, roomPillClass, type T } from '../../ui/panel-kit.tsx'
 import { fmtTime, type ListResult, type MemoryRow, PAGE_SIZE, relTime, SCOPE_KEY, sourceLabel, STATUS_HINT_KEY, STATUS_KEY } from '../../ui/model.ts'
@@ -54,6 +55,12 @@ export function RecordsPanel({
   const [offset, setOffset] = useState(0)
   const [list, setList] = useState<ListResult | null>(null)
   const [error, setError] = useState<string | null>(null)
+  /** U10：搜索词防抖 250ms——取数 effect 依赖防抖值，输入框仍由原文受控。 */
+  const debouncedQ = useDebouncedValue(q, 250)
+  /** U7：批量/单条操作进行中（`${mode}`），期间禁用动作按钮、忽略重复点击。 */
+  const [mutationBusy, setMutationBusy] = useState(false)
+  /** U9：列表滚动容器（.panelBody），翻页后回顶。 */
+  const bodyRef = useRef<HTMLDivElement | null>(null)
   /** 批量选择：条目 id 集合（scope/过滤/翻页/搜索变更时清空）。 */
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set())
   /** 批量遗忘的两段式确认。 */
@@ -81,7 +88,7 @@ export function RecordsPanel({
   useEffect(() => {
     let cancelled = false
     // q 保留原文（输入法/词组中间空格），只在请求边界 trim——trim 过早会让含空格查询永远打不出来。
-    const query = q.trim()
+    const query = debouncedQ.trim()
     const qs = new URLSearchParams({
       scope, status, kind, redacted: 'all', limit: String(PAGE_SIZE), offset: String(offset),
     })
@@ -89,11 +96,32 @@ export function RecordsPanel({
     if (sort === 'tour') qs.set('sort', 'tour')
     api<ListResult>(`list?${qs.toString()}`)
       .then((data) => { if (!cancelled) { setList(data); setError(null) } })
-      .catch((loadError: Error) => { if (!cancelled) setError(loadError.message) })
+      .catch((loadError: Error) => {
+        // 清单解析中：保持加载态（U4），选择器就绪后 project 变化会重取。
+        if (cancelled || isProjectResolvingError(loadError)) return
+        setError(loadError.message)
+      })
     return () => { cancelled = true }
-  }, [scope, status, kind, q, sort, offset, reloadTick, project])
+  }, [scope, status, kind, debouncedQ, sort, offset, reloadTick, project])
 
+  // U9：total 缩水（如批量遗忘后）时 offset 可能指到最后一页之外——夹回最后一个有效页首，
+  // 消灭「第 2 / 1 页 + 暂无记忆」的鬼页。
+  useEffect(() => {
+    if (list === null) return
+    const lastPageStart = Math.max(0, (Math.ceil(Math.max(list.total, 1) / PAGE_SIZE) - 1) * PAGE_SIZE)
+    if (offset > lastPageStart) setOffset(lastPageStart)
+  }, [list, offset])
+
+  // U9：翻页后回到列表顶部（只在容器可达时做，不引入全局 DOM 查询）。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: offset 只作触发器——页码变化时滚回顶部，函数体不需要读它
+  useEffect(() => {
+    bodyRef.current?.closest(`.${styles.panelBody}`)?.scrollTo({ top: 0 })
+  }, [offset])
+
+  /** 单条遗忘/恢复（U7：进行中忽略重复点击）。 */
   const act = (route: string, record: MemoryRow): void => {
+    if (mutationBusy) return
+    setMutationBusy(true)
     api(route, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -101,6 +129,7 @@ export function RecordsPanel({
     })
       .then(onChanged)
       .catch((actError: Error) => { toast.push('error', actError.message) })
+      .finally(() => { setMutationBusy(false) })
   }
 
   const allRecords = list?.records ?? []
@@ -131,17 +160,27 @@ export function RecordsPanel({
     })
   }
 
-  /** 批量执行：逐条调单条 API（回环毫秒级），单条失败不阻塞其余；完成即刷新并清空选择。 */
+  /**
+   * 批量执行：逐条调单条 API（回环毫秒级），单条失败不阻塞其余；完成即刷新并清空选择。
+   * U7：allSettled 的失败结果不再吞掉——数一数拒绝条数，弹一条失败计数 toast。
+   */
   const runBatch = (mode: 'forget' | 'restore'): void => {
+    if (mutationBusy) return
     const targets = mode === 'forget'
       ? selectedRecords.filter(record => record.status === 'active')
       : selectedRecords.filter(record => record.status !== 'active')
     if (targets.length === 0) return
+    setMutationBusy(true)
     void Promise.allSettled(targets.map(target => api(mode, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ id: target.id, scope: target.scope }),
-    }))).then(() => { clearSelection(); onChanged() })
+    }))).then(results => {
+      const failed = results.filter(result => result.status === 'rejected').length
+      if (failed > 0) toast.push('error', t('batchFailedSome', { failed, total: targets.length }))
+      clearSelection()
+      onChanged()
+    }).finally(() => { setMutationBusy(false) })
   }
 
   const armBatchForget = (): void => {
@@ -154,7 +193,7 @@ export function RecordsPanel({
   const pages = list === null ? 1 : Math.max(1, Math.ceil(list.total / PAGE_SIZE))
 
   return (
-    <div>
+    <div ref={bodyRef}>
       {/* v0.8.9 工具行收进工具条卡;房间 chips 仍单独一行。 */}
       <div className={styles.toolbarCard}>
         <span className={styles.searchBox}>
@@ -169,9 +208,11 @@ export function RecordsPanel({
             ['archived', t('statusArchived'), t('hintStatusArchived')],
             ['forgotten', t('statusForgotten'), t('hintStatusForgotten')],
           ] as const).map(([value, label, hint]) => (
+            // U13：可见文本做 aria-label，悬浮说明挪到 aria-describedby/title，并声明 aria-pressed。
             <button key={value} type="button"
               className={status === value ? `${styles.segItem} ${styles.on}` : styles.segItem}
-              title={hint} aria-label={hint ?? label}
+              aria-pressed={status === value}
+              aria-label={label} title={hint}
               onClick={() => { setStatus(value); setOffset(0); clearSelection() }}>
               {label}
             </button>
@@ -191,7 +232,8 @@ export function RecordsPanel({
           {([['time', t('sortTime'), undefined], ['tour', t('sortTour'), t('hintTour')]] as const).map(([value, label, hint]) => (
             <button key={value} type="button"
               className={sort === value ? `${styles.segItem} ${styles.on}` : styles.segItem}
-              title={hint} aria-label={hint ?? label}
+              aria-pressed={sort === value}
+              aria-label={label} title={hint}
               onClick={() => { setSort(value); setOffset(0); clearSelection() }}>
               {label}
             </button>
@@ -217,11 +259,11 @@ export function RecordsPanel({
           <button type="button" className={styles.button} onClick={toggleAllPage}>
             {allSelected ? t('deselectAll') : t('selectAll')}
           </button>
-          <button type="button" className={styles.button} disabled={restorable === 0}
+          <button type="button" className={styles.button} disabled={restorable === 0 || mutationBusy}
             onClick={() => runBatch('restore')}>{t('batchRestore', { n: restorable })}</button>
           <button type="button"
             className={confirmForget ? `${styles.button} ${styles.danger}` : styles.button}
-            disabled={forgetable === 0}
+            disabled={forgetable === 0 || mutationBusy}
             onClick={armBatchForget}>
             {confirmForget ? t('batchForgetConfirm', { n: forgetable }) : t('batchForget', { n: forgetable })}
           </button>
@@ -286,8 +328,10 @@ export function RecordsPanel({
                   onClick={() => { onToggle(record, 'edit') }}>{t('edit')}</button>
                 {record.status === 'active'
                   ? <button type="button" className={styles.button} title={t('hintForget')}
+                      disabled={mutationBusy}
                       onClick={() => { act('forget', record) }}>{t('forget')}</button>
                   : <button type="button" className={styles.button}
+                      disabled={mutationBusy}
                       onClick={() => { act('restore', record) }}>{t('restore')}</button>}
               </div>
             </div>

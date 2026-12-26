@@ -13,6 +13,23 @@
 let activeProjectSelector: string | null = null
 
 /**
+ * follow 模式「清单未解析」抑制标志（0.13.24）：置位期间 project 作用域的请求当场拒绝、
+ * 不发往服务端——首批请求否则会静默落到进程默认库，看起来像记忆全丢。
+ * 由 EngramSection 渲染期随选择器一起赋值；清单解析完成（或失败兜底）即复位。
+ */
+let projectResolving = false
+
+/** 渲染期注入点：true = project 请求暂缓（清单还没解析出分库）。 */
+export function setProjectResolving(resolving: boolean): void {
+  projectResolving = resolving
+}
+
+/** 该错误是否表示「清单还在解析」：调用方应保持加载态，而不是把它当失败渲染。 */
+export function isProjectResolvingError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'ProjectResolving'
+}
+
+/**
  * 固定的项目选择器失效时的自愈入口（host 回 404 unknown project）：
  * EngramSection 挂载时注册、卸载时清空——清掉固定的 library.project 回到 follow 并重载。
  */
@@ -80,7 +97,15 @@ export async function api<T>(path: string, init?: RequestInit, forceProject = fa
     if (!headers.has('content-type')) headers.set('content-type', 'application/json')
     requestInit = { ...init, headers }
   }
-  const projectScoped = selector !== null && (forceProject || isProjectScoped(path, requestInit))
+  const wantsProject = forceProject || isProjectScoped(path, requestInit)
+  // 抑制窗口：按 URL/body 判定作用域（与选择器有无无关）——清单未解析时 project 请求早失败，
+  // useApi 与取数点把它当「仍在加载」，清单就绪后依赖变化会重新发起，恰好只发一次。
+  if (wantsProject && projectResolving) {
+    const blocked = new Error('project resolving')
+    blocked.name = 'ProjectResolving'
+    throw blocked
+  }
+  const projectScoped = selector !== null && wantsProject
   if (projectScoped) {
     const body = requestInit?.body
     const fromBody = typeof body === 'string' && body !== '' ? withProjectField(body, selector) : undefined

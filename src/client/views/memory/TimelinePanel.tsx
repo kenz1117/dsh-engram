@@ -6,7 +6,7 @@
 
 import { useEffect, useState } from 'react'
 import styles from '../../panel.module.css'
-import { api } from '../../rpc.ts'
+import { api, isProjectResolvingError } from '../../rpc.ts'
 import { EmptyState, kindLabel, type T } from '../../ui/panel-kit.tsx'
 import { fmtTime } from '../../ui/model.ts'
 import type {
@@ -55,7 +55,11 @@ export function EpisodeTimelineView({ t, scope, project, reloadTick }: {
     if (applied.sessionId !== '') params.set('sessionId', applied.sessionId)
     api<EpisodeGroupsView>(`episode-timeline?${params.toString()}`)
       .then(d => { if (!cancelled) { setData(d); setFailed(null) } })
-      .catch((err: Error) => { if (!cancelled) setFailed(err.message) })
+      .catch((err: Error) => {
+        // 清单解析中：保持加载态（U4），选择器就绪后依赖变化会重取。
+        if (cancelled || isProjectResolvingError(err)) return
+        setFailed(err.message)
+      })
     return () => { cancelled = true }
   }, [scope, project, applied, reloadTick])
 

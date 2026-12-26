@@ -83,3 +83,33 @@ console.log(`классов в стилях: ${declared.size}; использу�
 if (unused.length > 0) {
   console.log(`объявлено, но не используется (${unused.length}): ${unused.join(', ')}`)
 }
+
+// 4. Хостовые переменные: только те, что thật есть в теме DSH.
+// `var(--dsw-alias-border-soft)` с несуществующим именем не падает и не ругается —
+// браузер отбрасывает всё объявление целиком. Так пропали рамки у трёх карточек и
+// красный цвет «опасности» (0.13.23 и раньше). Список имён — снимок темы
+// (registry/host-css-tokens.txt); CI не может прочитать тему хоста, peer-пакеты не в npm.
+{
+  const allowed = new Set(
+    readFileSync(new URL('../registry/host-css-tokens.txt', import.meta.url), 'utf8')
+      .split('\n').map(line => line.trim()).filter(line => line !== '' && !line.startsWith('#')),
+  )
+  const phantom = new Map()
+  const scan = (file, text) => {
+    for (const match of text.matchAll(/var\(\s*(--(?:dsw|ds)-[a-z0-9-]+)/g)) {
+      if (allowed.has(match[1])) continue
+      if (!phantom.has(match[1])) phantom.set(match[1], new Set())
+      phantom.get(match[1]).add(file.replace(`${SRC}/`, ''))
+    }
+  }
+  for (const file of styleFiles) scan(file, readFileSync(file, 'utf8'))
+  for (const file of sourceFiles) scan(file, readFileSync(file, 'utf8'))
+  if (phantom.size > 0) {
+    for (const [name, files] of phantom) {
+      console.error(`  неизвестная хостовая переменная «${name}» — ${[...files].join(', ')}`)
+    }
+    console.error(`хостовых переменных нет в теме: ${phantom.size} (список: registry/host-css-tokens.txt)`)
+    process.exit(1)
+  }
+  console.log(`хостовых переменных проверено: ${allowed.size} в списке; неизвестных: 0`)
+}

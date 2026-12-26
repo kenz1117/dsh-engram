@@ -38,22 +38,17 @@ const panel = css('panel.module.css')
 const shell = css('shell/shell.module.css')
 const ui = css('ui/ui.module.css')
 
-// Host-переменные, которых в тестовой среде нет: панель читает их из темы DSH.
+// Только хостовские переменные (тема DSH, светлые значения из design-platform.css).
+// Собственные переменные панели (--space-* / --fs-* / --brand-* / --room-* / --entity-* / --engram-*)
+// теперь объявлены на .panelRoot в самих модулях — здесь их дублировать нельзя: ранняя копия
+// расходилась с продукцией (fs-body/fs-ctrl были поменены местами), и гейт мерил не то, что видит пользователь.
 const STUB = `
 :root {
-  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 20px; --space-6: 24px; --space-7: 32px;
-  --fs-micro: 11px; --fs-body: 13px; --fs-ctrl: 12px; --fs-display: 18px;
-  --radius-card: 12px; --radius-control: 8px;
-  --dur-fast: 120ms; --dur-base: 200ms; --dur-slow: 320ms;
-  --ease-spring: cubic-bezier(.2,.8,.2,1); --ease-out: cubic-bezier(0,0,.2,1);
-  --brand-1: #f0a44a; --brand-2: #e05a7a; --brand-grad: linear-gradient(90deg,#f0a44a,#e05a7a); --brand-grad-line: #e05a7a;
   --dsw-alias-bg-base: #fff; --dsw-alias-bg-layer-1: #f7f8fa;
   --dsw-alias-border-l1: #eef0f3; --dsw-alias-border-l2: #dfe3e8;
   --dsw-alias-label-primary: #1d2129; --dsw-alias-label-secondary: #4e5969; --dsw-alias-label-tertiary: #86909c;
-  --dsw-alias-state-success-primary: #16a394; --dsw-alias-state-warn-primary: #e08a2e; --dsw-alias-state-danger-primary: #d54941;
-  --dsw-alias-brand-primary: #f0a44a; --dsw-alias-fill-tsp-secondary: #f2f3f5;
-  --room-fact:#3b6ef5; --room-preference:#a45cf0; --room-decision:#16a394; --room-episode:#e08a2e; --room-skill:#d94f8a;
-  --entity-person:#5b8def; --entity-project:#e08a2e; --entity-tool:#3cb489; --entity-concept:#9b6bd9; --entity-other:#7d8590;
+  --dsw-alias-state-success-primary: #16a394; --dsw-alias-state-warn-primary: #e08a2e; --dsw-alias-state-error-primary: #d54941;
+  --dsw-alias-brand-primary: #1d2129; --dsw-alias-bg-skeleton: rgba(0, 0, 0, 0.04);
 }
 html, body { margin: 0; height: 100%; background: #fff; }
 `

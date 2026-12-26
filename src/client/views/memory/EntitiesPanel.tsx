@@ -5,7 +5,8 @@
 
 import { useEffect, useState } from 'react'
 import styles from '../../panel.module.css'
-import { api } from '../../rpc.ts'
+import { api, isProjectResolvingError } from '../../rpc.ts'
+import { useDebouncedValue } from '../../ui/useDebouncedValue.ts'
 import { EmptyState, kindLabel, type T } from '../../ui/panel-kit.tsx'
 import { fmtTime, type MemoryRow } from '../../ui/model.ts'
 import type { EngramKey } from '../../locales/index.ts'
@@ -86,6 +87,8 @@ export function EntityView({ t, scope, project, reloadTick }: {
 }): React.ReactElement {
   const [kind, setKind] = useState<'all' | (typeof ENTITY_KINDS)[number]>('all')
   const [q, setQ] = useState('')
+  // U10：名称/别名过滤防抖 250ms，取数 effect 依赖防抖值；输入框仍由原文受控。
+  const debouncedQ = useDebouncedValue(q, 250)
   const [data, setData] = useState<EntityListView | null>(null)
   const [failed, setFailed] = useState<string | null>(null)
   /** 展开的实体详情卡（null = 未展开）；busy 防重复点击。 */
@@ -95,15 +98,19 @@ export function EntityView({ t, scope, project, reloadTick }: {
 
   useEffect(() => {
     let cancelled = false
-    const query = q.trim()
+    const query = debouncedQ.trim()
     const params = new URLSearchParams({ scope })
     if (kind !== 'all') params.set('kind', kind)
     if (query !== '') params.set('q', query)
     api<EntityListView>(`entities?${params.toString()}`)
       .then(d => { if (!cancelled) { setData(d); setFailed(null) } })
-      .catch((err: Error) => { if (!cancelled) setFailed(err.message) })
+      .catch((err: Error) => {
+        // 清单解析中：保持加载态（U4）。
+        if (cancelled || isProjectResolvingError(err)) return
+        setFailed(err.message)
+      })
     return () => { cancelled = true }
-  }, [scope, project, kind, q, reloadTick])
+  }, [scope, project, kind, debouncedQ, reloadTick])
 
   /** 展开实体详情：实体记录 + 关联记忆 + 事实链全貌（含已失效，看事实如何演变）。 */
   const openDetail = (id: string): void => {

@@ -7,7 +7,7 @@
  */
 
 import { useCallback, useEffect, useState } from 'react'
-import { api } from './rpc.ts'
+import { api, isProjectResolvingError } from './rpc.ts'
 
 /** useApi 的返回：data/failed 二态（加载中 = data 与 failed 皆 null，沿用面板 EmptyState 风格的判定）。 */
 export interface UseApiResult<T> {
@@ -36,6 +36,8 @@ export function useApi<T>(path: string, deps: readonly unknown[] = []): UseApiRe
       })
       .catch((error: unknown) => {
         if (cancelled) return
+        // follow 模式清单还在解析：保持加载态（data/failed 皆 null），选择器就绪后重取。
+        if (isProjectResolvingError(error)) return
         setFailed(error instanceof Error ? error.message : String(error))
       })
     return () => { cancelled = true }

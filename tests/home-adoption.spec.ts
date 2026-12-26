@@ -37,7 +37,7 @@ describe('旧数据目录收编（#51）', () => {
     const legacy = dirWithDatabase(join(root, 'old-engram'))
     const target = join(root, 'new-engram')
 
-    const plan = adoptLegacyDbDir({ target, legacy, policy: 'eager' })
+    const plan = adoptLegacyDbDir({ target, legacy, policy: 'eager', homeExplicit: false })
 
     expect(plan.outcome).toBe('moved')
     expect(plan.dbDir).toBe(target)
@@ -53,7 +53,7 @@ describe('旧数据目录收编（#51）', () => {
     writeFileSync(join(legacy, 'models', 'model.onnx'), 'weights')
     const target = join(root, 'new-engram')
 
-    const plan = adoptLegacyDbDir({ target, legacy, policy: 'eager' })
+    const plan = adoptLegacyDbDir({ target, legacy, policy: 'eager', homeExplicit: false })
 
     expect(plan.outcome).toBe('none')
     expect(plan.dbDir).toBe(target)
@@ -65,7 +65,7 @@ describe('旧数据目录收编（#51）', () => {
     const legacy = dirWithDatabase(join(root, 'old-engram'))
     const target = dirWithDatabase(join(root, 'new-engram'))
 
-    const plan = adoptLegacyDbDir({ target, legacy, policy: 'eager' })
+    const plan = adoptLegacyDbDir({ target, legacy, policy: 'eager', homeExplicit: false })
 
     expect(plan.outcome).toBe('kept-both')
     expect(plan.dbDir).toBe(legacy)
@@ -73,12 +73,26 @@ describe('旧数据目录收编（#51）', () => {
     expect(existsSync(target)).toBe(true)
   })
 
+  it('两边都有库且 DSH_HOME 显式设置：坚持用目标目录（kept-both-target），旧目录原样保留', () => {
+    const root = tempDir('engram-adopt-')
+    const legacy = dirWithDatabase(join(root, 'old-engram'))
+    const target = dirWithDatabase(join(root, 'new-engram'))
+
+    const plan = adoptLegacyDbDir({ target, legacy, policy: 'eager', homeExplicit: true })
+
+    expect(plan.outcome).toBe('kept-both-target')
+    expect(plan.dbDir).toBe(target)
+    // 旧目录不搬不删：里面是用户真实数据，只是本次不使用。
+    expect(readFileSync(join(legacy, 'user.db'), 'utf8')).toBe('db-bytes')
+    expect(readFileSync(join(target, 'user.db'), 'utf8')).toBe('db-bytes')
+  })
+
   it('conservative 档：只报不动，继续用旧目录', () => {
     const root = tempDir('engram-adopt-')
     const legacy = dirWithDatabase(join(root, 'old-engram'))
     const target = join(root, 'new-engram')
 
-    const plan = adoptLegacyDbDir({ target, legacy, policy: 'conservative' })
+    const plan = adoptLegacyDbDir({ target, legacy, policy: 'conservative', homeExplicit: false })
 
     expect(plan.outcome).toBe('deferred')
     expect(plan.dbDir).toBe(legacy)
@@ -92,7 +106,7 @@ describe('旧数据目录收编（#51）', () => {
     const target = join(root, 'new-engram')
     mkdirSync(target, { recursive: true })
 
-    const plan = adoptLegacyDbDir({ target, legacy, policy: 'eager' })
+    const plan = adoptLegacyDbDir({ target, legacy, policy: 'eager', homeExplicit: false })
 
     expect(plan.outcome).toBe('moved')
     expect(plan.dbDir).toBe(target)
@@ -103,7 +117,7 @@ describe('旧数据目录收编（#51）', () => {
     const root = tempDir('engram-adopt-')
     const same = dirWithDatabase(join(root, 'engram'))
 
-    const plan = adoptLegacyDbDir({ target: same, legacy: same, policy: 'eager' })
+    const plan = adoptLegacyDbDir({ target: same, legacy: same, policy: 'eager', homeExplicit: false })
 
     expect(plan.outcome).toBe('none')
     expect(plan.dbDir).toBe(same)
@@ -114,7 +128,7 @@ describe('旧数据目录收编（#51）', () => {
     const root = tempDir('engram-adopt-')
     const target = join(root, 'new-engram')
 
-    const plan = adoptLegacyDbDir({ target, legacy: join(root, 'old-engram'), policy: 'eager' })
+    const plan = adoptLegacyDbDir({ target, legacy: join(root, 'old-engram'), policy: 'eager', homeExplicit: false })
 
     expect(plan.outcome).toBe('none')
     expect(plan.dbDir).toBe(target)

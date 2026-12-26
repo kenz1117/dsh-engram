@@ -29,7 +29,7 @@ const SHELL_KEYS = [
   'systemJobsDone', 'systemJobsDead', 'systemJobAttempts', 'systemJobError', 'systemJobEmpty',
   'systemStorageTotal', 'systemStorageActive', 'systemStorageArchived',
   'systemStorageForgotten', 'systemStorageOpLog', 'systemStorageLogSize', 'systemStorageLogPath',
-  'systemStorageFailed', 'systemModelStatus', 'systemModelNone',
+  'systemModelStatus', 'systemModelNone',
   'identityStable', 'identityRevision', 'identityRevisionNote',
 ] as const
 
@@ -43,6 +43,25 @@ const GOVERNANCE_KEYS = [
   'governanceDismiss', 'governanceForgetSide', 'governanceForgetConfirm', 'governanceDismissHint',
   'governanceActionFailed', 'governanceStableId',
 ] as const
+
+/** 0.13.24 止血批新增的面板文案键：旧版本库清单、批量失败、修复轨迹本地化等。 */
+const STOPGAP_KEYS = [
+  'baseStateOutdated', 'baseOutdatedNote', 'baseUpgradeNow', 'baseUpgrading', 'baseUpgraded',
+  'baseProblemSchemaNewer', 'palaceVectorAttention', 'batchFailedSome', 'listShowingTotal',
+  'dictBackConfirm', 'exportWorking', 'heroDeltaWindow', 'spiralRadiusLegend',
+  'repairStepLabel', 'repairStepConvert', 'repairStepSeconds', 'repairStepError',
+  'repairStepFailedCount', 'repairStepNothing',
+] as const
+
+describe('0.13.24 stop-gap locale parity', () => {
+  it('止血批新增的 19 个文案键在 zh/en/ru 三语齐备且非空', () => {
+    for (const key of STOPGAP_KEYS) {
+      expect(zh[key], `zh:${key}`).toBeTruthy()
+      expect(en[key], `en:${key}`).toBeTruthy()
+      expect(ru[key], `ru:${key}`).toBeTruthy()
+    }
+  })
+})
 
 describe('context replay locale parity', () => {
   it('回放工作面的 18 个文案键在 zh/en/ru 三语齐备', () => {

@@ -5,6 +5,27 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { openEngramStore } from '../src/store/sqlite.ts'
 import type { EngramStore } from '../src/store/interface.ts'
 
+/** 直接往 edges 表插一行（绕过 store：模拟 0.13.23 之前的遗留自环数据）。 */
+async function insertEdgeRaw(dbPath: string, from: string, to: string, type: string): Promise<void> {
+  const { DatabaseSync } = await import('node:sqlite')
+  const raw = new DatabaseSync(dbPath)
+  try {
+    raw.prepare('INSERT INTO edges (from_id, to_id, type, created_at) VALUES (?, ?, ?, ?)').run(from, to, type, Date.now())
+  } finally {
+    raw.close()
+  }
+}
+
+async function edgeRows(dbPath: string): Promise<{ from_id: string; to_id: string; type: string }[]> {
+  const { DatabaseSync } = await import('node:sqlite')
+  const raw = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    return raw.prepare('SELECT from_id, to_id, type FROM edges').all() as unknown as { from_id: string; to_id: string; type: string }[]
+  } finally {
+    raw.close()
+  }
+}
+
 let dir: string
 let store: EngramStore
 
@@ -78,5 +99,65 @@ describe('contradiction governance', () => {
       secondId: unrelated.id,
       action: 'dismiss',
     })).rejects.toMatchObject({ code: 'NOT_FOUND' })
+  })
+
+  it('linkEdge(a, a) 静默无操作：任何边型都不产生自环', async () => {
+    const self = await store.write({ scope: 'user', kind: 'fact', content: '自环候选' })
+    for (const type of ['contradicts', 'related', 'supports', 'refines', 'supersedes'] as const) {
+      await store.linkEdge(self.id, self.id, type)
+    }
+    const edges = await store.exportAll()
+    expect(edges.edges).toHaveLength(0)
+  })
+
+  it('listContradictions 不列出 SQL 直插的遗留自环', async () => {
+    const node = await store.write({ scope: 'user', kind: 'fact', content: '仓库在杭州' })
+    await insertEdgeRaw(join(dir, 'user.db'), String(node.id), String(node.id), 'contradicts')
+    const items = await store.listContradictions(50)
+    expect(items).toHaveLength(0)
+  })
+
+  it('遗留自环的裁决只删边：不遗忘节点，dismiss 也不造 related 自环', async () => {
+    const node = await store.write({ scope: 'user', kind: 'fact', content: '端口是 3000' })
+    await insertEdgeRaw(join(dir, 'user.db'), String(node.id), String(node.id), 'contradicts')
+
+    const dismissed = await store.resolveContradiction({
+      firstId: node.id,
+      secondId: node.id,
+      action: 'dismiss',
+    })
+    expect(dismissed.dismissed).toBe(true)
+    expect(dismissed.forgotten).toBeUndefined()
+    expect((await store.get(node.id))?.status).toBe('active')
+    expect((await store.exportAll()).edges).toHaveLength(0)
+
+    // forget-loser 路径同样只删边（两侧同 id，没有可遗忘的「输家」）。
+    await insertEdgeRaw(join(dir, 'user.db'), String(node.id), String(node.id), 'contradicts')
+    const closed = await store.resolveContradiction({
+      firstId: node.id,
+      secondId: node.id,
+      action: 'forget-loser',
+      loserId: node.id,
+    })
+    expect(closed.dismissed).toBe(false)
+    expect(closed.forgotten).toBeUndefined()
+    expect((await store.get(node.id))?.status).toBe('active')
+    expect((await store.exportAll()).edges).toHaveLength(0)
+  })
+
+  it('开库清理删除遗留 contradicts 自环，保留正常矛盾边与其他边型的自环外行', async () => {
+    const a = await store.write({ scope: 'user', kind: 'fact', content: '甲条目' })
+    const b = await store.write({ scope: 'user', kind: 'fact', content: '乙条目' })
+    const path = join(dir, 'user.db')
+    await store.close()
+    await insertEdgeRaw(path, String(a.id), String(a.id), 'contradicts') // 遗留自环：应删
+    await insertEdgeRaw(path, String(a.id), String(b.id), 'contradicts') // 正常矛盾：应留
+    await insertEdgeRaw(path, String(b.id), String(b.id), 'related') // 其他边型：不属本清理
+    store = await openEngramStore(path) as typeof store
+    const edges = await edgeRows(path)
+    expect(edges).toEqual([
+      { from_id: String(a.id), to_id: String(b.id), type: 'contradicts' },
+      { from_id: String(b.id), to_id: String(b.id), type: 'related' },
+    ])
   })
 })

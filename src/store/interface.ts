@@ -90,6 +90,8 @@ export interface EngramStore {
   recordInjection(input: InjectionSnapshotInput): Promise<InjectionSnapshot>
   /** 注入历史轻量列表（新到旧），不读取完整正文。 */
   listInjections(filter: InjectionSnapshotFilter): Promise<readonly InjectionSnapshotHead[]>
+  /** 注入历史总条数（与 listInjections 同一过滤口径，不受 limit 影响）。 */
+  countInjections(filter: InjectionSnapshotFilter): Promise<number>
   /** 按 id 读取一次注入的完整最终包。 */
   getInjection(id: string): Promise<InjectionSnapshot | undefined>
   /** 清除时间戳早于 olderThanMs（绝对 epoch 毫秒）的注入快照；返回删除行数。 */

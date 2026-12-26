@@ -1346,6 +1346,7 @@ describe('dsh-engram real Loader composition', () => {
     expect(snapshots.status).toBe(200)
     const heads = (snapshots.json as { items: Array<{ id: string; packetHash: string; memoryIds: string[] }> }).items
     expect(heads).toHaveLength(1)
+    expect((snapshots.json as { total: number }).total).toBe(1)
     expect(heads[0]?.packetHash).toMatch(/^[0-9a-f]{64}$/)
     expect(heads[0]?.memoryIds.length).toBeGreaterThan(0)
     expect(snapshots.text).not.toContain('演示画像')
@@ -1358,6 +1359,14 @@ describe('dsh-engram real Loader composition', () => {
     // 压缩发生 → 任何一轮都必须重注，即使内容完全未变。
     events.push({ type: 'compaction/end', data: {}, seq: events.length + 1, time: Date.now() })
     expect(await callPreStep(3)).toContain('演示画像')
+    // 列表带 total（与 sessionId 过滤同口径、不受 limit 影响）：面板据此显示「显示 1 / 共 2」。
+    const paged = await call(
+      loaded.webServer.port,
+      'GET',
+      '/api/engram/injections?scope=user&sessionId=sess-compact&limit=1',
+    )
+    expect((paged.json as { items: unknown[]; total: number }).items).toHaveLength(1)
+    expect((paged.json as { total: number }).total).toBe(2)
     // 压缩被消化后无新压缩 → 恢复去重。
     expect(await callPreStep(4)).not.toContain('演示画像')
   })
@@ -1701,4 +1710,105 @@ describe('migration policy through the real Loader and session tools', () => {
       expect(filled.status).toBe(500)
       expect((filled.json as { error: string }).error).toContain('routeOverride')
     })
+  })
+
+  describe('Схема баз: честные числа в registry и POST base-upgrade', () => {
+    /** «Осиротевшая» проектная база: 24 hex в имени, как у реальных project-<hash>.db. */
+    const STALE_DB = 'project-aaaaaaaaaaaaaaaaaaaaaaaa.db'
+
+    it('registry отдаёт schemaVersion и полный memoriesCount старой базы; base-upgrade поднимает схему со снимком', { timeout: 60_000 }, async () => {
+      const loaded = await loadComposition([], undefined, async (dbDir) => {
+        // Осиротевшая база (рабочего для неё нет — плагин сам её не открывает):
+        // именно такие строки панель показывала красными без действия.
+        const store = await openEngramStore(join(dbDir, STALE_DB))
+        await store.write({ scope: 'project', kind: 'fact', content: 'Память в старой базе', importance: 0.6 })
+        await store.close()
+        // Искусственно откатываем маркер версии до v13 (миграции 13→14→15 существуют).
+        const { DatabaseSync } = await import('node:sqlite')
+        const raw = new DatabaseSync(join(dbDir, STALE_DB))
+        raw.prepare("UPDATE meta SET value = '13' WHERE key = 'schema_version'").run()
+        raw.close()
+      })
+      const port = loaded.webServer.port
+
+      const registry = await call(port, 'GET', '/api/engram/registry')
+      expect(registry.status).toBe(200)
+      const body = registry.json as {
+        schemaCurrent: number
+        bases: { file: string; schemaVersion: number | null; memoriesCount: number | null; state: string | null }[]
+      }
+      expect(body.schemaCurrent).toBe(15)
+      const stale = body.bases.find(base => base.file === STALE_DB)!
+      expect(stale.schemaVersion).toBe(13)
+      // Полный счёт nodes: у старой базы rows области схемы мог бы выглядеть как потеря.
+      expect(stale.memoriesCount).toBe(1)
+      expect(stale.state).toBeNull()
+
+      const upgraded = await call(port, 'POST', '/api/engram/base-upgrade', { file: STALE_DB })
+      expect(upgraded.status).toBe(200)
+      expect(upgraded.json).toEqual({ ok: true, file: STALE_DB, schemaVersion: 15, memoriesCount: 1 })
+      // Перед миграцией остался snapshot `.pre-migration` (тот же путь, что у обычного открытия).
+      expect(existsSync(join(root!, 'engram', `${STALE_DB}.pre-migration`))).toBe(true)
+
+      // Идемпотентность: актуальная база открывается без миграций и тоже отвечает ok.
+      const again = await call(port, 'POST', '/api/engram/base-upgrade', { file: STALE_DB })
+      expect(again.status).toBe(200)
+      expect(again.json).toMatchObject({ ok: true, file: STALE_DB, schemaVersion: 15 })
+    })
+
+    it('base-upgrade отвергает: чужое имя 400, неизвестная база 404, база новее плагина 409', { timeout: 60_000 }, async () => {
+      const newerDb = 'project-bbbbbbbbbbbbbbbbbbbbbbbb.db'
+      const loaded = await loadComposition([], undefined, async (dbDir) => {
+        // shared.db создаём заранее: валидное имя из белого списка должно пройти отбор
+        // перечисления (GET registry его видит) и открыться без миграций.
+        const store = await openEngramStore(join(dbDir, 'shared.db'))
+        await store.close()
+        // База «новее плагина»: только meta с маркером v99 — открытие откажет.
+        const { DatabaseSync } = await import('node:sqlite')
+        const raw = new DatabaseSync(join(dbDir, newerDb))
+        raw.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        raw.prepare("INSERT INTO meta (key, value) VALUES ('schema_version', '99')").run()
+        raw.close()
+      })
+      const port = loaded.webServer.port
+
+      // Форма имени: пути и чужие файлы отсекаются до всякого поиска (400).
+      const malformed = await call(port, 'POST', '/api/engram/base-upgrade', { file: '../user.db' })
+      expect(malformed.status).toBe(400)
+      const malformedMissing = await call(port, 'POST', '/api/engram/base-upgrade', {})
+      expect(malformedMissing.status).toBe(400)
+
+      // Правильная форма, но базы нет в перечислении реестра (404).
+      const unknown = await call(port, 'POST', '/api/engram/base-upgrade', { file: 'project-cccccccccccccccccccccccc.db' })
+      expect(unknown.status).toBe(404)
+      expect((unknown.json as { error: string }).error).toBe('unknown base')
+
+      // База новее плагина: отказ открытия → 409 с кодом хранилища.
+      const newer = await call(port, 'POST', '/api/engram/base-upgrade', { file: newerDb })
+      expect(newer.status).toBe(409)
+      expect((newer.json as { code: string }).code).toBe('SCHEMA_INCOMPATIBLE')
+
+      // Уже актуальная shared.db из белого списка: ok без миграций.
+      const shared = await call(port, 'POST', '/api/engram/base-upgrade', { file: 'shared.db' })
+      expect(shared.status).toBe(200)
+      expect(shared.json).toMatchObject({ ok: true, file: 'shared.db', schemaVersion: 15 })
+    })
+  })
+
+  it('GET 路由不为速览凭空建出 shared.db（打开不存在的 sqlite 文件会建库）', { timeout: 60_000 }, async () => {
+    const loaded = await loadComposition()
+    const port = loaded.webServer.port
+    // 全部走一遍：shared 缺席时各路由按空分部/哨兵跳过处理，状态码照常 200。
+    for (const path of ['/api/engram/stats', '/api/engram/activity', '/api/engram/health', '/api/engram/telemetry', '/api/engram/log-info']) {
+      expect((await call(port, 'GET', path)).status).toBe(200)
+    }
+    expect(existsSync(join(root!, 'engram', 'shared.db'))).toBe(false)
+
+    // stats 的 shared 分部仍要在场（#19：选择器提供「共享」，parts 缺它就永远显示 0）——
+    // 只是换成零分部而不是真开库。
+    const stats = await call(port, 'GET', '/api/engram/stats')
+    const sharedPart = (stats.json as { parts: { scope: string; stats: { total: number } }[] }).parts
+      .find(part => part.scope === 'shared')
+    expect(sharedPart?.stats.total).toBe(0)
+    expect(existsSync(join(root!, 'engram', 'shared.db'))).toBe(false)
   })

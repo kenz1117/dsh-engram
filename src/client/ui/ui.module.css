@@ -1,4 +1,5 @@
-:root {
+/* 挂在 .panelRoot 上而不是 :root（裸 :root 是全局的）。 */
+.panelRoot {
   --engram-control: var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-base));
 }
 

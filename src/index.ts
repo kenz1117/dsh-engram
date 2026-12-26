@@ -69,7 +69,7 @@ import { migrateProjectDb, migrationWarning, resolveProjectIdentity } from './pr
 import { findProjectPalace, listProjectPalaces } from './project/registry.ts'
 import type { ProjectPalace, WorkspaceRef } from './project/registry.ts'
 import { adoptLegacyDbDir } from './store/home-adoption.ts'
-import { openEngramStore } from './store/sqlite.ts'
+import { openEngramStore, SCHEMA_VERSION } from './store/sqlite.ts'
 import type { EngramStore } from './store/interface.ts'
 import { createEngramTools } from './tools/create.ts'
 import { toolAvailability } from './tools/names.ts'
@@ -823,6 +823,9 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
       target: resolvedConfig.dbDir,
       legacy: resolvedConfig.legacyDbDir,
       policy: resolvedConfig.legacyMigration,
+      // DSH_HOME 显式设置（非空白）时不允许回落旧目录：测试环境/CI 会指到真实数据。
+      // 判准与 resolveDshHome 一致（空白视同未设置）。
+      homeExplicit: (process.env.DSH_HOME ?? '').trim() !== '',
     })
   // 收编的每个结局都写进日志：人得知道记忆库到底在哪儿、动没动过。
   if (adoption.outcome === 'moved') {
@@ -835,7 +838,12 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
     console.warn(message('store.homeAdoptionDeferred', { from: adoption.legacyDbDir, to: adoption.dbDir }))
   }
   if (adoption.outcome === 'kept-both') {
-    console.warn(message('store.homeAdoptionKeptBoth', { from: adoption.legacyDbDir, to: adoption.dbDir }))
+    // to 必须报目标目录本身（resolvedConfig.dbDir）：该结局下 dbDir 已回落旧目录，
+    // 用它当 to 会把同一路径印两遍。
+    console.warn(message('store.homeAdoptionKeptBoth', { from: adoption.legacyDbDir, to: resolvedConfig.dbDir }))
+  }
+  if (adoption.outcome === 'kept-both-target') {
+    console.warn(message('store.homeAdoptionKeptBothTarget', { from: adoption.legacyDbDir, to: adoption.dbDir }))
   }
   if (adoption.outcome === 'failed') {
     console.warn(message('store.homeAdoptionFailed', {
@@ -1446,12 +1454,33 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
         missing: verdict?.missing ?? census.facts.missing,
         foreign: verdict?.foreign ?? 0,
         dims: verdict?.dims ?? [],
+        // Версия схемы и полный счёт nodes: у базы со старой схемой `rows` (область
+        // объявления) остаётся нулевым и выглядит как пропажа данных — честные числа
+        // читает опись отдельным read-only соединением.
+        schemaVersion: census.schemaVersion ?? null,
+        memoriesCount: census.memoriesCount ?? null,
         checked: census.checkable,
         problems: census.problems.map(problem => ({ kind: problem.kind, detail: problem.detail })),
       })
     }
     const present = new Set(files)
     return { bases, pendingBases: palaces.filter(palace => !present.has(palace.dbName)).length }
+  }
+
+  /**
+   * Поднять схему базы до текущей версии плагина (панель «Обновить сейчас»).
+   *
+   * Открываем той же `openDb`, что и обычные базы: миграции, snapshot `.pre-migration`
+   * перед миграцией, кэш соединений — всё как при обычном открытии, магазин остаётся
+   * открытым (второго писателя базе заводить нельзя). Идемпотентно: актуальная база
+   * открывается без миграций и отвечает текущими числами.
+   */
+  const upgradeBase = async (file: string): Promise<{ schemaVersion: number, memoriesCount: number }> => {
+    const store = await openDb(file)
+    // Полный счёт после подъёма: у migrated-базы все строки имеют один из трёх
+    // статусов, stats().total совпадает с COUNT(*) nodes.
+    const stats = await store.stats()
+    return { schemaVersion: SCHEMA_VERSION, memoriesCount: stats.total }
   }
 
   /**
@@ -1946,6 +1975,8 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
       registry: () => registryView,
       dictionaryLanguages: languagesWithDictionary,
       baseStates,
+      schemaCurrent: SCHEMA_VERSION,
+      upgradeBase,
       palaceLanguage: palaceLanguageState,
       writeBaseLabels,
       convertBases,

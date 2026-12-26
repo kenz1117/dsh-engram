@@ -1,7 +1,7 @@
 /* 0.13 modern console shell.
-   Semantic tokens derive from host aliases; no product hex values are introduced here. */
-
-:root {
+   Semantic tokens derive from host aliases; no product hex values are introduced here.
+   挂在 .panelRoot 上而不是 :root——裸 :root 在 CSS modules 里是全局的，会把未加前缀的名字写到宿主根节点。 */
+.panelRoot {
   --engram-surface: var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-base));
   --engram-surface-raised: var(--dsw-alias-bg-base, var(--dsw-alias-bg-layer-1));
   --engram-border: var(--dsw-alias-border-l2);
@@ -14,7 +14,7 @@
   --engram-accent-grad: var(--brand-grad);
   --engram-success: var(--dsw-alias-state-success-primary, var(--dsw-alias-label-primary));
   --engram-warning: var(--dsw-alias-state-warn-primary, var(--dsw-alias-label-secondary));
-  --engram-danger: var(--dsw-alias-state-danger-primary, var(--dsw-alias-label-secondary));
+  --engram-danger: var(--dsw-alias-state-error-primary, var(--dsw-alias-label-secondary));
   --engram-focus: color-mix(in srgb, var(--engram-accent) 55%, var(--engram-text));
   --engram-shadow: 0 16px 40px -24px color-mix(in srgb, var(--engram-text) 28%, transparent);
 }

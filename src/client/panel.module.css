@@ -5,8 +5,8 @@
    微距离（≤6px）+ 微时长（180-260ms），列表入场 stagger 24ms。
    prefers-reduced-motion 全局关停。 */
 
-/* ---------- 设计令牌 ---------- */
-:root {
+/* ---------- 设计令牌（只挂在 .panelRoot 上：裸 :root 会把这些未加前缀的名字写到宿主根节点） ---------- */
+.panelRoot {
   /* 动画曲线与时长 */
   --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
@@ -67,20 +67,17 @@
    光斑视觉在面板外，但绘制面不溢出（旧版负偏移需要 overflow:hidden，会吞掉 sticky 浮层的滚动参照）。
    isolation 建立 stacking context，z-index:-1 让水印垫在流内容之下、panel 背景之上。
    prefers-reduced-motion 时关掉呼吸动画但保留静态展示。 */
-.panel::before { content: ''; position: absolute; inset: 0; background: radial-gradient(240px 240px at calc(100% - 120px) 100px, color-mix(in srgb, var(--brand-1) 85%, transparent) 0%, transparent 72%); opacity: 0.32; filter: blur(40px); pointer-events: none; z-index: -1; animation: watermarkBreath 20s var(--ease-in-out) infinite alternate; }
+.panel::before { content: ''; position: absolute; inset: 0; background: radial-gradient(240px 240px at calc(100% - 120px) 100px, color-mix(in srgb, var(--brand-1) 85%, transparent) 0%, transparent 72%); opacity: 0.32; filter: blur(40px); pointer-events: none; z-index: -1; /* 静态：整面板 40px 模糊的无限动画是常驻的合成器负担（0.13.24 起不再呼吸）。 */ }
 .panel::after { content: ''; position: absolute; inset: 0; background: radial-gradient(210px 210px at calc(0% + 80px) calc(100% - 60px), color-mix(in srgb, var(--brand-2) 80%, transparent) 0%, transparent 72%); opacity: 0.16; filter: blur(48px); pointer-events: none; z-index: -1; }
-@keyframes watermarkBreath {
-  from { opacity: 0.26; }
-  to   { opacity: 0.38; }
-}
 @media (prefers-reduced-motion: reduce) {
   .panel::before { animation: none; }
 }
-/* 全局动效关停：保留状态切换，但去掉位移/缩放/淡入。!important 是刻意的——
-   裸通配选择器打不过宿主的任何类选择器规则，不加保证就会被宿主主题盖掉
-   （biome 曾把整块当 noImportantStyles 违规删除，对抗审查抓回）。 */
+/* 面板内动效关停：保留状态切换，但去掉位移/缩放/淡入。!important 是刻意的——
+   选择器打不过宿主的类选择器规则，不加保证就会被宿主主题盖掉
+   （biome 曾把整块当 noImportantStyles 违规删除，对抗审查抓回）。
+   只作用于 .panelRoot 之内：裸通配 `*` 是全局的，会把整个宿主的动效一起关掉。 */
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
+  .panelRoot, .panelRoot *, .panelRoot *::before, .panelRoot *::after {
     /* biome-ignore lint/complexity/noImportantStyles: 无障碍覆盖需要压过宿主主题的类选择器规则 */
     animation-duration: 0.01ms !important;
     /* biome-ignore lint/complexity/noImportantStyles: 同上 */
@@ -101,16 +98,6 @@
 @keyframes panelIn {
   from { opacity: 0; transform: translateY(6px); filter: blur(2px); }
   to   { opacity: 1; transform: none; filter: blur(0); }
-}
-
-/* 全局动效关停：保留状态切换，但去掉位移/缩放/淡入。 */
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: 0.01ms;
-    animation-iteration-count: 1;
-    transition-duration: 0.01ms;
-    scroll-behavior: auto;
-  }
 }
 
 /* ---------- Header（单行两端对齐：左 scope 三宫格 / 右 到期角标+重访+导出；按设置弹窗 ~600px 内容区设计，无品牌装饰） ---------- */
@@ -151,7 +138,7 @@
 .drawerTitle h3 { margin: 0; font-size: var(--fs-display); font-weight: 600; color: var(--dsw-alias-label-primary); }
 .drawerTitle span { font-size: var(--fs-micro); color: var(--dsw-alias-label-tertiary); font-family: ui-monospace, "SF Mono", Menlo, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
 .drawerClose { width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center; border-radius: var(--radius-control); background: transparent; border: 1px solid transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; transition: background var(--dur-fast) var(--ease-spring), color var(--dur-fast) var(--ease-spring), border-color var(--dur-fast) var(--ease-spring); }
-.drawerClose:hover { background: var(--dsw-alias-fill-tsp-secondary); border-color: var(--dsw-alias-border-l2); color: var(--dsw-alias-label-primary); }
+.drawerClose:hover { background: var(--dsw-alias-bg-skeleton); border-color: var(--dsw-alias-border-l2); color: var(--dsw-alias-label-primary); }
 .drawerClose svg { display: block; }
 /* overflow-wrap 继承到全部子孙：长 ASCII 串（payments[].createdAt 等）在任意层都兜底折行，不再撑宽容器。 */
 .drawerBody { flex: 1; min-height: 0; min-width: 0; overflow-y: auto; overflow-x: hidden; padding: var(--space-4); scrollbar-width: none; overflow-wrap: anywhere; }
@@ -170,17 +157,17 @@
 .importScrim { position: absolute; inset: 0; background: color-mix(in srgb, var(--dsw-alias-label-primary) 18%, transparent); animation: scrimIn var(--dur-base) var(--ease-spring) both; }
 .importLayer .drawer { position: relative; width: min(640px, 100%); max-height: min(640px, calc(100vh - 96px)); }
 .importSummary { margin: 0 0 var(--space-3); font-size: var(--fs-body); color: var(--dsw-alias-label-secondary); line-height: 1.6; overflow-wrap: anywhere; }
-.importRedactedNotice { margin: 0 0 var(--space-3); padding: 6px 10px; border-radius: var(--radius-control); font-size: var(--fs-body); line-height: 1.6; color: var(--dsw-alias-state-warning-primary, #b26a00); background: color-mix(in srgb, var(--dsw-alias-state-warning-primary, #b26a00) 8%, transparent); }
+.importRedactedNotice { margin: 0 0 var(--space-3); padding: 6px 10px; border-radius: var(--radius-control); font-size: var(--fs-body); line-height: 1.6; color: var(--dsw-alias-state-warn-primary, #b26a00); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #b26a00) 8%, transparent); }
 .importList { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .importRow { list-style: none; margin: 0; padding: 0; }
 .importRowMain { display: flex; align-items: flex-start; gap: var(--space-2); padding: 6px 8px; border-radius: var(--radius-control); cursor: pointer; transition: background var(--dur-fast) var(--ease-spring); }
-.importRowMain:hover { background: var(--dsw-alias-fill-tsp-secondary); }
+.importRowMain:hover { background: var(--dsw-alias-bg-skeleton); }
 .importRowMain input[type='checkbox'] { margin-top: 3px; flex-shrink: 0; accent-color: var(--dsw-alias-brand-primary); }
 .importRowDisabled { cursor: default; opacity: 0.55; }
 .importRowDisabled:hover { background: transparent; }
 .importBadge { flex-shrink: 0; margin-top: 1px; padding: 1px 6px; border-radius: 999px; font-size: var(--fs-micro); line-height: 1.5; border: 1px solid transparent; }
 .importBadge_new { color: var(--dsw-alias-state-success-primary, #2e7d32); border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #2e7d32) 35%, transparent); }
-.importBadge_duplicate { color: var(--dsw-alias-state-warning-primary, #b26a00); border-color: color-mix(in srgb, var(--dsw-alias-state-warning-primary, #b26a00) 35%, transparent); }
+.importBadge_duplicate { color: var(--dsw-alias-state-warn-primary, #b26a00); border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #b26a00) 35%, transparent); }
 .importBadge_conflict { color: var(--dsw-alias-state-error-primary, #c62828); border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #c62828) 35%, transparent); }
 .importContent { flex: 1; min-width: 0; font-size: var(--fs-body); color: var(--dsw-alias-label-primary); line-height: 1.55; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .importKeepRow { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--dsw-alias-border-l2); font-size: var(--fs-body); color: var(--dsw-alias-label-secondary); cursor: pointer; }
@@ -205,22 +192,19 @@
 .input { height: 30px; padding: 0 10px; background-color: color-mix(in srgb, var(--dsw-alias-label-tertiary) 7%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-label-primary); border: 1px solid transparent; border-radius: 8px; font-size: 12px; line-height: 1; transition: border-color var(--dur-fast) var(--ease-spring), box-shadow var(--dur-fast) var(--ease-spring), background-color var(--dur-fast) var(--ease-spring); }
 .input::placeholder { color: var(--dsw-alias-label-tertiary); }
 .input:hover { background-color: color-mix(in srgb, var(--dsw-alias-label-tertiary) 11%, var(--dsw-alias-bg-layer-1)); border-color: var(--dsw-alias-border-l2); }
-.input:focus-visible { outline: none; background-color: var(--dsw-alias-bg-layer-1); border-color: var(--dsw-alias-brand-primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary) 15%, transparent); }
+.input:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; background-color: var(--dsw-alias-bg-layer-1); border-color: var(--dsw-alias-brand-primary); }
 /* 全交互面焦点环（v0.9.x 整体视觉升级）：除 .input 外，所有按钮/tab/分段/chip/pill 都缺 :focus-visible，
    键盘用户看不出光标位置、视觉验收标准也不同。下面统一补齐：边框改品牌色 + 3px halo，
    与 .input 的输入态视觉签名一致。prefers-reduced-motion 由根规则自然兜底。 */
-button:focus-visible, a:focus-visible,
-.segItem:focus-visible, .chip:focus-visible,
-.pill:focus-visible, .drawerClose:focus-visible, .itemCheck:focus-visible,
-.exportItem:focus-visible, .roomIndexRow:focus-visible,
-.refurbBadge:focus-visible, .entityRow:focus-visible, .tourStop:focus-visible {
-  outline: none;
-  border-color: var(--dsw-alias-brand-primary);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary) 15%, transparent);
+.panelRoot :is(button, a, [role="button"], summary):focus-visible,
+.panelRoot :is(.segItem, .chip, .pill, .drawerClose, .itemCheck,
+  .exportItem, .roomIndexRow, .refurbBadge, .entityRow, .tourStop):focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary);
+  outline-offset: 2px;
 }
 .search { flex: 1 1 220px; min-width: 160px; }
 /* 工具条卡（v0.8.9）：过滤 chips / 搜索 / 计数收进一个有表面的容器,告别裸元素。 */
-.toolbarCard { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-soft); border-radius: var(--radius-card); margin-bottom: var(--space-3); }
+.toolbarCard { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--radius-card); margin-bottom: var(--space-3); }
 .searchBox { position: relative; display: inline-flex; align-items: center; flex: 1 1 240px; min-width: 220px; }
 .searchBox svg { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); width: 14px; height: 14px; fill: none; stroke: var(--dsw-alias-label-tertiary); stroke-width: 1.75; stroke-linecap: round; pointer-events: none; }
 .searchBox .input { width: 100%; padding-left: 30px; }
@@ -234,7 +218,7 @@ select.input { padding-right: 28px; appearance: none; }
 .selectWrap:focus-within svg { stroke: var(--dsw-alias-brand-primary); }
 
 /* ---------- Segmented Control（scope 与 select-style 过滤） ---------- */
-.segGroup { display: inline-flex; padding: 2px; background: var(--dsw-alias-fill-tsp-secondary); border-radius: 9px; gap: 2px; position: relative; }
+.segGroup { display: inline-flex; padding: 2px; background: var(--dsw-alias-bg-skeleton); border-radius: 9px; gap: 2px; position: relative; }
 .segItem { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 10px; background: transparent; color: var(--dsw-alias-label-tertiary); border: 0; border-radius: 7px; cursor: pointer; font-size: var(--fs-body); line-height: 1; transition: color var(--dur-fast) var(--ease-spring), transform 80ms var(--ease-spring); position: relative; z-index: 1; white-space: nowrap; }
 .segItem:hover { color: var(--dsw-alias-label-secondary); }
 .segItem:active { transform: scale(0.96); }
@@ -425,6 +409,12 @@ select.input { padding-right: 28px; appearance: none; }
   to   { opacity: 1; transform: none; }
 }
 .panelCard + .panelCard { animation-delay: 60ms; }
+/* 纵向堆叠的卡片列（系统页各节）：节 = 标题 + 卡片。标题自带的 margin-bottom 负责
+   「标题 → 自己的卡片」；这里只补「上一张卡片 → 下一个标题」的间距，两级间距不叠加。
+   不能写进 `.panelCard + .panelCard`：总览右栏的 .sideCol 自带 flex gap，会给它叠加成双倍。 */
+.cardStack { display: flex; flex-direction: column; }
+.cardStack > .panelCard + .sectionHead { margin-top: var(--space-5); }
+.cardStack > .panelCard + .panelCard { margin-top: var(--space-4); }
 
 /* ---------- 召回测试台 ---------- */
 .benchBar { display: flex; gap: var(--space-2); margin-bottom: var(--space-3); }
@@ -440,7 +430,7 @@ select.input { padding-right: 28px; appearance: none; }
 .benchList > .benchRow:last-child { border-bottom: 0; }
 .benchRow:hover { background: var(--dsw-alias-bg-layer-1); }
 .benchHead { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
-.viaChip { color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-fill-tsp-secondary); font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: var(--fs-tag); padding: 0 6px; height: 16px; line-height: 16px; border-radius: 4px; }
+.viaChip { color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-skeleton); font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: var(--fs-tag); padding: 0 6px; height: 16px; line-height: 16px; border-radius: 4px; }
 .benchScore { margin-left: auto; color: var(--dsw-alias-label-tertiary); font-size: var(--fs-micro); font-variant-numeric: tabular-nums; }
 .benchContent { margin: var(--space-2) 0; color: var(--dsw-alias-label-primary); font-size: var(--fs-body); line-height: 1.55; word-break: break-word; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 
@@ -493,7 +483,7 @@ select.input { padding-right: 28px; appearance: none; }
 
 /* ---------- 隐私元数据（今日速览页脚） ---------- */
 .telePrivacy { position: relative; display: inline-flex; align-items: center; gap: var(--space-1); padding: 4px 8px; border-radius: var(--radius-control); font-size: var(--fs-micro); color: var(--dsw-alias-label-tertiary); background: transparent; border: 1px solid transparent; cursor: help; transition: background var(--dur-fast) var(--ease-spring), color var(--dur-fast) var(--ease-spring), border-color var(--dur-fast) var(--ease-spring); outline: none; align-self: center; }
-.telePrivacy:hover, .telePrivacy:focus-visible { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-fill-tsp-secondary); border-color: var(--dsw-alias-border-l2); }
+.telePrivacy:hover, .telePrivacy:focus-visible { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-skeleton); border-color: var(--dsw-alias-border-l2); }
 .telePrivacy svg { flex: none; opacity: 0.85; }
 .telePrivacyHint { white-space: nowrap; }
 /* tooltip 从标题上方弹出：该元素贴着卡片底行，向下弹会压住下一张卡（常驻画像）；tip 本体样式 = 浮层小卡。 */
@@ -631,7 +621,7 @@ select.input { padding-right: 28px; appearance: none; }
 .jevMuted { font-size: var(--fs-micro); color: var(--dsw-alias-label-tertiary); line-height: 1.5; }
 /* 配置键标注（#61）：面板项旁边直接写出 cordis.yml 里的键名，两边能对上号。
    等宽 + 极淡：它是指路，不是正文，不该跟标签抢注意力。 */
-.cfgKey { font-family: var(--dsw-font-mono, ui-monospace); font-size: var(--fs-micro); color: var(--dsw-alias-label-tertiary); opacity: 0.75; }
+.cfgKey { font-family: var(--ds-font-family-code); font-size: var(--fs-micro); color: var(--dsw-alias-label-tertiary); opacity: 0.75; }
 /* Строка состояния связи: параметры проверки и её последний замер.
    Цифры моноширинные по разрядам, чтобы «1 200 мс» не дёргало соседние слова. */
 .jevCheck { display: flex; flex-direction: column; gap: var(--space-1); font-size: var(--fs-micro); color: var(--dsw-alias-label-tertiary); line-height: 1.5; font-variant-numeric: tabular-nums; }
@@ -684,7 +674,7 @@ select.input { padding-right: 28px; appearance: none; }
 .heroStatValue { font-size: var(--fs-ctrl); font-weight: 600; color: var(--dsw-alias-label-primary); font-variant-numeric: tabular-nums; line-height: 1; }
 .heroFootDivider { width: 1px; height: 12px; background: var(--dsw-alias-border-l2); flex: none; }
 .metric { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding-right: var(--space-5); }
-.metric + .metric { border-left: 1px solid var(--dsw-alias-border-soft); padding-left: var(--space-5); padding-right: 0; }
+.metric + .metric { border-left: 1px solid var(--dsw-alias-border-l1); padding-left: var(--space-5); padding-right: 0; }
 .metricLabel { font-size: var(--fs-micro); color: var(--dsw-alias-label-tertiary); white-space: nowrap; letter-spacing: 0.02em; }
 /* 主指标 32px：与宿主 KPI 卡同级；sparkline 在数字下方 */
 .metricValue { font-size: 32px; line-height: 1.05; font-weight: 600; letter-spacing: -0.02em; color: var(--dsw-alias-label-primary); font-variant-numeric: tabular-nums; }
@@ -700,7 +690,7 @@ select.input { padding-right: 28px; appearance: none; }
 .ring svg { display: block; transform: rotate(-90deg); }
 .ring b { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
 /* 环独立小卡：淡底 + 描边 + 内边距,与 KPI 区隔。 */
-.ringCard { background: color-mix(in srgb, var(--dsw-alias-bg-card, var(--dsw-alias-bg-layer-1)) 70%, transparent); border: 1px solid var(--dsw-alias-border-soft); border-radius: var(--radius-card); padding: var(--space-4) var(--space-5); display: flex; flex-direction: column; align-items: center; }
+.ringCard { background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 70%, transparent); border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--radius-card); padding: var(--space-4) var(--space-5); display: flex; flex-direction: column; align-items: center; }
 .ringLabel { display: block; text-align: center; font-size: var(--fs-micro); color: var(--dsw-alias-label-tertiary); margin-top: 4px; letter-spacing: 0.02em; }
 /* HealthRing 容器：flex 居中堆叠（SVG + ringLabel），修复原未定义时 ringLabel 跑出 SVG 右侧的 bug。 */
 .ringWrap { display: flex; flex-direction: column; align-items: center; gap: 4px; }
@@ -713,7 +703,7 @@ select.input { padding-right: 28px; appearance: none; }
 .meter.conf i { background: var(--dsw-alias-state-success-primary); }
 
 /* ---------- 房间色相（五间房各一色；pill 与房间目录共用） ---------- */
-:root {
+.panelRoot {
   --room-fact: #3b6ef5;
   --room-preference: #a45cf0;
   --room-decision: #16a394;
@@ -721,7 +711,7 @@ select.input { padding-right: 28px; appearance: none; }
   --room-skill: #d94f8a;
 }
 @media (prefers-color-scheme: dark) {
-  :root {
+  .panelRoot {
     --room-fact: #6b96ff;
     --room-preference: #bb86f7;
     --room-decision: #3fc7b5;
@@ -730,7 +720,7 @@ select.input { padding-right: 28px; appearance: none; }
   }
 }
 /* 实体类别色点：与房间色相同一套做法——色值只在 CSS 里定一份，JS 侧只引用变量名。 */
-:root {
+.panelRoot {
   --entity-person: #5b8def;
   --entity-project: #e08a2e;
   --entity-tool: #3cb489;
@@ -797,7 +787,7 @@ select.input { padding-right: 28px; appearance: none; }
 /* 宫殿自己的日志：路径、体积和清理按钮。宿主会话日志不在这里出现。 */
 .logStorage { display: flex; flex-direction: column; gap: 6px; margin-bottom: var(--space-3); padding: var(--space-2) var(--space-3); border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--radius-control); background: var(--dsw-alias-bg-layer-1); }
 .logStorageMain { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; }
-.logStoragePath { font-size: var(--fs-micro); color: var(--dsw-alias-label-tertiary); font-family: var(--dsw-font-mono, ui-monospace); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.logStoragePath { font-size: var(--fs-micro); color: var(--dsw-alias-label-tertiary); font-family: var(--ds-font-family-code); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .logStorageSize { font-size: var(--fs-body); color: var(--dsw-alias-label-primary); font-weight: 600; font-variant-numeric: tabular-nums; }
 .logStorageMain .button { margin-left: auto; }
 .logStorageParts { display: flex; gap: var(--space-3); flex-wrap: wrap; }
@@ -929,7 +919,7 @@ select.input { padding-right: 28px; appearance: none; }
 .opsField { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
 .opsFieldRow { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
 /* Пояснение, свёрнутое по клику: длинный текст не должен занимать первый экран. */
-.opsDetails { border: 1px solid var(--dsw-alias-border-soft); border-radius: var(--radius-control); padding: var(--space-2) var(--space-3); background: var(--dsw-alias-bg-layer-1); }
+.opsDetails { border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--radius-control); padding: var(--space-2) var(--space-3); background: var(--dsw-alias-bg-layer-1); }
 .opsDetails summary { cursor: pointer; font-size: var(--fs-micro); color: var(--dsw-alias-label-tertiary); list-style-position: inside; }
 .opsDetails summary:hover { color: var(--dsw-alias-label-primary); }
 .opsDetails[open] summary { margin-bottom: var(--space-2); color: var(--dsw-alias-label-secondary); }
@@ -970,14 +960,15 @@ select.input { padding-right: 28px; appearance: none; }
    обрезала бы его. Высоту задаёт поле в момент открытия: свободное место по стороне.
    Полоса прокрутки своя и постоянная: у «тонкой» системной полосы ползунок появляется
    только под курсором, и список выглядел бы необрезаемым, хотя в нём сорок шесть строк. */
-.dictLangList { position: fixed; z-index: 60; box-sizing: border-box; overflow-y: auto; overscroll-behavior: contain; padding: 4px; background: var(--dsw-alias-bg-base); border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; box-shadow: 0 12px 32px -12px color-mix(in srgb, var(--dsw-alias-label-primary) 34%, transparent); }
+/* 这个下拉 portal 到 document.body，不在 .panelRoot 之下——它用到的面板变量要就地补一份（只有 --fs-micro）。 */
+.dictLangList { position: fixed; z-index: 60; box-sizing: border-box; overflow-y: auto; overscroll-behavior: contain; padding: 4px; font-size: var(--fs-micro, 11px); background: var(--dsw-alias-bg-base); border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; box-shadow: 0 12px 32px -12px color-mix(in srgb, var(--dsw-alias-label-primary) 34%, transparent); }
 .dictLangList::-webkit-scrollbar { width: 10px; }
 .dictLangList::-webkit-scrollbar-track { background: transparent; }
 .dictLangList::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 6px; background: color-mix(in srgb, var(--dsw-alias-label-tertiary) 50%, transparent); background-clip: content-box; }
 .dictLangList::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--dsw-alias-label-secondary) 65%, transparent); background-clip: content-box; }
 .dictLangOption { display: flex; align-items: baseline; gap: 8px; width: 100%; padding: 4px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: var(--fs-micro); line-height: 1.5; text-align: left; cursor: pointer; }
 .dictLangOption[data-active='true'] { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, var(--dsw-alias-bg-layer-1)); }
-.dictLangOptionCode { margin-left: auto; color: var(--dsw-alias-label-tertiary); font-family: var(--dsw-font-mono, ui-monospace); font-size: 10px; text-transform: uppercase; }
+.dictLangOptionCode { margin-left: auto; color: var(--dsw-alias-label-tertiary); font-family: var(--ds-font-family-code, ui-monospace); font-size: 10px; text-transform: uppercase; }
 .dictLangEmpty { margin: 0; padding: 6px 8px; color: var(--dsw-alias-label-tertiary); font-size: var(--fs-micro); line-height: 1.5; }
 .regGuard { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-3); color: var(--dsw-alias-label-secondary); font-size: var(--fs-micro); cursor: pointer; }
 .regGuard input { accent-color: var(--dsw-alias-brand-primary); cursor: pointer; }
@@ -1021,7 +1012,7 @@ select.input { padding-right: 28px; appearance: none; }
 .baseRunScope { flex-basis: 100%; }
 /* Перехват последней починки: что вызвано и что ответило. Моноширинным — здесь важен
    не текст, а факт: имена маршрутов и числа не должны разъезжаться по ширине. */
-.baseRunTrace { margin: var(--space-2) 0 0; color: var(--dsw-alias-label-secondary); font-family: var(--dsw-font-mono, ui-monospace); font-size: var(--fs-micro); line-height: 1.5; word-break: break-word; }
+.baseRunTrace { margin: var(--space-2) 0 0; color: var(--dsw-alias-label-secondary); font-family: var(--ds-font-family-code); font-size: var(--fs-micro); line-height: 1.5; word-break: break-word; }
 
 /* ---------- Оверлеи панели: экран поверх всего окна плагина ----------
    .overlayHost — пустой якорь портала (высоты не занимает). Сам экран позиционируется fixed,

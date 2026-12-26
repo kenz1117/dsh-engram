@@ -51,6 +51,8 @@ interface JobsList {
 interface GovernanceViewProps {
   readonly t: T
   readonly scope: 'user' | 'project' | 'shared'
+  /** 项目宫殿选择器（仅作重载依赖；注入在 api() 里做）。 */
+  readonly project: string | null
   readonly reloadTick: number
   readonly onChanged: () => void
 }
@@ -62,13 +64,16 @@ interface GovernanceAction {
   readonly loserId?: string
 }
 
-export function GovernanceView({ t, scope, reloadTick, onChanged }: GovernanceViewProps): ReactElement {
+export function GovernanceView({ t, scope, project, reloadTick, onChanged }: GovernanceViewProps): ReactElement {
   const path = `governance?scope=${scope}&limit=50&tick=${String(reloadTick)}`
-  const { data, failed, reload } = useApi<GovernanceList>(path)
+  // project 进 deps：follow 模式选择器就绪（或抑制解除）后恰好重发一次（U4）。
+  const { data, failed, reload } = useApi<GovernanceList>(path, [project])
   const jobs = useApi<JobsList>('jobs?limit=20')
   const [busy, setBusy] = useState<string | null>(null)
   const [failedAction, setFailedAction] = useState<string | null>(null)
   const items = data?.items ?? []
+  /** 服务器侧总数：超过本页条数时如实显示「显示 N / 共 M」（U8），不做分页。 */
+  const total = data?.total ?? null
 
   const act = (body: GovernanceAction, key: string): void => {
     if (busy !== null) return
@@ -118,7 +123,10 @@ export function GovernanceView({ t, scope, reloadTick, onChanged }: GovernanceVi
             <span className={styles.sectionHint}>{t('governanceHint')}</span>
           </div>
           <div className={styles.toolbarRow}>
-            <span className={styles.toolbarCount}>{t('governanceCount', { n: items.length })}</span>
+            {/* 服务器给了 total 且大于本页条数时显示「显示 N / 共 M」，否则保持原计数（U8）。 */}
+            <span className={styles.toolbarCount}>{total !== null && total > items.length
+              ? t('listShowingTotal', { shown: items.length, total })
+              : t('governanceCount', { n: items.length })}</span>
             {jobs.data !== null && (
               <span className={styles.toolbarCount}>
                 {t('attentionJobsQueued', { n: jobs.data.summary.queued })}
@@ -126,7 +134,9 @@ export function GovernanceView({ t, scope, reloadTick, onChanged }: GovernanceVi
               </span>
             )}
           </div>
-          {items.length === 0 && <EmptyState title={t('governanceEmpty')} />}
+          {/* 加载与空态分开：数据没回来不画「没有待处置矛盾」（U2）。 */}
+          {data !== null && items.length === 0 && <EmptyState title={t('governanceEmpty')} />}
+          {data === null && <div className={styles.expandLoading}>{t('loading')}</div>}
           <div className={styles.govList}>
             {items.map(pair => {
               const pairKey = `${String(pair.first.id)}:${String(pair.second.id)}`

@@ -12,11 +12,12 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import type { ReactElement } from 'react'
 import { createPortal } from 'react-dom'
 import styles from '../../panel.module.css'
-import { api } from '../../rpc.ts'
+import { api, isProjectResolvingError } from '../../rpc.ts'
 import { useApi } from '../../useApi.ts'
 import { usePersistedState, usePersistedString } from '../../UiStorage.ts'
 import type { ToastController } from '../../Toast.tsx'
 import { EmptyState, LoadFailedLine, Metric, SelectField, type T } from '../../ui/panel-kit.tsx'
+import { useDebouncedValue } from '../../ui/useDebouncedValue.ts'
 import {
   activityDetail,
   type ActivityRow,
@@ -63,10 +64,17 @@ export function LogPanel({ t, telemetry, project, onCleared }: {
     let cancelled = false
     api<{ operations: ActivityRow[] }>('activity?limit=50', undefined, true)
       .then((data) => { if (!cancelled) { setRows(data.operations); setFailed(null) } })
-      .catch((error: Error) => { if (!cancelled) setFailed(error.message) })
+      .catch((error: Error) => {
+        // 清单解析中：保持加载态（U4），选择器就绪后 project 变化会重取。
+        if (cancelled || isProjectResolvingError(error)) return
+        setFailed(error.message)
+      })
     api<LogStorageInfo>('log-info', undefined, true)
       .then((data) => { if (!cancelled) { setStorage(data); setStorageFailed(null) } })
-      .catch((error: Error) => { if (!cancelled) setStorageFailed(error.message) })
+      .catch((error: Error) => {
+        if (cancelled || isProjectResolvingError(error)) return
+        setStorageFailed(error.message)
+      })
     return () => { cancelled = true }
   }, [project, reloadTick])
   /** Очистка журнала: первый клик — вопрос, второй — действие (как у прочих удалений). */
@@ -533,6 +541,9 @@ function HistoryBackfillCard({ t, toast }: { t: T; toast: ToastController }): Re
   const [noCwd, setNoCwd] = usePersistedState<string>('backfill.noCwd', 'false', ['false', 'true'])
   /** 辅助模型选择：'' = 自动（用当前在用的模型）；否则 `provider::model`。 */
   const [modelChoice, setModelChoice] = usePersistedString('backfill.model', '')
+  // U10：数字输入防抖——每敲一个键不重发一次估算请求，250ms 静默后才取数。
+  const debTurns = useDebouncedValue(maxTurns, 250)
+  const debTotal = useDebouncedValue(maxTotal, 250)
   const [models, setModels] = useState<ModelsView | null>(null)
   const [estimate, setEstimate] = useState<BackfillEstimateView | null>(null)
   const [status, setStatus] = useState<BackfillStatusView | null>(null)
@@ -556,7 +567,7 @@ function HistoryBackfillCard({ t, toast }: { t: T; toast: ToastController }): Re
   })()
 
   const params = new URLSearchParams({
-    days, maxTurnsPerSession: maxTurns, maxTotalTurns: maxTotal,
+    days, maxTurnsPerSession: debTurns, maxTotalTurns: debTotal,
     includeSubagents: subagents, includeSeeded: seeded, includeNoCwd: noCwd,
   })
   if (selection !== undefined) {
@@ -866,6 +877,9 @@ function hostOf(endpoint: string): string {
 
 function JevConfigCard({ t, toast }: { t: T; toast: ToastController }): React.ReactElement {
   const [view, setView] = useState<JevPanelView | null>(null)
+  /** 初次读取失败的原因（U3）：失败与「读取中」互斥，失败给可用的重试。 */
+  const [loadFailed, setLoadFailed] = useState<string | null>(null)
+  const [loadTick, setLoadTick] = useState(0)
   const [enabled, setEnabled] = useState(false)
   const [provider, setProvider] = useState('')
   const [protocol, setProtocol] = useState<JevProtocol>('systemone')
@@ -898,12 +912,18 @@ function JevConfigCard({ t, toast }: { t: T; toast: ToastController }): React.Re
         setEndpoint(data.endpoint ?? '')
         setModel(data.model ?? '')
         setTimeoutMs(String(data.timeoutMs))
+        setLoadFailed(null)
       })
-      .catch((error: Error) => { if (!cancelled) toast.push('error', `${t('jevLoadFailed')}: ${error.message}`) })
+      .catch((error: Error) => {
+        if (cancelled) return
+        // 失败留在卡片上（带重试），别只飘一个 toast——否则永远停在「读取中」（U3）。
+        setLoadFailed(error.message)
+        toast.push('error', `${t('jevLoadFailed')}: ${error.message}`)
+      })
     return () => { cancelled = true }
     // 依赖 toast.push（稳定引用）而非整个 toast 对象——曾构成死循环：加载失败弹
     // toast → 父组件重渲染 → toast 对象换新 → effect 重触发 → 再弹（审计 N19）。
-  }, [t, toast.push])
+  }, [t, toast.push, loadTick])
 
   /** 所选提供商的端点模板：按当前协议取 System One 或 chat/completions 推导值。 */
   const templateOf = (id: string, forProtocol: JevProtocol): string => {
@@ -1024,7 +1044,11 @@ function JevConfigCard({ t, toast }: { t: T; toast: ToastController }): React.Re
       .finally(() => { setTesting(false) })
   }
 
-  if (view === null) return <span className={styles.jevMuted}>{t('loading')}</span>
+  if (view === null) {
+    return loadFailed !== null
+      ? <LoadFailedLine t={t} msg={`${t('jevLoadFailed')}: ${loadFailed}`} onRetry={() => { setLoadTick(value => value + 1) }} />
+      : <span className={styles.jevMuted}>{t('loading')}</span>
+  }
 
   const selected = (view.providers ?? []).find(item => item.id === provider)
   // Suggestions: the provider's live list once loaded, otherwise the models from its DSH settings.
@@ -1240,6 +1264,10 @@ interface RegistryBase {
   readonly dims: readonly number[]
   readonly checked: boolean
   readonly problems: readonly { readonly kind: string, readonly detail: string }[]
+  /** 0.13.24：库文件自报的 schema 版本；null/缺省 = 未知（旧服务端不下发）。 */
+  readonly schemaVersion?: number | null
+  /** 0.13.24：nodes 表真实行数（旧 schema 也能数出来）；null/缺省 = 未知。 */
+  readonly memoriesCount?: number | null
 }
 
 interface RegistrySnapshot {
@@ -1291,6 +1319,11 @@ interface RegistrySnapshot {
   readonly pendingBases: number
   /** Подключён ли пересчёт векторов (этап 2 блока Б). */
   readonly convertAvailable: boolean
+  /**
+   * 0.13.24: актуальная версия схемы, которую умеет этот плагин. Поле терпит
+   * отсутствие (клиент новее сервера): тогда «устаревших» баз не показываем вовсе.
+   */
+  readonly schemaCurrent?: number
 }
 
 interface PalaceLanguageOption {
@@ -1347,7 +1380,7 @@ function languageLabel(code: string, known: readonly PalaceLanguageOption[], loc
   return label === undefined || label === '' ? code.toUpperCase() : label
 }
 
-function PalaceLanguageCard({ t, snapshot, onReload, blockRefs, toast }: {
+function PalaceLanguageCard({ t, snapshot, onReload, blockRefs, toast, onChanged }: {
   readonly t: T
   /** Снимок обслуживания: язык, модель, базы. */
   readonly snapshot: RegistrySnapshot
@@ -1355,6 +1388,8 @@ function PalaceLanguageCard({ t, snapshot, onReload, blockRefs, toast }: {
   readonly onReload: () => void | Promise<void>
   /** Узел блока для верхней навигации по странице обслуживания. */
   readonly blockRefs?: { readonly current: Record<string, HTMLElement | null> }
+  /** 0.13.24：升级成功后的全局刷新信号（reloadTick），让其它卡片计数跟着走；缺席可省。 */
+  readonly onChanged?: (() => void) | undefined
   /**
    * Общий контроллер тостов секции. Своего здесь быть не должно: вьюпорт тостов
    * смонтирован один, в EngramSection, — приватный экземпляр рендерил уведомления
@@ -1383,6 +1418,16 @@ function PalaceLanguageCard({ t, snapshot, onReload, blockRefs, toast }: {
    * изменилась после нажатия, значит нажатие не дошло до обработчика.
    */
   const [lastRepair, setLastRepair] = useState<string | null>(null)
+  /**
+   * 0.13.24：ручное обновление устаревшей базы. upgrading — какой файл едет (он же
+   * замок от двойного нажатия), отказ остаётся строкой у кнопки: тост унёс бы причину.
+   */
+  const [upgrading, setUpgrading] = useState<string | null>(null)
+  const [upgradeFailed, setUpgradeFailed] = useState<{ readonly file: string; readonly message: string } | null>(null)
+  const [upgradedText, setUpgradedText] = useState<string | null>(null)
+  /** Ответ после размонтирования не трогаем: состояние уже чужое. */
+  const unmountedRef = useRef(false)
+  useEffect(() => () => { unmountedRef.current = true }, [])
   /**
    * Язык, выбранный в блоке «Язык дворца», но ещё не записанный.
    *
@@ -1498,17 +1543,28 @@ function PalaceLanguageCard({ t, snapshot, onReload, blockRefs, toast }: {
     ? 'convert'
     : todo === 'none' ? 'ok' : 'repair'
 
+  /**
+   * 0.13.24: «всё в порядке» честно. Раньше зелёная подпись стояла рядом с «векторы:
+   * вперемешку» и непроверенными базами — противоречие на одной строке. Любое из этих
+   * обстоятельств — повод для нейтрального «требует внимания», а не для зелёного.
+   */
+  const basesNeedAttention = (snapshot.bases ?? []).some(base => !base.checked)
+    || snapshot.problems.length > 0
+    || snapshot.palace?.bases === 'mixed'
   const baseStateText = baseKind === 'convert'
     ? tt('baseStateConvert')
-    : baseKind === 'repair' ? tt('baseStateRepair') : tt('baseStateOk')
+    : baseKind === 'repair'
+      ? tt('baseStateRepair')
+      : basesNeedAttention ? tt('palaceVectorAttention') : tt('baseStateOk')
 
   /**
    * Цвет сообщения: у беды два оттенка — ремонт обычный, конвертация жирная, потому
    * что за ней стоит смена языка, а не только правка строк. Порядок в порядке
-   * зелёный: это не тревога, а ответ «делать нечего».
+   * зелёный: это не тревога, а ответ «делать нечего». «Требует внимания» — нейтральный
+   * серый (regHint): ни беды, ни праздника.
    */
   const baseStateClass = baseKind === 'ok'
-    ? styles.baseStateGood
+    ? (basesNeedAttention ? styles.regHint : styles.baseStateGood)
     : baseKind === 'convert' ? styles.baseStateAlarm : styles.baseStateBad
 
   /**
@@ -1638,9 +1694,10 @@ function PalaceLanguageCard({ t, snapshot, onReload, blockRefs, toast }: {
     const post = { method: 'POST' } as const
     void api<BaseRepairPart>('base-label', post)
       .then(async (labels) => {
-        steps.push(`base-label: меток ${labels.written.length}, отказов ${labels.failed.length}`)
+        // 0.13.24: строки трассировки — через словарь, а не по-русски вшитым текстом (U12).
+        steps.push(tt('repairStepLabel', { written: labels.written.length, failed: labels.failed.length }))
         const convert = await api<BaseRepairPart>('base-convert', post)
-        steps.push(`base-convert: пересчитано ${convert.converted ?? 0}, отказов ${convert.failed.length}`)
+        steps.push(tt('repairStepConvert', { converted: convert.converted ?? 0, failed: convert.failed.length }))
         const failures = [...labels.failed, ...convert.failed]
         const written = labels.written.length
         const converted = convert.converted ?? 0
@@ -1648,24 +1705,24 @@ function PalaceLanguageCard({ t, snapshot, onReload, blockRefs, toast }: {
         // потом. Длительность тоста — на случай, если человек смотрит не в панель.
         if (failures.length > 0) {
           const first = failures.map(row => row.error ?? '').find(text => text !== '') ?? ''
-          steps.push(first === '' ? `отказов ${failures.length}` : first)
+          steps.push(first === '' ? tt('repairStepFailedCount', { n: failures.length }) : first)
           toast.push('error', tt('baseRepairFailed', {
             error: first === '' ? tt('baseRepairFailedCount', { n: failures.length }) : first,
           }), TOAST_LONG_MS)
         } else if (written === 0 && converted === 0) {
           // Сервер не назвал ни одной ошибки, но и не сделал ничего. Молчать об этом
           // нельзя: для человека это выглядит как «кнопка не работает».
-          steps.push('ничего не сделано')
+          steps.push(tt('repairStepNothing'))
           toast.push('warning', tt('baseRepairNothing'), TOAST_LONG_MS)
         } else {
           toast.push('success', tt('baseRepairDone', { labels: written, converted }), TOAST_LONG_MS)
         }
-        steps.push(`${((Date.now() - began) / 1000).toFixed(1)} с`)
+        steps.push(tt('repairStepSeconds', { s: ((Date.now() - began) / 1000).toFixed(1) }))
         setLastRepair(tt('baseRepairTrace', { steps: steps.join(' → ') }))
         await onReload()
       })
       .catch((repairError: Error) => {
-        steps.push(`ошибка: ${repairError.message}`)
+        steps.push(tt('repairStepError', { message: repairError.message }))
         setLastRepair(tt('baseRepairTrace', { steps: steps.join(' → ') }))
         toast.push('error', tt('baseRepairFailed', { error: repairError.message }), TOAST_LONG_MS)
       })
@@ -1689,11 +1746,73 @@ function PalaceLanguageCard({ t, snapshot, onReload, blockRefs, toast }: {
       const versions = [...problem.detail.matchAll(/v(\d+)/g)].map(match => match[1] ?? '')
       const [found, expected] = versions
       if (found !== undefined && expected !== undefined) {
+        // База НОВЕЕ плагина — отдельная фраза с ясным действием (обновить плагин);
+        // «старее плагина» сюда не доходит: такие строки уходят в нейтральный блок.
+        if (Number(found) > Number(expected)) {
+          return tt('baseProblemSchemaNewer', { found: `v${found}`, expected: `v${expected}` })
+        }
         return tt('baseProblemSchemaVersion', { found: `v${found}`, expected: `v${expected}` })
       }
     }
     return problem.detail
   }
+
+  /**
+   * 0.13.24: расхождение версий схемы по machine-читаемому detail `v<found>→v<expected>`
+   * (см. base-census.ts). Для базы приоритет у её собственного поля schemaVersion
+   * (0.13.24), для ожидания — у schemaCurrent снимка; нет их — числа из detail.
+   * null — разобрать не удалось, показываем как прежде.
+   */
+  const schemaGapOf = (detail: string, foundOverride?: number | null): { readonly found: number; readonly expected: number } | null => {
+    const versions = [...detail.matchAll(/v(\d+)/g)].map(match => Number(match[1] ?? Number.NaN))
+    const foundDetail = versions[0]
+    const expectedDetail = versions[1]
+    if (foundDetail === undefined || expectedDetail === undefined) return null
+    const found = typeof foundOverride === 'number' ? foundOverride : foundDetail
+    const expected = typeof snapshot.schemaCurrent === 'number' ? snapshot.schemaCurrent : expectedDetail
+    return { found, expected }
+  }
+
+  /** Обновление устаревшей базы (POST base-upgrade): один файл за раз, отказ — строкой у кнопки. */
+  const upgradeBase = (file: string): void => {
+    if (upgrading !== null) return
+    setUpgrading(file)
+    setUpgradeFailed(null)
+    setUpgradedText(null)
+    void api<{ ok: boolean; file: string; schemaVersion: number; memoriesCount: number | null }>('base-upgrade', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ file }),
+    })
+      .then(async (answer) => {
+        if (unmountedRef.current) return
+        setUpgrading(null)
+        const done = tt('baseUpgraded', { version: answer.schemaVersion, n: answer.memoriesCount ?? 0 })
+        setUpgradedText(done)
+        toast.push('success', done)
+        await onReload()
+        onChanged?.()
+      })
+      .catch((cause: unknown) => {
+        if (unmountedRef.current) return
+        setUpgrading(null)
+        setUpgradeFailed({ file, message: cause instanceof Error ? cause.message : String(cause) })
+      })
+  }
+
+  /**
+   * 0.13.24: непроверенные базы, чья схема СТАРШЕ плагина. Это не беда, а отложенная
+   * работа: база доедет до текущей схемы при следующем открытии, поэтому красный
+   * список им не место — ниже идёт нейтральная строка с кнопкой «Обновить сейчас».
+   */
+  const outdatedBases = snapshot.bases.filter(base => {
+    if (base.checked) return false
+    const problem = base.problems.find(row => row.kind === 'schema-version')
+    if (problem === undefined) return false
+    const gap = schemaGapOf(problem.detail, base.schemaVersion)
+    return gap !== null && gap.found < gap.expected
+  })
+  const outdatedFiles = new Set(outdatedBases.map(base => base.file))
 
   const dialogueLabel = snapshot.palace?.dialogue == null
     ? tt('palaceDialogueNone')
@@ -1838,12 +1957,43 @@ function PalaceLanguageCard({ t, snapshot, onReload, blockRefs, toast }: {
               </table>
               </div>
               {snapshot.remote && <p className={styles.regNote}>{tt('registryRemote')}</p>}
-              {snapshot.problems.length > 0 && (
+              {/* 0.13.24: устаревшие базы — нейтральная строка с кнопкой, не красная тревога:
+                  данные на месте, обновление случится само при следующем открытии. */}
+              {outdatedBases.length > 0 && (
+                <div>
+                  {outdatedBases.map(base => {
+                    const problem = base.problems.find(row => row.kind === 'schema-version')
+                    const gap = problem === undefined ? null : schemaGapOf(problem.detail, base.schemaVersion)
+                    const memories = typeof base.memoriesCount === 'number' ? base.memoriesCount : base.rows
+                    return (
+                      <p key={base.file} className={styles.regNote}>
+                        {baseName(base.file)}:{' '}
+                        {gap !== null ? tt('baseOutdatedNote', { expected: `v${gap.expected}`, found: `v${gap.found}`, n: memories }) : ''}
+                        {upgrading !== null && <> · {tt('baseUpgrading')}</>}
+                        {upgrading === null && (
+                          <button type="button" className={styles.button}
+                            onClick={() => { upgradeBase(base.file) }}>
+                            {tt('baseUpgradeNow')}
+                          </button>
+                        )}
+                        {upgradeFailed !== null && upgradeFailed.file === base.file && (
+                          <span className={styles.regBad}> {upgradeFailed.message}</span>
+                        )}
+                      </p>
+                    )
+                  })}
+                  {upgradedText !== null && upgrading === null && <p className={styles.regNote}>{upgradedText}</p>}
+                </div>
+              )}
+              {/* Красный список: всё, кроме схемных расхождений устаревших баз (они выше). */}
+              {snapshot.problems.some(problem => problem.kind !== 'schema-version' || !outdatedFiles.has(problem.file)) && (
                 <ul className={styles.regBad}>
                   {snapshot.problems.map((problem, index) => (
-                    <li key={`${problem.file}-${String(index)}`}>
-                      {baseName(problem.file)}: {baseProblemText(problem)}
-                    </li>
+                    (problem.kind === 'schema-version' && outdatedFiles.has(problem.file))
+                      ? null
+                      : <li key={`${problem.file}-${String(index)}`}>
+                        {baseName(problem.file)}: {baseProblemText(problem)}
+                      </li>
                   ))}
                 </ul>
               )}
@@ -1865,24 +2015,39 @@ function PalaceLanguageCard({ t, snapshot, onReload, blockRefs, toast }: {
                     </tr>
                   </thead>
                   <tbody>
-                    {(snapshot.bases ?? []).map((base, index) => (
-                      <tr key={base.file ?? base.title ?? String(index)}>
-                        <td className={styles.regMono} title={base.file}>{base.title ?? base.file}</td>
-                        <td>{base.state === null ? tt('baseStateUnchecked') : tt(BASE_STATE_KEY[base.state] ?? 'baseStateUnchecked')}</td>
-                        <td>{base.rows}</td>
-                        <td>{base.missing}</td>
-                        <td>{base.foreign}</td>
-                        <td className={styles.regMono}>{base.dims.length === 0 ? tt('registryNone') : base.dims.join(' · ')}</td>
-                      </tr>
-                    ))}
+                    {(snapshot.bases ?? []).map((base, index) => {
+                      // 0.13.24: схема старше плагина → нейтральное «待升级» вместо «未能检查»,
+                      // в колонке «记忆数» честное число строк; остальные графы — прочерк.
+                      const problem = base.problems.find(row => row.kind === 'schema-version')
+                      const gap = base.checked || problem === undefined
+                        ? null
+                        : schemaGapOf(problem.detail, base.schemaVersion)
+                      const outdated = gap !== null && gap.found < gap.expected
+                      const memories = typeof base.memoriesCount === 'number' ? base.memoriesCount : base.rows
+                      return (
+                        <tr key={base.file ?? base.title ?? String(index)}>
+                          <td className={styles.regMono} title={base.file}>{base.title ?? base.file}</td>
+                          <td>{outdated
+                            ? <span className={styles.regHint} title={tt('baseOutdatedNote', { expected: `v${gap.expected}`, found: `v${gap.found}`, n: memories })}>{tt('baseStateOutdated')}</span>
+                            : base.state === null ? tt('baseStateUnchecked') : tt(BASE_STATE_KEY[base.state] ?? 'baseStateUnchecked')}</td>
+                          <td>{outdated ? memories : base.rows}</td>
+                          <td>{outdated ? '—' : base.missing}</td>
+                          <td>{outdated ? '—' : base.foreign}</td>
+                          <td className={styles.regMono}>{base.dims.length === 0 ? tt('registryNone') : base.dims.join(' · ')}</td>
+                        </tr>
+                      )
+                    })}
                   </tbody>
                 </table>
                 </div>
                 </>
               )}
-            {snapshot.bases.some(base => !base.checked) && (
+            {/* 0.13.24: устаревшие (обновляемые) базы в красном списке не участвуют —
+                для них выше есть нейтральная строка с кнопкой. Новее плагина — остаются
+                здесь красными, с отдельной фразой про обновление плагина. */}
+            {snapshot.bases.some(base => !base.checked && !outdatedFiles.has(base.file)) && (
               <ul className={styles.regBad}>
-                {snapshot.bases.filter(base => !base.checked).map(base => (
+                {snapshot.bases.filter(base => !base.checked && !outdatedFiles.has(base.file)).map(base => (
                   <li key={base.file}>
                     {base.file}: {base.problems.map(problem => baseProblemText(problem)).join('; ')}
                   </li>
@@ -1944,6 +2109,7 @@ function PluginLanguageCard({ t, snapshot, onReload, overlayHost, lang, onTestPa
    * смотрит на язык, выбранный в блоке. Всего строк — это термины набора (строки
    * таблицы), заполнено — те, у которых правая клетка непустая.
    */
+  // biome-ignore lint/correctness/useExhaustiveDependencies: dictReload 只作触发器——全局重访时重拉词典计数，函数体不需要读它
   useEffect(() => {
     let alive = true
     void (async () => {
@@ -2089,10 +2255,11 @@ function PluginLanguageCard({ t, snapshot, onReload, overlayHost, lang, onTestPa
               <p className={styles.regNote}>{tt('dictCreateBlocked')}</p>
             )}
             <div className={styles.regGroup}>
+              {/* 失败与「读取中」互斥：一个时刻只说一件事（U3）。 */}
               {dictError !== null && <p className={styles.regBad}>{dictError}</p>}
-              {dictStats === null
+              {dictError === null && dictStats === null
                 ? <p className={styles.regNote}>{tt('registryLoading')}</p>
-                : dictStats.map(stat => {
+                : dictStats === null ? null : dictStats.map(stat => {
                   const total = stat.view.rows.length
                   const filled = dictFilledOf(stat.view)
                   const files = stat.view.files.read.length === 0
@@ -2168,6 +2335,8 @@ function RuntimeSection({ t, reloadTick, telemetry }: {
   const [jobs, setJobs] = useState<JobsView | null>(null)
   const [models, setModels] = useState<readonly { id: string; label: string | null; dtype: string; dimensions: number | null }[]>([])
   const [failed, setFailed] = useState<string | null>(null)
+  /** 本地重试信号：失败行上的「重试」按钮走它，不必惊动整个面板的 reloadTick。 */
+  const [retryTick, setRetryTick] = useState(0)
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick 是重载信号——外部写操作后要重新取一次运行时事实
   useEffect(() => {
@@ -2187,17 +2356,17 @@ function RuntimeSection({ t, reloadTick, telemetry }: {
       })
       .catch((err: Error) => { if (!cancelled) setFailed(err.message) })
     return () => { cancelled = true }
-  }, [reloadTick])
+  }, [reloadTick, retryTick])
 
   const mismatch = version !== null && version !== CLIENT_VERSION
   const embedFailures = telemetry?.embeds?.failures ?? 0
   return (
-    <div>
+    <div className={styles.cardStack}>
       <div className={styles.sectionHead}>
         <h4 className={styles.sectionTitle}>{t('systemRuntime')}</h4>
         <span className={styles.sectionHint}>{t('pageHeaderRuntimeSubtitle')}</span>
       </div>
-      {failed !== null && <LoadFailedLine t={t} msg={failed} onRetry={() => { /* 重新拉取 */ }} />}
+      {failed !== null && <LoadFailedLine t={t} msg={failed} onRetry={() => { setRetryTick(value => value + 1) }} />}
       <div className={styles.panelCard}>
         <div className={styles.cardHead}>
           <h3 className={styles.cardTitle}>{t('systemVersionCard')}</h3>
@@ -2310,6 +2479,8 @@ function StorageSection({ t, reloadTick }: {
   const [stores, setStores] = useState<readonly StoreStatsView[] | null>(null)
   const [storage, setStorage] = useState<LogStorageInfo | null>(null)
   const [failed, setFailed] = useState<string | null>(null)
+  /** 本地重试信号：失败后给「重试」按钮用，失败态下不再显示「加载中」。 */
+  const [retryTick, setRetryTick] = useState(0)
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick 是重载信号——外部写操作后要重新取一次存储事实
   useEffect(() => {
@@ -2324,21 +2495,28 @@ function StorageSection({ t, reloadTick }: {
         setStorage(l)
         setFailed(null)
       })
-      .catch((err: Error) => { if (!cancelled) setFailed(err.message) })
+      .catch((err: Error) => {
+        // log-info 走 project 作用域：清单解析中保持加载态（U4）。
+        if (cancelled || isProjectResolvingError(err)) return
+        setFailed(err.message)
+      })
     return () => { cancelled = true }
-  }, [reloadTick])
+  }, [reloadTick, retryTick])
 
   return (
-    <div>
+    <div className={styles.cardStack}>
       <div className={styles.sectionHead}>
         <h4 className={styles.sectionTitle}>{t('systemStorage')}</h4>
         <span className={styles.sectionHint}>{t('pageHeaderStorageSubtitle')}</span>
       </div>
-      {failed !== null && <p className={styles.sectionHint}>{t('systemStorageFailed')}</p>}
+      {failed !== null && <LoadFailedLine t={t} msg={failed} onRetry={() => { setRetryTick(value => value + 1) }} />}
       <div className={styles.panelCard}>
-        {stores === null
-          ? <div className={styles.expandLoading}>{t('loading')}</div>
-          : (
+        {/* 失败后不再挂「读取中」：失败与加载互斥（U3），重试成功才回到表格。 */}
+        {failed !== null
+          ? null
+          : stores === null
+            ? <div className={styles.expandLoading}>{t('loading')}</div>
+            : (
             <table className={styles.sysTable}>
               <thead>
                 <tr>
@@ -2404,7 +2582,8 @@ export function SystemView({
   reloadTick: number
   onCleared: () => void
 }): ReactElement {
-  const { data: snapshot, failed: error, reload } = useApi<RegistrySnapshot>('registry')
+  // reloadTick 进 deps：全局刷新（清日志/升级成功后）也要重读维护快照（U3）。
+  const { data: snapshot, failed: error, reload } = useApi<RegistrySnapshot>('registry', [reloadTick])
   /** Узлы блоков: верхняя навигация прокручивает к ним. */
   const blocks = useRef<Record<string, HTMLElement | null>>({})
 
@@ -2453,11 +2632,12 @@ export function SystemView({
   }
   // models
   if (error !== null) {
-    return <div className={styles.empty}><b>{tt('registryFailed')}</b><span>{error}</span></div>
+    // 失败给可用的「重试」，而不是一行死文案（U3）。
+    return <LoadFailedLine t={t} msg={`${tt('registryFailed')}: ${error}`} onRetry={() => { void reload() }} />
   }
   if (snapshot === null) return <div className={styles.expandLoading}>{tt('registryLoading')}</div>
   return (
-    <div>
+    <div className={styles.cardStack}>
       <div className={styles.sectionHead}>
         <h4 className={styles.sectionTitle}>{tt('systemModels')}</h4>
         <span className={styles.sectionHint}>{tt('pageHeaderModelsSubtitle')}</span>
@@ -2479,7 +2659,8 @@ export function SystemView({
       </nav>
       <div className={styles.layout}>
         <div className={styles.mainCol}>
-          <PalaceLanguageCard t={t} snapshot={snapshot} onReload={reload} blockRefs={blocks} toast={toast} />
+          <PalaceLanguageCard t={t} snapshot={snapshot} onReload={reload} blockRefs={blocks} toast={toast}
+            onChanged={onCleared} />
         </div>
         <div className={styles.sideCol}>
           <PluginLanguageCard t={t} snapshot={snapshot} onReload={reload} overlayHost={overlayHost}
@@ -2742,6 +2923,13 @@ const DictionaryRow = memo(function DictionaryRow({ left, value, edited, hint, p
   )
 })
 
+/**
+ * 0.13.24：跨重挂载保留的词典草稿。父层的 remount 边界键（工作面:二级视图）一变就
+ * 连带重挂编辑器，草稿曾在此静默蒸发；按 `${set}:${language}` 存草稿，挂载时读回，
+ * 保存/放弃时清空。模块级而非组件级：它的生存期本来就要长于组件。
+ */
+const dictionaryDraftCache = new Map<string, ReadonlyMap<string, string>>()
+
 function DictionaryEditor({ tt, host, toast, onClose, language }: {
   readonly tt: (key: EngramKey, params?: Record<string, string | number>) => string
   /** Якорь оверлея (начало `.panelRoot`): экран уходит туда порталом. Сам он fixed, но якорь
@@ -2768,13 +2956,18 @@ function DictionaryEditor({ tt, host, toast, onClose, language }: {
    */
   const [group, setGroup] = useState<'all' | 'missing' | 'unkeyed'>('all')
   /** Черновик правок: английская строка → значение клетки ('' — снять правку). */
-  const [draft, setDraft] = useState<ReadonlyMap<string, string>>(new Map())
+  const [draft, setDraft] = useState<ReadonlyMap<string, string>>(() => dictionaryDraftCache.get(`panel:${language}`) ?? new Map())
   /** Что сейчас занято: сохранение и заполнение не ходят одновременно. */
   const [busy, setBusy] = useState<'save' | 'fill' | null>(null)
   /** Прогресс заполнения (null — не заполняем): отправлено партий / терминов всего. */
   const [fill, setFill] = useState<{ readonly done: number, readonly total: number } | null>(null)
   /** Просьба остановить заполнение: проверяется перед каждой партией. */
   const stopFill = useRef(false)
+  /**
+   * 0.13.24：返回键的两段式确认。有未保存修改时第一次点击只是上膛（改提示语），
+   * 第二次才真的离开；没有修改时一次点击直接走，不打扰。
+   */
+  const [confirmBack, setConfirmBack] = useState(false)
   /**
    * Рамка, которую кроет экран: видимая область панели, а не весь клиент.
    *
@@ -2805,6 +2998,7 @@ function DictionaryEditor({ tt, host, toast, onClose, language }: {
   // Набор перечитывается на каждое переключение: «панель» и «сообщения» — разные
   // файлы, и общий кэш здесь только запутал бы, чей перевод на экране. Заодно
   // останавливается заполнение: партии другого набора в этот черновик не годятся.
+  // 0.13.24: черновик при переключении не теряется — читается из кэша ремount'ов.
   useEffect(() => {
     let alive = true
     stopFill.current = true
@@ -2812,7 +3006,7 @@ function DictionaryEditor({ tt, host, toast, onClose, language }: {
     setBusy(null)
     setView(null)
     setError(null)
-    setDraft(new Map())
+    setDraft(dictionaryDraftCache.get(`${set}:${language}`) ?? new Map())
     setGroup('all')
     void (async () => {
       try {
@@ -2824,6 +3018,18 @@ function DictionaryEditor({ tt, host, toast, onClose, language }: {
     })()
     return () => { alive = false }
   }, [set, language])
+
+  // 0.13.24: черновик живёт в кэше ремount'ов, пока есть правки; пустой — стирается
+  // (так же уходит из кэша сохранённое и отменённое: чисто = пустой черновик).
+  useEffect(() => {
+    const key = `${set}:${language}`
+    if (draft.size === 0) dictionaryDraftCache.delete(key)
+    else dictionaryDraftCache.set(key, draft)
+  }, [draft, set, language])
+
+  // 0.13.24: уход с экрана останавливает заполнение — иначе цикл партии добивал
+  // dictionary-fill уже после того, как редактор (и его черновик) исчезли.
+  useEffect(() => () => { stopFill.current = true }, [])
 
   /** Что стоит в клетке: несохранённая правка, иначе значение слоя. */
   const cell = useCallback((row: DictionaryRowView): string => draft.get(row.left) ?? row.right, [draft])
@@ -2864,6 +3070,8 @@ function DictionaryEditor({ tt, host, toast, onClose, language }: {
     return changed
   }, [view, draft])
   const dirty = patch.length
+  // 0.13.24: правки кончились (сохранили/отменили) — подтверждение возврата снимается.
+  useEffect(() => { if (dirty === 0) setConfirmBack(false) }, [dirty])
 
   /** Клетки без перевода: только их и отдаём модели — заполнение не перекрывает готовое. */
   const fillable = useMemo(() => {
@@ -2921,11 +3129,16 @@ function DictionaryEditor({ tt, host, toast, onClose, language }: {
   const cancel = (): void => {
     if (dirty === 0 || busy !== null) return
     setDraft(new Map())
+    setConfirmBack(false)
     toast.push('info', tt('dictReverted'))
   }
 
-  /** Уход с экрана: несохранённое теряется, поэтому об этом говорят, а не молчат. */
+  /** Уход с экрана: с несохранёнными правками — двухкнопочное подтверждение; уход = отказ от черновика. */
   const back = (): void => {
+    if (dirty > 0 && !confirmBack) { setConfirmBack(true); return }
+    // Черновики этого языка списаны: в кэше ремount'ов им тоже не место.
+    dictionaryDraftCache.delete(`panel:${language}`)
+    dictionaryDraftCache.delete(`messages:${language}`)
     if (dirty > 0) toast.push('info', tt('dictReverted'))
     onClose()
   }
@@ -3004,8 +3217,10 @@ function DictionaryEditor({ tt, host, toast, onClose, language }: {
         top: frame.top, left: frame.left, width: frame.width, height: frame.height, right: 'auto', bottom: 'auto',
       }}>
       <div className={styles.dictMenu}>
-        <button type="button" className={styles.dictBack} onClick={back}
-          title={tt('dictBack')} aria-label={tt('dictBack')}>{'←'}</button>
+        {/* U6：填充中返回键禁用（否则草稿和循环一起被丢下）；有未保存修改时先上膛再走。 */}
+        <button type="button" className={styles.dictBack} onClick={back} disabled={fill !== null}
+          title={confirmBack ? tt('dictBackConfirm') : tt('dictBack')}
+          aria-label={confirmBack ? tt('dictBackConfirm') : tt('dictBack')}>{'←'}</button>
         <span className={styles.dictTitle}>{tt('dictTitle')}</span>
         <div className={styles.dictMenuRight}>
           <button type="button" className={styles.button}

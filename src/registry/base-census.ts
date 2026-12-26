@@ -31,6 +31,8 @@ export interface BaseCensus {
   readonly facts: BaseFacts
   /** Версия схемы самой базы (`meta.schema_version`); нет записи — undefined. */
   readonly schemaVersion: number | undefined
+  /** Всего строк в `nodes` (вся таблица, без условия области схемы); нет таблицы или не читается — undefined. */
+  readonly memoriesCount: number | undefined
   /** Объявление схемы описывает эту версию базы — можно судить о векторах. */
   readonly checkable: boolean
   readonly problems: readonly BaseCensusProblem[]
@@ -69,6 +71,7 @@ export async function readBaseCensus(input: {
     return {
       facts: { exists: false, label: undefined, rows: 0, missing: 0, dims: [] },
       schemaVersion: undefined,
+      memoriesCount: undefined,
       checkable: true,
       problems,
     }
@@ -78,6 +81,7 @@ export async function readBaseCensus(input: {
   let db: InstanceType<typeof DatabaseSync> | undefined
   let label: string | undefined
   let baseVersion: number | undefined
+  let memoriesCount: number | undefined
   try {
     db = new DatabaseSync(input.path, { readOnly: true })
     db.exec('PRAGMA busy_timeout = 2000')
@@ -86,6 +90,15 @@ export async function readBaseCensus(input: {
     label = meta.find(row => row.key === MODEL_LABEL_KEY)?.value
     const version = meta.find(row => row.key === 'schema_version')?.value
     baseVersion = version === undefined ? undefined : Number(version)
+
+    // Полный счёт nodes без условия области: у базы со старой схемой он честный,
+    // тогда как `rows` (область объявления) у непроверяемой базы нулевой и выглядит
+    // как «данные пропали». Таблицы нет / прочесть не вышло — undefined, не догадка.
+    try {
+      memoriesCount = (db.prepare('SELECT COUNT(*) AS c FROM "nodes"').get() as unknown as { c: number }).c
+    } catch {
+      memoriesCount = undefined
+    }
 
     for (const spec of input.specs) {
       const cols = (db.prepare(`PRAGMA table_info(${quoted(spec.table)})`).all() as unknown as { name: string }[])
@@ -140,7 +153,7 @@ export async function readBaseCensus(input: {
     missing,
     dims: [...dims].map(([value, count]): DimCount => ({ dims: value, rows: count })),
   }
-  return { facts, schemaVersion: baseVersion, checkable, problems }
+  return { facts, schemaVersion: baseVersion, memoriesCount, checkable, problems }
 }
 
 /**

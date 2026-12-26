@@ -32,8 +32,10 @@ export type AdoptionOutcome =
   | 'copied'
   /** 保守档：保留旧目录，等人来处理。 */
   | 'deferred'
-  /** 两边都有库：不动，但报出来。 */
+  /** 两边都有库、且 DSH_HOME 是默认（未显式选择）：不动，继续用旧目录，但报出来。 */
   | 'kept-both'
+  /** 两边都有库、且 DSH_HOME 是显式选的：坚持用目标目录，旧目录原样留下，报出来。 */
+  | 'kept-both-target'
   /** 搬运失败：仍用旧目录。 */
   | 'failed'
 
@@ -107,13 +109,18 @@ export function adoptLegacyDbDir(options: {
   readonly target: string
   readonly legacy: string
   readonly policy: AdoptionPolicy
+  /** DSH_HOME 是否被显式设置（非空白）。显式 home 不得回落旧目录：测试环境/CI 会指到真数据。 */
+  readonly homeExplicit: boolean
 }): AdoptionPlan {
-  const { target, legacy, policy } = options
+  const { target, legacy, policy, homeExplicit } = options
   const base = { legacyDbDir: legacy }
   if (target === legacy) return { ...base, dbDir: target, outcome: 'none' }
   if (!hasDatabase(legacy)) return { ...base, dbDir: target, outcome: 'none' }
   if (hasDatabase(target)) {
-    // 两边都有库：旧目录里是迁移前积累的记忆，先继续用它，别让人以为记忆凭空消失。
+    // 两边都有库。DSH_HOME 是人显式选的（测试环境/CI/演示机）：绝不能静默指回用户的
+    // 真实数据目录——坚持用目标目录，旧目录原样留下并报出来。home 是默认值（用户没选）：
+    // 旧目录里是迁移前积累的记忆，先继续用它，别让人以为记忆凭空消失。
+    if (homeExplicit) return { ...base, dbDir: target, outcome: 'kept-both-target' }
     return { ...base, dbDir: legacy, outcome: 'kept-both' }
   }
   if (policy === 'conservative') return { ...base, dbDir: legacy, outcome: 'deferred' }

@@ -35,7 +35,14 @@ interface RecallViewProps {
   readonly onSelect?: (id: string) => void
 }
 
-const VIA_KEY: Record<RecallHit['via'], Parameters<T>[0]> = { fts: 'viaFts', vec: 'viaVec', both: 'viaBoth' }
+/** via 枚举 → 词典键；键面放宽为 string，未知枚举回退原文（U13，不抛错）。 */
+const VIA_KEY: Record<string, Parameters<T>[0]> = { fts: 'viaFts', vec: 'viaVec', both: 'viaBoth' }
+
+/** via → 本地化标签：取不到键就显示枚举原文。 */
+function viaLabel(t: T, via: string): string {
+  const key = VIA_KEY[via]
+  return key === undefined ? via : t(key)
+}
 
 export function RecallView({ t, scope, onSelect }: RecallViewProps): ReactElement {
   const [query, setQuery] = useState('')
@@ -90,7 +97,7 @@ export function RecallView({ t, scope, onSelect }: RecallViewProps): ReactElemen
         {hits.map(hit => (
           <div key={hit.id} className={styles.benchRow}>
             <div className={styles.benchHead}>
-              <span className={styles.viaChip}>{t(VIA_KEY[hit.via])}</span>
+              <span className={styles.viaChip}>{viaLabel(t, hit.via)}</span>
               {hit.viaEdge !== undefined && (
                 <span className={styles.viaChip}
                   title={`${hit.viaEdge.type} ${hit.viaEdge.from}`}>{t('viaEdgeLabel')} · {hit.viaEdge.type}</span>
