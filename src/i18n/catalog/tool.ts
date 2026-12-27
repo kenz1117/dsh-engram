@@ -266,6 +266,7 @@ export const zh = {
 
   // ---- Схема и результат engram_review ----
   'tool.reviewDescription': '审计一条记忆：查看内容、来源（会话/轮次/事件）、取代链、矛盾与关联，以及最近操作日志。',
+  'tool.reviewScopeDescription': '条目作用域；缺省时按 user→project→shared 顺序逐库查找，命中即返回',
   'tool.reviewNotFound': '未找到条目 {id}（用 engram_search 确认 id 与 scope）',
   'tool.reviewSourceExplicit': '显式保存（无会话来源）',
   'tool.reviewSourceSession': '会话 {sessionId}',
@@ -654,6 +655,7 @@ export const en = {
 
   // ---- engram_review schema and result ----
   'tool.reviewDescription': 'Audit one memory: inspect its content, source (session/turn/event), supersede chain, contradictions and relations, and the recent operation log.',
+  'tool.reviewScopeDescription': 'scope of the entry; when omitted, user, project and shared are searched in order and the first match is returned',
   'tool.reviewNotFound': 'Entry {id} not found (use engram_search to confirm id and scope)',
   'tool.reviewSourceExplicit': 'saved explicitly (no source session)',
   'tool.reviewSourceSession': 'session {sessionId}',

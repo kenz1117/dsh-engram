@@ -19,7 +19,7 @@ import type { LlmRoute } from '../llm/client.ts'
 import type { EngramStore } from '../store/interface.ts'
 import { embedImportedRecords, parseImportData, parseMarkdownExport } from '../store/import.ts'
 import { parseEntityMentions } from '../ingest/hook.ts'
-import type { EngramKind, EngramScope, EntityId, EntityMention, ExportData, FactRecord, FactWriteInput, ImageryLabel, MemoryId } from '../types.ts'
+import type { EngramKind, EngramScope, EntityId, EntityMention, ExportData, FactRecord, FactWriteInput, ImageryLabel, MemoryId, ReviewView } from '../types.ts'
 import type { MemoryRecord, SearchHit } from '../types.ts'
 import { EPISODE_PROXIMITY_MS_DEFAULT, EPISODE_TIMELINE_LIMIT_DEFAULT, EngramError, asEntityId, asFactId, asMemoryId, normalizeEntityName } from '../types.ts'
 import { packageRoot } from '../registry/root.ts'
@@ -1438,7 +1438,7 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
     description: message('tool.reviewDescription'),
     parameters: {
       id: { type: 'string', required: true, description: message('tool.idDescription') },
-      scope: { type: 'string', enum: ['user', 'project', 'shared'], description: message('tool.entryScopeDescription') },
+      scope: { type: 'string', enum: ['user', 'project', 'shared'], description: message('tool.reviewScopeDescription') },
     },
     output: {
       schema: { type: 'object', additionalProperties: false, properties: { text: { type: 'string', required: true } } },
@@ -1446,8 +1446,14 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
     },
     async execute(args) {
       const input = args as { id: string; scope?: unknown }
-      const store = await deps.openStore(scopeOf(input.scope, 'project'))
-      const view = await store.review(input.id as never)
+      // 与 engram_review_queue 的默认聚合口径对齐：未传 scope 时按 id 逐库查找（id 全局唯一）；
+      // 显式传 scope 时只查指定库。
+      let view: ReviewView | undefined
+      for (const scope of scopesOf(input.scope)) {
+        const store = await deps.openStore(scope)
+        view = await store.review(input.id as never)
+        if (view !== undefined) break
+      }
       if (view === undefined) return { text: message('tool.reviewNotFound', { id: input.id }) }
       const record = view.record
       const source = record.sourceSessionId === null
