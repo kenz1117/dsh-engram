@@ -83,3 +83,42 @@
 .badgeError { border-color: color-mix(in srgb, var(--engram-danger) 38%, var(--engram-border-soft)); color: var(--engram-text); background: color-mix(in srgb, var(--engram-danger) 8%, transparent); }
 .identity { display: flex; gap: var(--space-2); flex-wrap: wrap; min-width: 0; }
 .identity code { padding: 1px 6px; border: 1px solid var(--engram-border-soft); border-radius: 6px; color: var(--engram-text-muted); font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: var(--fs-micro); overflow-wrap: anywhere; }
+
+/* 失败提示（FailureNotice，B2 错误码词典）：title/hint/detail 三层 + 重试。
+   颜色全走 --engram-* 变量（深色模式跟宿主主题），危险色只做轻量着色不吓人。 */
+.failureNotice {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--engram-danger) 32%, var(--engram-border-soft));
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--engram-danger) 6%, transparent);
+}
+.failureTitle { color: var(--engram-text); font-size: var(--fs-body); overflow-wrap: anywhere; }
+.failureHint { color: var(--engram-text-muted); font-size: var(--fs-body); line-height: 1.5; overflow-wrap: anywhere; }
+.failureDetail {
+  color: var(--engram-text-muted);
+  /* 沿用宿主的等宽字体栈，不带裸 monospace 尾巴（Windows 下中文会回退宋体）。 */
+  font-family: var(--ds-font-family-code, ui-monospace, "SF Mono", Menlo);
+  font-size: var(--fs-body);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* 重试按钮：点击目标 ≥ 24px（min-height 28 与面板其它控件一致）。 */
+.failureRetry {
+  min-height: 28px;
+  padding: 2px 12px;
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid color-mix(in srgb, var(--engram-danger) 38%, var(--engram-border));
+  border-radius: var(--radius-control);
+  background: var(--engram-control);
+  color: var(--engram-text);
+  font: inherit;
+  font-size: var(--fs-body);
+  cursor: pointer;
+}
+.failureRetry:hover { border-color: var(--engram-danger); }

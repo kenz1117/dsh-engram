@@ -5,6 +5,8 @@
  * @module @kenz1117/dsh-engram/client/rpc
  */
 
+import type { QueryFailure } from './query/core.ts'
+
 /**
  * 当前项目宫殿的选择器（host 的项目分库 dbName）；null = 不注入，服务端走进程默认库。
  * 由 EngramSection 在**渲染期**赋值：父组件先于子组件渲染，保证子组件 effect 里的首批
@@ -170,4 +172,18 @@ export async function api<T>(path: string, init?: RequestInit, forceProject = fa
   }
   if (parsed === undefined) throw new ApiError(`HTTP ${String(response.status)}`, response.status, `HTTP_${String(response.status)}`)
   return parsed
+}
+
+/**
+ * 原始异常 → QueryFailure（统一失败块的输入）：ApiError 带 status 与 body.code
+ * （code 缺省回退 HTTP_<status>，如代理错误页 502），其余按 NETWORK。
+ * 与 useQuery.ts fetch 出口的归类段同语义；写操作的 catch 与本地转换函数都改用它，
+ * 失败码词典（describeFailure）对查询与写操作的失败给同一套人话。
+ */
+export function toQueryFailure(error: unknown): QueryFailure {
+  if (error instanceof ApiError) {
+    const failure: QueryFailure = { message: error.message, code: error.code ?? `HTTP_${String(error.status ?? 0)}` }
+    return error.status === undefined ? failure : { ...failure, status: error.status }
+  }
+  return { message: error instanceof Error ? error.message : String(error), code: 'NETWORK' }
 }

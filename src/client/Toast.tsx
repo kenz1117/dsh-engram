@@ -21,6 +21,12 @@ interface ToastItem {
   readonly duration: number
 }
 
+/** Toast 的无障碍名（region 名与关闭按钮名）：调用方从词典取，组件不再写死英文。 */
+export interface ToastLabels {
+  readonly region: string
+  readonly dismiss: string
+}
+
 const DEFAULT_DURATION: Record<ToastKind, number> = {
   info: 3000,
   success: 3000,
@@ -42,14 +48,15 @@ const MAX_VISIBLE = 5
  * 把 toasts 数组渲染为右上角浮层。每帧返回新 ReactElement，调用方挂在面板根节点末尾。
  * 悬停/聚焦暂停倒计时：进入即停表，离开按剩余时长续表（pause/resume 由 useToast 提供）。
  */
-function ToastViewport({ items, onDismiss, onPause, onResume }: {
+function ToastViewport({ items, onDismiss, onPause, onResume, labels }: {
   readonly items: readonly ToastItem[]
   readonly onDismiss: (id: number) => void
   readonly onPause: (id: number) => void
   readonly onResume: (id: number) => void
+  readonly labels: ToastLabels
 }): React.ReactElement {
   return (
-    <div className={styles.toastViewport} role="region" aria-live="polite" aria-label="notifications">
+    <div className={styles.toastViewport} role="region" aria-live="polite" aria-label={labels.region}>
       {items.map(toast => {
         const kindClass = toast.kind === 'success' ? styles.toastSuccess
           : toast.kind === 'error' ? styles.toastError
@@ -63,7 +70,7 @@ function ToastViewport({ items, onDismiss, onPause, onResume }: {
             role={toast.kind === 'error' || toast.kind === 'warning' ? 'alert' : 'status'}
             onMouseEnter={() => { onPause(toast.id) }} onMouseLeave={() => { onResume(toast.id) }}>
             <span className={styles.toastBody}>{toast.message}</span>
-            <button type="button" className={styles.toastDismiss} aria-label="dismiss"
+            <button type="button" className={styles.toastDismiss} aria-label={labels.dismiss}
               onFocus={() => { onPause(toast.id) }} onBlur={() => { onResume(toast.id) }}
               onClick={() => { onDismiss(toast.id) }}>×</button>
           </div>
@@ -81,7 +88,7 @@ export interface ToastController {
   readonly viewport: React.ReactElement
 }
 
-export function useToast(): ToastController {
+export function useToast(labels: ToastLabels): ToastController {
   const [toasts, setToasts] = useState<readonly ToastItem[]>([])
   // 计时器表：id → setTimeout handle，方便 dismiss 取消。
   const timersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map())
@@ -148,7 +155,7 @@ export function useToast(): ToastController {
   }, [])
 
   const viewport = (
-    <ToastViewport items={toasts} onDismiss={dismiss} onPause={pause} onResume={resume} />
+    <ToastViewport items={toasts} onDismiss={dismiss} onPause={pause} onResume={resume} labels={labels} />
   )
 
   return { toasts, push, dismiss, viewport }

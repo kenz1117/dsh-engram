@@ -2,15 +2,19 @@
  * Recall workface：真实召回实验台。
  * 输入查询跑真实检索，展示命中道（关键词/语义/边扩展）、得分与稳定身份 provenance；
  * 降级（向量不可用）必须显式标出，不能让关键词结果冒充完整召回。
+ * 空态教人（B2 0.13.26）：没搜过给示例/最近查询小片，没搜到给「换说法再试」提示。
  * @module @kenz1117/dsh-engram/client/views/RecallView
  */
 
 import { useEffect, useState } from 'react'
 import type { ReactElement } from 'react'
 import styles from '../panel.module.css'
-import { api } from '../rpc.ts'
+import { api, isProjectResolvingError, toQueryFailure } from '../rpc.ts'
+import type { QueryFailure } from '../query/core.ts'
 import { EmptyState, kindLabel, roomPillClass, SelectField, type T } from '../ui/panel-kit.tsx'
+import { FailureNotice } from '../ui/FailureNotice.tsx'
 import { IdentityBadge } from '../ui/IdentityBadge.tsx'
+import { clearRecentQueries, loadRecentQueries, pushRecentQuery } from '../ui/recallStorage.ts'
 
 interface RecallHit {
   readonly id: string
@@ -44,25 +48,39 @@ function viaLabel(t: T, via: string): string {
   return key === undefined ? via : t(key)
 }
 
+/** 示例查询的词典键：空态时铺在搜索框下面，点一片即搜，教人「这里能搜什么」。 */
+const EXAMPLE_KEYS = ['recallExample1', 'recallExample2', 'recallExample3', 'recallExample4'] as const
+
 export function RecallView({ t, scope, onSelect }: RecallViewProps): ReactElement {
   const [query, setQuery] = useState('')
   const [recallScope, setRecallScope] = useState<string>(scope)
   const [result, setResult] = useState<RecallResult | null>(null)
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [failure, setFailure] = useState<QueryFailure | undefined>(undefined)
+  // 最近查询：首帧从 localStorage 读，之后随每次真实搜索前移/入列（见 recallStorage.ts）。
+  const [recent, setRecent] = useState<string[]>(() => loadRecentQueries())
 
   useEffect(() => { setRecallScope(scope) }, [scope])
 
-  const run = (): void => {
-    if (query.trim() === '' || busy) return
+  /** 发起检索：rawQuery 缺省取输入框当前值；示例/最近小片把片上文本直接传进来。
+   *  只认 string——FailureNotice 的 onRetry 直接挂 onClick 时塞进来的是事件对象。 */
+  const run = (rawQuery?: string): void => {
+    const value = typeof rawQuery === 'string' ? rawQuery : query
+    if (value.trim() === '' || busy) return
     setBusy(true)
-    api<RecallResult>(`search-test?q=${encodeURIComponent(query.trim())}&scope=${recallScope}`, undefined, true)
-      .then((data) => { setResult(data); setError(null) })
-      .catch((recallError: Error) => setError(recallError.message))
+    setRecent(pushRecentQuery(value))
+    api<RecallResult>(`search-test?q=${encodeURIComponent(value.trim())}&scope=${recallScope}`, undefined, true)
+      .then((data) => { setResult(data); setFailure(undefined) })
+      .catch((recallError: unknown) => {
+        // 清单还在解析不算失败：清掉 busy 即可，不渲染失败块。
+        if (!isProjectResolvingError(recallError)) setFailure(toQueryFailure(recallError))
+      })
       .finally(() => setBusy(false))
   }
 
   const hits = result?.hits ?? []
+  /** 空态教人的两组小片：没搜过、或搜了但没命中时都显示，方便立刻再试。 */
+  const startersVisible = failure === undefined && (result === null || hits.length === 0)
   return (
     <div>
       <div className={styles.sectionHead}>
@@ -81,17 +99,46 @@ export function RecallView({ t, scope, onSelect }: RecallViewProps): ReactElemen
           <option value="shared">{t('scopeShared')}</option>
         </SelectField>
         <button type="button" className={`${styles.button} ${styles.primary}`}
-          disabled={busy || query.trim() === ''} onClick={run}>{t('benchRun')}</button>
+          disabled={busy || query.trim() === ''} onClick={() => run()}>{t('benchRun')}</button>
       </div>
-      {error !== null && <div className={styles.expandLoading}>{t('loadFailed', { msg: error })}</div>}
-      {result !== null && error === null && (
+      {failure !== undefined && <FailureNotice t={t} failure={failure} onRetry={() => run()} />}
+      {result !== null && failure === undefined && (
         <div className={styles.benchMeta}>
           <span>{t('benchHits', { n: hits.length })}</span>
           {result.degraded && <span className={styles.degradedNote}>{t('benchDegraded')}</span>}
         </div>
       )}
-      {result !== null && hits.length === 0 && error === null && (
-        <EmptyState title={t('benchEmpty')} hint={t('emptyHint')} />
+      {result !== null && hits.length === 0 && failure === undefined && (
+        <EmptyState title={t('benchEmpty')} hint={t('recallNoHitHint')} />
+      )}
+      {startersVisible && (
+        <div className={styles.recallGroups}>
+          <div>
+            <span className={styles.fieldLabel}>{t('recallExamplesTitle')}</span>
+            <div className={styles.chipRow}>
+              {EXAMPLE_KEYS.map(key => (
+                <button key={key} type="button" className={`${styles.chip} ${styles.recallChip}`}
+                  onClick={() => { const example = t(key); setQuery(example); run(example) }}>{t(key)}</button>
+              ))}
+            </div>
+          </div>
+          {recent.length > 0 && (
+            <div>
+              <div className={styles.recallGroupHead}>
+                <span className={styles.fieldLabel}>{t('recallRecentTitle')}</span>
+                <button type="button" aria-label={t('recallRecentClear')}
+                  className={`${styles.button} ${styles.recallClear}`}
+                  onClick={() => { clearRecentQueries(); setRecent([]) }}>{t('recallRecentClear')}</button>
+              </div>
+              <div className={styles.chipRow}>
+                {recent.map(item => (
+                  <button key={item} type="button" className={`${styles.chip} ${styles.recallChip}`}
+                    onClick={() => { setQuery(item); run(item) }}>{item}</button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
       )}
       <div className={styles.benchList}>
         {hits.map(hit => (

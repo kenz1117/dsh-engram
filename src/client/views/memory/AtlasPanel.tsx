@@ -12,6 +12,7 @@ import { usePersistedState } from '../../UiStorage.ts'
 import { CorridorMap, EDGE_STYLE, FloorplanMap, KIND_COLOR } from '../../CorridorMap.tsx'
 import { SpiralMap, type SpiralRecord } from '../../SpiralMap.tsx'
 import { EmptyState, kindLabel, type T } from '../../ui/panel-kit.tsx'
+import { FailureNotice } from '../../ui/FailureNotice.tsx'
 
 /** 走廊鸟瞰数据拉取与节点/边状态（命中 active + archived，forgotten 默认隐藏）。 */
 interface CorridorGraph {
@@ -56,14 +57,8 @@ export function CorridorPanel({ t, scope, onSelect, onOpenRoom }: {
   // 存量库里存在这类历史脏行（早期写入路径未挡自己），这里直接剔除，
   // 让关系图与图例说的是实话（没有真关系就显示「还没有关系边」）。
   const edges = useMemo(() => (graph === null ? [] : graph.edges.filter(e => e.from !== e.to)), [graph])
-  if (corridorQ.kind === 'error') {
-    return (
-      <div className={styles.expandLoading}>
-        {t('corridorFailed')}：{corridorQ.error?.message ?? ''}
-        <button type="button" className={styles.button} onClick={corridorQ.refetch}>{t('retry')}</button>
-      </div>
-    )
-  }
+  // 硬失败（没图可显示）：错误码词典统一的人话块 + 重试。
+  if (corridorQ.kind === 'error') return <FailureNotice t={t} failure={corridorQ.error} onRetry={corridorQ.refetch} />
   if (graph === null) return <div className={styles.expandLoading}>{t('corridorLoad')}</div>
   if (graph.nodes.length === 0) return <EmptyState title={t('corridorEmpty')} hint={t('emptyHint')} />
   return (
@@ -227,12 +222,10 @@ export function SpiralPanel({ t, scope, reloadTick }: {
       {spiralQ.error !== undefined && records !== null && (
         <span className={styles.sectionHint}>{t('queryStaleHint')}</span>
       )}
+      {/* 硬失败：错误码词典统一的人话块 + 重试（保留 panelCard 包裹，布局不变）。 */}
       {spiralQ.kind === 'error' && (
         <div className={styles.panelCard}>
-          <EmptyState title={t('spiralFailed')} hint={spiralQ.error?.message ?? ''} />
-          <div className={styles.expandLoading}>
-            <button type="button" className={styles.button} onClick={spiralQ.refetch}>{t('retry')}</button>
-          </div>
+          <FailureNotice t={t} failure={spiralQ.error} onRetry={spiralQ.refetch} />
         </div>
       )}
       {/* 加载与空态分开：宫殿空态插画不再顶替「读取中」（U2）。 */}

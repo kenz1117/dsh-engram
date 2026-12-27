@@ -11,6 +11,7 @@ import styles from '../panel.module.css'
 import { api } from '../rpc.ts'
 import { useQuery } from '../query/useQuery.ts'
 import { EmptyState, kindLabel, roomPillClass, type T } from '../ui/panel-kit.tsx'
+import { FailureNotice } from '../ui/FailureNotice.tsx'
 import { IdentityBadge } from '../ui/IdentityBadge.tsx'
 import { ConfirmButton } from '../ui/ConfirmButton.tsx'
 
@@ -119,12 +120,8 @@ export function GovernanceView({ t, scope, reloadTick, onChanged }: GovernanceVi
 
   return (
     <div>
-      {gov.kind === 'error' && (
-        <div className={styles.expandLoading}>
-          {t('governanceFailed')}
-          <button type="button" className={styles.button} onClick={gov.refetch}>{t('retry')}</button>
-        </div>
-      )}
+      {/* 硬失败（没数据可显示）：错误码词典统一的人话块 + 重试。 */}
+      {gov.kind === 'error' && <FailureNotice t={t} failure={gov.error} onRetry={gov.refetch} />}
       {gov.kind !== 'error' && (
         <>
           <div className={styles.sectionHead}>

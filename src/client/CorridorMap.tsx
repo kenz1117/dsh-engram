@@ -17,6 +17,7 @@ import { useMemo, useState } from 'react'
 import type { ReactElement } from 'react'
 import styles from './panel.module.css'
 import { KIND_KEY, type EngramKey } from './locales/index.ts'
+import { STATUS_KEY } from './ui/model.ts'
 
 /** 走廊图使用的翻译函数（渲染器合成的窄签名）。 */
 type CorridorT = (key: EngramKey, params?: Record<string, unknown>) => string
@@ -71,6 +72,27 @@ export const EDGE_STYLE: Readonly<Record<string, EdgeStyle>> = {
 
 /** 房间容量（与 src/palace/slots.ts 的容量 9 对齐；满员开新房）。 */
 const ROOM_CAPACITY = 9
+
+/** 边类型 → 词典键（SVG <title> 用；refines / supports 是关系图特有，rel* 其余与审计区共用）。 */
+const EDGE_REL_KEY: Readonly<Record<string, EngramKey>> = {
+  supersedes: 'relSupersedes',
+  contradicts: 'relContradicts',
+  related: 'relRelated',
+  refines: 'relRefines',
+  supports: 'relSupports',
+}
+
+/** 边类型 → 本地化标签（未知类型回退数据值）。 */
+function edgeLabel(t: CorridorT, type: string): string {
+  const key = EDGE_REL_KEY[type]
+  return key === undefined ? type : t(key)
+}
+
+/** 状态 → 本地化标签（与列表行同源 STATUS_KEY；未知值回退原文）。 */
+function statusLabel(t: CorridorT, status: string): string {
+  const key = (STATUS_KEY as Readonly<Record<string, EngramKey>>)[status]
+  return key === undefined ? status : t(key)
+}
 
 /* ---------- 建筑几何（两种视图共用） ---------- */
 
@@ -440,7 +462,7 @@ export function CorridorMap(props: CorridorMapProps): ReactElement {
               opacity={faded ? 0.08 : highlighted ? 1 : 0.55}
               className={styles.edgeFade}
               style={{ transition: 'opacity 200ms ease, stroke-width 200ms ease', animationDelay: `${String(Math.min(idx, 24) * 24)}ms` }}>
-              <title>{`${a.title} --${edge.type}--> ${b.title}`}</title>
+              <title>{`${a.title} --${edgeLabel(t, edge.type)}--> ${b.title}`}</title>
             </path>
           )
         })}
@@ -465,7 +487,7 @@ export function CorridorMap(props: CorridorMapProps): ReactElement {
                 stroke={isSelected ? 'var(--dsw-alias-brand-primary)' : isHovered ? color : 'rgba(255,255,255,0.9)'}
                 strokeWidth={isSelected ? 2 : isHovered ? 1.5 : 1}
                 style={{ transition: 'stroke 160ms ease, stroke-width 160ms ease' }}>
-                <title>{`${n.title}（${n.kind}/${n.status}）`}</title>
+                <title>{`${n.title}（${roomLabel(t, n.kind)} / ${statusLabel(t, n.status)}）`}</title>
               </circle>
             </g>
           )

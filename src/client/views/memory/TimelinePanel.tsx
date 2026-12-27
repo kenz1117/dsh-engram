@@ -7,7 +7,8 @@
 import { useState } from 'react'
 import styles from '../../panel.module.css'
 import { useQuery } from '../../query/useQuery.ts'
-import { EmptyState, kindLabel, LoadFailedLine, type T } from '../../ui/panel-kit.tsx'
+import { EmptyState, kindLabel, type T } from '../../ui/panel-kit.tsx'
+import { FailureNotice } from '../../ui/FailureNotice.tsx'
 import { fmtTime } from '../../ui/model.ts'
 import type {
   EpisodeTimelineAround,
@@ -110,8 +111,9 @@ export function EpisodeTimelineView({ t, scope, reloadTick }: {
       </div>
       {/* 软失败：后台刷新失败但旧数据还在——照常显示，在工具行下加一行不阻塞的提示。 */}
       {staleHint && <span className={styles.sectionHint}>{t('queryStaleHint')}</span>}
-      {groupsQ.kind === 'error' && <LoadFailedLine t={t} msg={groupsQ.error?.message ?? ''} onRetry={groupsQ.refetch} />}
-      {aroundQ.kind === 'error' && <LoadFailedLine t={t} msg={aroundQ.error?.message ?? ''} onRetry={aroundQ.refetch} />}
+      {/* 硬失败：分组 / 邻近扩展各自的错误码词典人话块 + 重试。 */}
+      {groupsQ.kind === 'error' && <FailureNotice t={t} failure={groupsQ.error} onRetry={groupsQ.refetch} />}
+      {aroundQ.kind === 'error' && <FailureNotice t={t} failure={aroundQ.error} onRetry={aroundQ.refetch} />}
       {aroundMissing && <div className={styles.expandLoading}>{t('loadFailed', { msg: t('episodeAroundMissing') })}</div>}
       {around !== null && (
         <section className={`${styles.panelCard} ${styles.episodeAround}`}>

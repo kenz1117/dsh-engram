@@ -1125,3 +1125,36 @@ select.input { padding-right: 28px; appearance: none; }
 .attentionItem:nth-child(3) { animation-delay: 60ms; }
 .attention_warn { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--dsw-alias-label-secondary)) 40%, var(--dsw-alias-border-l2)); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--dsw-alias-label-secondary)) 10%, transparent); }
 .attention_error { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 42%, var(--dsw-alias-border-l2)); background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent); }
+
+/* ---------- 0.13.26 B2 召回页空态教人：示例/最近查询小片（点击目标高 ≥ 24px） ---------- */
+.recallGroups { display: flex; flex-direction: column; gap: var(--space-3); }
+.recallGroupHead { display: flex; align-items: center; gap: var(--space-2); }
+.recallGroupHead .fieldLabel { margin-bottom: 0; }
+.recallClear { margin-left: auto; min-height: 24px; padding: 0 var(--space-2); font-size: var(--fs-body); }
+.recallChip { min-height: 24px; }
+
+/* ---------- 0.13.26 B2 待办收件箱：总览右栏最上面的四行待办（矛盾 / 整理建议 / 失败任务 / 到期复习） ---------- */
+/* 行模型（未知计数 / 到期为 0 不出行等规则）在 views/inboxModel.ts；这里只管版面。 */
+.inbox { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-4); border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--radius-card); background: var(--dsw-alias-bg-layer-1); animation: cardIn var(--dur-slow) var(--ease-spring) both; }
+.inboxHead { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; }
+.inboxTitle { margin: 0; font-size: var(--fs-ctrl); font-weight: 600; color: var(--dsw-alias-label-primary); }
+.inboxSummary { font-size: var(--fs-body); color: var(--dsw-alias-label-tertiary); }
+.inboxList { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.inboxRow { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--space-3); padding: var(--space-2) 0; border-top: 1px solid var(--dsw-alias-border-l1); }
+.inboxList li:first-child { border-top: none; }
+.inboxCount { font-size: var(--fs-body); font-weight: 600; font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-primary); white-space: nowrap; }
+/* 语气只用计数前的小圆点表达：状态色在浅色下对比度不够，不给文字上色（数字保持正文色）。 */
+.inboxWarn::before, .inboxError::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; vertical-align: 1px; }
+.inboxWarn::before { background: var(--dsw-alias-state-warn-primary, var(--dsw-alias-label-secondary)); }
+.inboxError::before { background: var(--dsw-alias-state-error-primary); }
+/* 计数为 0 的行：一行弱化的「没有××」，不带说明与按钮。 */
+.inboxRowDone { grid-template-columns: minmax(0, 1fr); }
+.inboxNone { font-size: var(--fs-body); color: var(--dsw-alias-label-tertiary); }
+.inboxHint { font-size: var(--fs-body); color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
+.inboxGo { min-height: 24px; padding: 0 var(--space-2); border: none; background: none; font-size: var(--fs-body); color: var(--dsw-alias-brand-primary); cursor: pointer; white-space: nowrap; }
+.inboxGo:hover { text-decoration: underline; }
+.inboxGo:disabled { color: var(--dsw-alias-label-tertiary); cursor: default; text-decoration: none; }
+
+/* ---------- 0.13.26 B2 文案落地：弱化说明行（详情抽屉字段值下 / 记录页状态筛选下 / 系统页插件语言卡）。
+   title 悬浮在触屏与读屏上够不着，说明改为可见；字号不小于 --fs-body，只用现有变量 ---------- */
+.visibleHint { flex-basis: 100%; margin: 0; font-size: var(--fs-body); color: var(--dsw-alias-label-tertiary); line-height: 1.4; overflow-wrap: anywhere; }

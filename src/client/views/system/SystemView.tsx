@@ -12,11 +12,14 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import type { ReactElement } from 'react'
 import { createPortal } from 'react-dom'
 import styles from '../../panel.module.css'
-import { api, isProjectResolvingError } from '../../rpc.ts'
+import { api, toQueryFailure } from '../../rpc.ts'
 import { useQuery } from '../../query/useQuery.ts'
+import type { QueryFailure } from '../../query/core.ts'
 import { usePersistedState, usePersistedString } from '../../UiStorage.ts'
 import type { ToastController } from '../../Toast.tsx'
-import { EmptyState, LoadFailedLine, Metric, SelectField, type T } from '../../ui/panel-kit.tsx'
+import { EmptyState, Metric, SelectField, type T } from '../../ui/panel-kit.tsx'
+import { FailureNotice } from '../../ui/FailureNotice.tsx'
+import { AboutView } from './AboutView.tsx'
 import { useDebouncedValue } from '../../ui/useDebouncedValue.ts'
 import {
   activityDetail,
@@ -42,57 +45,44 @@ import pluginPackageJson from '../../../../package.json' with { type: 'json' }
 /** 客户端 bundle 版本：单一来源 = package.json（与面板握手横幅同源）。 */
 const CLIENT_VERSION: string = pluginPackageJson.version
 
-export function LogPanel({ t, telemetry, project, onCleared }: {
+export function LogPanel({ t, telemetry, project: _project, onCleared }: {
   t: T
   telemetry: TelemetrySnapshot | null
-  /** 项目宫殿选择器（仅用于重载依赖；注入在 api() 里做）。 */
+  /** 项目宫殿选择器（宿主仍在传；scope=project 的键由 useQuery 缓存键自动并入，不进依赖）。 */
   project: string | null
   /** 清理成功后回调：让总览遥测（瓦片计数）跟着重取，否则它显示的是清理前的旧值。 */
   onCleared?: (() => void) | undefined
 }): React.ReactElement {
-  const [rows, setRows] = useState<ActivityRow[] | null>(null)
   const [filter, setFilter] = useState<LogFilter>('all')
-  const [failed, setFailed] = useState<string | null>(null)
-  const [reloadTick, setReloadTick] = useState(0)
+  // 活动日志与日志库信息迁 useQuery（0.13.26）：两路都跟随项目选择器——路径带 scope=project
+  //（走 isProjectScopedPath 进缓存键），切换工作区即换键重取，不再错显上一个分库的日志；
+  // ProjectResolving 搁置与请求代数由核心托管。清理成功后 refetch 取代本地 reloadTick。
+  const activityQ = useQuery<{ operations: ActivityRow[] }>('activity?limit=50&scope=project')
+  const storageQ = useQuery<LogStorageInfo>('log-info?scope=project')
+  const rows = activityQ.data?.operations ?? null
   // Журнал дворца — наш собственный: показываем путь и размер, и даём его очистить.
-  const [storage, setStorage] = useState<LogStorageInfo | null>(null)
-  const [storageFailed, setStorageFailed] = useState<string | null>(null)
+  const storage = storageQ.data ?? null
   const [notice, setNotice] = useState<string | null>(null)
   const [confirmClear, setConfirmClear] = useState(false)
   const [clearing, setClearing] = useState(false)
-  useEffect(() => {
-    let cancelled = false
-    api<{ operations: ActivityRow[] }>('activity?limit=50', undefined, true)
-      .then((data) => { if (!cancelled) { setRows(data.operations); setFailed(null) } })
-      .catch((error: Error) => {
-        // 清单解析中：保持加载态（U4），选择器就绪后 project 变化会重取。
-        if (cancelled || isProjectResolvingError(error)) return
-        setFailed(error.message)
-      })
-    api<LogStorageInfo>('log-info', undefined, true)
-      .then((data) => { if (!cancelled) { setStorage(data); setStorageFailed(null) } })
-      .catch((error: Error) => {
-        if (cancelled || isProjectResolvingError(error)) return
-        setStorageFailed(error.message)
-      })
-    return () => { cancelled = true }
-  }, [project, reloadTick])
+  /** 清理失败（写操作的失败不是查询失败，单独记原始异常，渲染时归一成 QueryFailure）：重试按钮重读两路查询。 */
+  const [clearError, setClearError] = useState<unknown>(null)
   /** Очистка журнала: первый клик — вопрос, второй — действие (как у прочих удалений). */
   const clearLog = (): void => {
     if (!confirmClear) { setConfirmClear(true); return }
     setClearing(true)
     api<LogStorageInfo>('log-clear', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }, true)
       .then((data) => {
-        setStorage(data)
-        setStorageFailed(null)
         setNotice(t('logClearDone', { n: data.totals.deleted ?? 0, size: formatBytes(data.totals.fileBytes) }))
         setConfirmClear(false)
-        setReloadTick(tick => tick + 1)
+        setClearError(null)
+        storageQ.refetch()
+        activityQ.refetch()
         // Счётчики-瓦плики берутся из telemetry всего обзора: без этого они остались бы
         // от предыдущей (до очистки) загрузки — показали бы уже удалённые строки.
         onCleared?.()
       })
-      .catch((error: Error) => { setStorageFailed(error.message); setConfirmClear(false) })
+      .catch((error: unknown) => { setClearError(error); setConfirmClear(false) })
       .finally(() => { setClearing(false) })
   }
   const allow = LOG_GROUPS[filter]
@@ -156,11 +146,14 @@ export function LogPanel({ t, telemetry, project, onCleared }: {
         </div>
         <span className={styles.logStorageHint}>{t('logStorageHint')}</span>
         {notice === null ? null : <span className={styles.logStorageNotice}>{notice}</span>}
-        {storageFailed === null ? null : <LoadFailedLine t={t} msg={storageFailed} onRetry={() => { setReloadTick(tick => tick + 1) }} />}
+        {storageQ.kind === 'error' && storage === null
+          ? <FailureNotice t={t} failure={storageQ.error} onRetry={storageQ.refetch} />
+          : null}
+        {clearError === null ? null : <FailureNotice t={t} failure={toQueryFailure(clearError)} onRetry={() => { storageQ.refetch(); activityQ.refetch() }} />}
       </div>
       <div className={styles.panelCard}>
-        {failed !== null
-          ? <LoadFailedLine t={t} msg={failed} onRetry={() => { setReloadTick(tick => tick + 1) }} />
+        {activityQ.kind === 'error' && rows === null
+          ? <FailureNotice t={t} failure={activityQ.error} onRetry={activityQ.refetch} />
           : rows === null
           ? <div className={styles.expandLoading}>{t('loading')}</div>
           : visible.length === 0
@@ -211,6 +204,20 @@ function withLanguage(part: string, code: string): string {
   return part.split('{language}').join(code)
 }
 
+/** Локаль машины как есть (`fr`); пустая строка — прочитать не удалось. */
+function machineLocale(): string {
+  try { return (Intl.DateTimeFormat().resolvedOptions().locale.split('-')[0] ?? '').toLowerCase() } catch { return '' }
+}
+
+/**
+ * Синтетический дворец проверки (dryRun): окно открывается независимо от состояния
+ * дворца и ничего не читает из конфигурации — state всегда «ask». Локаль берём ту же,
+ * что и в жизни: иначе проверка показывала бы не тот язык, который человек увидит.
+ */
+const DRY_RUN_PALACE: NonNullable<RegistrySnapshot['palace']> = {
+  setting: null, source: 'test', conflict: false, machine: machineLocale(), dialogue: null, bases: null, state: 'ask',
+}
+
 export function PalaceLanguageAsk({ t, overlayHost, dryRun, toast, onClose }: {
   t: T
   readonly overlayHost: { readonly current: HTMLDivElement | null }
@@ -221,9 +228,17 @@ export function PalaceLanguageAsk({ t, overlayHost, dryRun, toast, onClose }: {
   /** Закрыть проверку снаружи (окно проверки живёт, пока его держит панель). */
   readonly onClose?: () => void
 }): React.ReactElement | null {
-  const [palace, setPalace] = useState<RegistrySnapshot['palace']>(null)
-  /** Языки дворца с сервера: что предлагать в выборе. */
-  const [languages, setLanguages] = useState<readonly PalaceLanguageOption[]>([])
+  // Снимок реестра迁 useQuery（0.13.26）：与维护页根部同 key（核心去重）；检查模式窗口
+  // 不读配置——宫殿用上面的合成快照，不等请求。宫殿与语言清单直接从快照派生。
+  const registryQ = useQuery<RegistrySnapshot>('registry')
+  const snapshot = registryQ.data
+  const palace = dryRun === true ? DRY_RUN_PALACE : snapshot?.palace ?? null
+  /** Языки дворца с сервера: что предлагать в выборе. Список терпит пустоту: старый
+   *  сервер его не отдаёт, и окно всё равно должно открыться — с одним выбором
+   *  «другой язык», а не с пустым полем. */
+  const languages = snapshot?.languages ?? []
+  /** Причина сбоя чтения снимка: строка у кнопок (сбой отправки приоритетнее, см. shownFailed). */
+  const readFailed = registryQ.error?.message ?? null
   /** Предохранитель: пока снят — идёт отсчёт окна. */
   const [guard, setGuard] = useState(true)
   /** Длина окна из настройки: её же проверяет сервер, поэтому в проверке она настоящая. */
@@ -235,36 +250,31 @@ export function PalaceLanguageAsk({ t, overlayHost, dryRun, toast, onClose }: {
   const [saved, setSaved] = useState<string | null>(null)
   const [failed, setFailed] = useState<string | null>(null)
   const [closed, setClosed] = useState(false)
-  // Проверка: окно открывается независимо от состояния дворца и ничего не читает
-  // из конфигурации. Локаль берём ту же, что и в жизни, — иначе проверка показывала
-  // бы не тот язык, который человек увидит на первом старте.
-  //
-  // Список языков берётся с сервера и в проверке тоже: проверка должна показывать
-  // ровно то, что человек увидит на первом старте, а не копию тройки из сборки.
+  // Предустановка выбора — из первого доступного снимка, один раз (U5: фоновой пересчёт
+  // меняет объект данных и не должен затирать уже выбранный человеком язык).
+  const seededRef = useRef(false)
   useEffect(() => {
-    if (dryRun !== true) return
-    const machine = ((): string => {
-      try { return (Intl.DateTimeFormat().resolvedOptions().locale.split('-')[0] ?? '').toLowerCase() } catch { return '' }
-    })()
-    setPalace({ setting: null, source: 'test', conflict: false, machine, dialogue: null, bases: null, state: 'ask' })
-    let cancelled = false
-    api<RegistrySnapshot>('registry')
-      .then((snapshot) => {
-        if (cancelled) return
-        // Поля-новички читаются терпимо к пустоте: сервер плагина и его клиент грузятся
-        // из разных файлов, и сразу после обновления клиент может оказаться новее сервера
-        // (старый процесс в памяти). Без этого панель падала бы целиком с TypeError.
-        setLanguages(snapshot.languages ?? [])
-        // Длина окна — из настройки: проверка должна считать ровно так же, как жизнь.
-        setWindowSec(snapshot.palaceChangeWindowSec ?? GUARD_SECONDS)
-        setLeft(snapshot.palaceChangeWindowSec ?? GUARD_SECONDS)
-        const supported = (snapshot.languages ?? []).some(row => row.code === machine) ? machine : null
-        setSuggested(supported ?? 'other')
-        setChoice(supported ?? 'other')
-      })
-      .catch((error: Error) => { if (!cancelled) setFailed(error.message) })
-    return () => { cancelled = true }
-  }, [dryRun])
+    const snap = registryQ.data
+    if (snap === undefined || seededRef.current) return
+    seededRef.current = true
+    if (dryRun === true) {
+      // Длина окна — из настройки: проверка должна считать ровно так же, как жизнь.
+      setWindowSec(snap.palaceChangeWindowSec ?? GUARD_SECONDS)
+      setLeft(snap.palaceChangeWindowSec ?? GUARD_SECONDS)
+      const supported = (snap.languages ?? []).some(row => row.code === DRY_RUN_PALACE.machine) ? DRY_RUN_PALACE.machine : null
+      setSuggested(supported ?? 'other')
+      setChoice(supported ?? 'other')
+      return
+    }
+    if (snap.palace === null) return
+    // При расхождении подставляем язык диалогов, а не локаль: человек уже показал,
+    // на каком языке он говорит, и это сильнее настроек машины. В остальных случаях
+    // предустановка — локаль Windows.
+    const preferred = snap.palace.state === 'mismatch' ? snap.palace.dialogue : snap.palace.machine
+    const supported = (snap.languages ?? []).some(row => row.code === preferred) ? preferred : null
+    setSuggested(supported ?? 'other')
+    setChoice(supported ?? 'other')
+  }, [registryQ.data, dryRun])
   // Отсчёт окна — свойство формы, а не фоновая задача: сняли предохранитель — пошло,
   // поставили обратно — обнулилось. На нуле предохранитель встаёт сам.
   useEffect(() => {
@@ -278,30 +288,6 @@ export function PalaceLanguageAsk({ t, overlayHost, dryRun, toast, onClose }: {
     const id = setTimeout(() => { setLeft(left - 1) }, 1000)
     return () => { clearTimeout(id) }
   }, [guard, left, windowSec, toast?.push, t])
-  useEffect(() => {
-    if (dryRun === true) return
-    let cancelled = false
-    api<RegistrySnapshot>('registry')
-      // palace !== null значит «определять было что, а решения нет»: настройка всё ещё auto.
-      .then((snapshot) => {
-        if (cancelled || snapshot.palace === null) return
-        // При расхождении подставляем язык диалогов, а не локаль: человек уже показал,
-        // на каком языке он говорит, и это сильнее настроек машины. В остальных случаях
-        // предустановка — локаль Windows.
-        const preferred = snapshot.palace.state === 'mismatch'
-          ? snapshot.palace.dialogue
-          : snapshot.palace.machine
-        // Список языков терпит пустоту: старый сервер его не отдаёт, и окно всё равно
-        // должно открыться — с одним выбором «другой язык», а не с пустым полем.
-        const supported = (snapshot.languages ?? []).some(row => row.code === preferred) ? preferred : null
-        setLanguages(snapshot.languages ?? [])
-        setPalace(snapshot.palace)
-        setSuggested(supported ?? 'other')
-        setChoice(supported ?? 'other')
-      })
-      .catch((error: Error) => { if (!cancelled) setFailed(error.message) })
-    return () => { cancelled = true }
-  }, [])
   /**
    * Окно открывает сервер: он сам запоминает начало отсчёта и язык, на котором стоят базы
    * (решение 24.10). Без этого сервер откажет в записи: предохранитель держит сервер,
@@ -379,6 +365,8 @@ export function PalaceLanguageAsk({ t, overlayHost, dryRun, toast, onClose }: {
       .catch((error: Error) => { setFailed(error.message) })
       .finally(() => { setPending(false) })
   }
+  // Одна строка отказа: сбой отправки живой и стоит первым, сбой чтения снимка — запасной.
+  const shownFailed = failed ?? readFailed
   const choices: readonly PalaceAskChoice[] = [...languages.map(row => row.code), 'other']
   const screen = (
     <div className={styles.importLayer} role="dialog" aria-modal="true" aria-label={title}>
@@ -447,7 +435,7 @@ export function PalaceLanguageAsk({ t, overlayHost, dryRun, toast, onClose }: {
             </div>
           ) : null}
           {saved === null ? null : <p className={styles.regNote}>{t('palaceAskSaved', { language: saved })}</p>}
-          {failed === null ? null : <p className={styles.regNote}>{t('loadFailed', { msg: failed })}</p>}
+          {shownFailed === null ? null : <p className={styles.regNote}>{t('loadFailed', { msg: shownFailed })}</p>}
           <div className={styles.modalFoot}>
             <button type="button" className={styles.button} disabled={pending}
               onClick={close}>{t('palaceAskLater')}</button>
@@ -544,19 +532,13 @@ function HistoryBackfillCard({ t, toast }: { t: T; toast: ToastController }): Re
   // U10：数字输入防抖——每敲一个键不重发一次估算请求，250ms 静默后才取数。
   const debTurns = useDebouncedValue(maxTurns, 250)
   const debTotal = useDebouncedValue(maxTotal, 250)
-  const [models, setModels] = useState<ModelsView | null>(null)
-  const [estimate, setEstimate] = useState<BackfillEstimateView | null>(null)
-  const [status, setStatus] = useState<BackfillStatusView | null>(null)
+  // 三路读取迁 useQuery（0.13.26）：模型清单 / 估算 / 进度各自取数；估算的参数（防抖后）
+  // 在路径里，键一变即重取；竞态由请求代数托管。
+  // 已注册模型清单：只拉一次（模型注册表变化不频繁，切换 tab 会重新挂载）；失败静默
+  // （data undefined → 下拉空），与旧 catch 置空清单一致。
+  const modelsQ = useQuery<ModelsView>('models')
+  const models = modelsQ.data ?? null
   const [busy, setBusy] = useState(false)
-
-  // 已注册模型清单：只拉一次（模型注册表变化不频繁，切换 tab 会重新挂载）。
-  useEffect(() => {
-    let cancelled = false
-    api<ModelsView>('models')
-      .then((data) => { if (!cancelled) setModels(data) })
-      .catch(() => { if (!cancelled) setModels({ providers: [], failures: [] }) })
-    return () => { cancelled = true }
-  }, [])
 
   /** 显式选中的辅助模型（未选 = 交给后端用当前在用的模型）。 */
   const selection = ((): { provider: string; model: string } | undefined => {
@@ -576,33 +558,25 @@ function HistoryBackfillCard({ t, toast }: { t: T; toast: ToastController }): Re
   }
   const query = params.toString()
 
-  const reload = useCallback((): void => {
-    setBusy(true)
-    api<{ estimate: BackfillEstimateView }>(`history-backfill?${query}`)
-      .then((data) => { setEstimate(data.estimate) })
-      .catch((error: Error) => { toast.push('error', error.message) })
-      .finally(() => { setBusy(false) })
-    // 依赖 toast.push（稳定引用）而非整个 toast 对象：后者每次渲染换新，
-    // 曾让本 effect 在每次父渲染时重拉估算（审计 N19）。
-  }, [query, toast.push])
-  useEffect(() => { reload() }, [reload])
+  // 估算迁 useQuery（0.13.26）：换参数（防抖后）即重取；翻页式先显示上一份估算
+  //（keepPreviousData）；重估按钮走 refetch。硬失败（无数据）在估算区给失败行 + 重试，
+  // 不再靠 toast 一闪——旧实现失败后估算永远停在「估算中」。
+  const estimateQ = useQuery<{ estimate: BackfillEstimateView }>(`history-backfill?${query}`, { keepPreviousData: true })
+  const estimate = estimateQ.data?.estimate ?? null
+  const estimateBusy = estimateQ.kind === 'loading' || estimateQ.refreshing
 
-  // 进度轮询：运行中每 1.5 秒一次；空闲只拉一次拿最终态。
-  const running = status?.progress.state === 'running'
+  // 进度轮询迁 useQuery（0.13.26）：运行中每 1.5 秒 refetch 一次（force 绕过新鲜度），
+  // 空闲只拉一次拿最终态；开始/暂停写成功后 refetch，取代从 POST 响应里取状态。
   // v0.8.12:轮询失败不再静默——服务重启会杀掉运行中的回填,吞掉错误会让 UI 永远停在「回填中」。
-  const [pollFailed, setPollFailed] = useState(false)
+  const statusQ = useQuery<BackfillStatusView>('history-backfill/status')
+  const status = statusQ.data ?? null
+  const pollFailed = statusQ.error !== undefined
+  const running = status?.progress.state === 'running'
   useEffect(() => {
-    let cancelled = false
-    const poll = (): void => {
-      api<BackfillStatusView>('history-backfill/status')
-        .then((data) => { if (!cancelled) { setStatus(data); setPollFailed(false) } })
-        .catch(() => { if (!cancelled) setPollFailed(true) })
-    }
-    poll()
-    if (!running) return () => { cancelled = true }
-    const timer = window.setInterval(poll, 1500)
-    return () => { cancelled = true; window.clearInterval(timer) }
-  }, [running])
+    if (!running) return undefined
+    const timer = window.setInterval(() => { statusQ.refetch() }, 1500)
+    return () => { window.clearInterval(timer) }
+  }, [running, statusQ.refetch])
 
   const start = (): void => {
     setBusy(true)
@@ -615,7 +589,7 @@ function HistoryBackfillCard({ t, toast }: { t: T; toast: ToastController }): Re
         ...(selection === undefined ? {} : { provider: selection.provider, model: selection.model }),
       }),
     })
-      .then((data) => { setStatus(data.status) })
+      .then(() => { statusQ.refetch() })
       .catch((error: Error) => { toast.push('error', error.message) })
       .finally(() => { setBusy(false) })
   }
@@ -623,7 +597,7 @@ function HistoryBackfillCard({ t, toast }: { t: T; toast: ToastController }): Re
     api<{ status: BackfillStatusView }>('history-backfill/cancel', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
     })
-      .then((data) => { setStatus(data.status) })
+      .then(() => { statusQ.refetch() })
       .catch((error: Error) => { toast.push('error', error.message) })
   }
 
@@ -715,7 +689,9 @@ function HistoryBackfillCard({ t, toast }: { t: T; toast: ToastController }): Re
 
       {/* 估算：零成本先看数（不写库、不调 LLM）。 */}
       <div className={styles.backfillEstimate}>
-        {estimate === null
+        {estimateQ.kind === 'error' && estimate === null
+          ? <FailureNotice t={t} failure={estimateQ.error} onRetry={estimateQ.refetch} />
+          : estimate === null
           ? <span className={styles.backfillMuted}>{t('backfillEstimating')}</span>
           : estimate.unavailable !== undefined
             ? <span className={styles.backfillMuted}>{estimate.unavailable}</span>
@@ -744,9 +720,10 @@ function HistoryBackfillCard({ t, toast }: { t: T; toast: ToastController }): Re
 
       <div className={styles.cardDivider} />
       <div className={styles.backfillActions}>
-        <button type="button" className={styles.button} disabled={busy} onClick={reload}>{t('backfillReestimate')}</button>
+        <button type="button" className={styles.button} disabled={busy || estimateBusy}
+          onClick={estimateQ.refetch}>{t('backfillReestimate')}</button>
         <button type="button" className={`${styles.button} ${styles.primary}`}
-          disabled={busy || running || estimate === null || estimate.unavailable !== undefined || estimate.pendingTurns === 0}
+          disabled={busy || estimateBusy || running || estimate === null || estimate.unavailable !== undefined || estimate.pendingTurns === 0}
           onClick={start}>{t('backfillStart')}</button>
         <button type="button" className={styles.button} disabled={!running} onClick={pause}>{t('backfillPause')}</button>
       </div>
@@ -876,10 +853,10 @@ function hostOf(endpoint: string): string {
 }
 
 function JevConfigCard({ t, toast }: { t: T; toast: ToastController }): React.ReactElement {
-  const [view, setView] = useState<JevPanelView | null>(null)
-  /** 初次读取失败的原因（U3）：失败与「读取中」互斥，失败给可用的重试。 */
-  const [loadFailed, setLoadFailed] = useState<string | null>(null)
-  const [loadTick, setLoadTick] = useState(0)
+  // jev-config 读取迁 useQuery（0.13.26）：view 直接从数据派生；表单草稿只在首个快照
+  // 播种一次——保存成功后的 refetch 会换新对象，不得把人正在编辑的字段冲回服务端值（U5）。
+  const configQ = useQuery<JevPanelView>('jev-config')
+  const view = configQ.data ?? null
   const [enabled, setEnabled] = useState(false)
   const [provider, setProvider] = useState('')
   const [protocol, setProtocol] = useState<JevProtocol>('systemone')
@@ -900,30 +877,28 @@ function JevConfigCard({ t, toast }: { t: T; toast: ToastController }): React.Re
   const last = useMemo(() => readJevCheck(lastRaw), [lastRaw])
 
   // Initial load: form starts from the saved override; providers come from DSH via the same response.
+  const seededRef = useRef(false)
   useEffect(() => {
-    let cancelled = false
-    api<JevPanelView>('jev-config')
-      .then((data) => {
-        if (cancelled) return
-        setView(data)
-        setEnabled(data.enabled)
-        setProvider(data.provider ?? '')
-        setProtocol(data.protocol ?? 'systemone')
-        setEndpoint(data.endpoint ?? '')
-        setModel(data.model ?? '')
-        setTimeoutMs(String(data.timeoutMs))
-        setLoadFailed(null)
-      })
-      .catch((error: Error) => {
-        if (cancelled) return
-        // 失败留在卡片上（带重试），别只飘一个 toast——否则永远停在「读取中」（U3）。
-        setLoadFailed(error.message)
-        toast.push('error', `${t('jevLoadFailed')}: ${error.message}`)
-      })
-    return () => { cancelled = true }
-    // 依赖 toast.push（稳定引用）而非整个 toast 对象——曾构成死循环：加载失败弹
-    // toast → 父组件重渲染 → toast 对象换新 → effect 重触发 → 再弹（审计 N19）。
-  }, [t, toast.push, loadTick])
+    const data = configQ.data
+    if (data === undefined || seededRef.current) return
+    seededRef.current = true
+    setEnabled(data.enabled)
+    setProvider(data.provider ?? '')
+    setProtocol(data.protocol ?? 'systemone')
+    setEndpoint(data.endpoint ?? '')
+    setModel(data.model ?? '')
+    setTimeoutMs(String(data.timeoutMs))
+  }, [configQ.data])
+
+  // 初载失败弹一次 toast（每次不同的失败对象只报一次，软失败不打扰）——失败本身留在
+  // 卡片上（带重试），别只飘一个 toast（U3）。依赖 toast.push（稳定引用，审计 N19）。
+  const toastedRef = useRef<QueryFailure | null>(null)
+  useEffect(() => {
+    const failure = configQ.error
+    if (failure === undefined || configQ.data !== undefined || toastedRef.current === failure) return
+    toastedRef.current = failure
+    toast.push('error', `${t('jevLoadFailed')}: ${failure.message}`)
+  }, [configQ.error, configQ.data, toast.push, t])
 
   /** 所选提供商的端点模板：按当前协议取 System One 或 chat/completions 推导值。 */
   const templateOf = (id: string, forProtocol: JevProtocol): string => {
@@ -968,8 +943,9 @@ function JevConfigCard({ t, toast }: { t: T; toast: ToastController }): React.Re
         timeoutMs: Number(timeoutMs),
       }),
     })
-      .then((data) => {
-        setView(data.view)
+      .then(() => {
+        // 保存成功后 refetch 重读配置（0.13.26）：状态行/阈值随新数据走；表单草稿不重置。
+        configQ.refetch()
         toast.push('success', t('jevSaved'))
       })
       .catch((error: Error) => { toast.push('error', error.message) })
@@ -1045,8 +1021,9 @@ function JevConfigCard({ t, toast }: { t: T; toast: ToastController }): React.Re
   }
 
   if (view === null) {
-    return loadFailed !== null
-      ? <LoadFailedLine t={t} msg={`${t('jevLoadFailed')}: ${loadFailed}`} onRetry={() => { setLoadTick(value => value + 1) }} />
+    // 初次读取失败（U3）：硬失败（无数据）才有失败块，失败与「读取中」互斥。
+    return configQ.kind === 'error'
+      ? <FailureNotice t={t} failure={configQ.error} onRetry={configQ.refetch} />
       : <span className={styles.jevMuted}>{t('loading')}</span>
   }
 
@@ -1198,27 +1175,29 @@ const VERDICT_KEY: Readonly<Record<JevObservationView['verdict'], EngramKey>> = 
 }
 
 function JevObservationsCard({ t, toast }: { t: T; toast: ToastController }): React.ReactElement {
-  const [items, setItems] = useState<readonly JevObservationView[] | null>(null)
-
+  // 观测轮询迁 useQuery（0.13.26）：1.5 秒节奏不变（refetch 走 force，绕过新鲜度）；
+  // 竞态由请求代数托管，软失败保留旧观测不闪空。
+  const obsQ = useQuery<{ items: readonly JevObservationView[] }>('jev-observations')
   useEffect(() => {
-    let cancelled = false
-    // 初载失败弹 toast；轮询失败静默重试（观测卡不值得刷屏打扰）。
-    const reload = (reportFailure: boolean): void => {
-      api<{ items: readonly JevObservationView[] }>('jev-observations')
-        .then((data) => { if (!cancelled) setItems(data.items) })
-        .catch((error: Error) => {
-          if (cancelled) return
-          setItems(previous => previous ?? [])
-          if (reportFailure) toast.push('error', `${t('jevObsLoadFailed')}: ${error.message}`)
-        })
-    }
-    reload(true)
-    const timer = window.setInterval(() => reload(false), 1500)
-    return () => { cancelled = true; window.clearInterval(timer) }
-    // toast.push 稳定引用：整个对象每渲染换新，曾让 1.5s 轮询器每次渲染拆了重建（审计 N19）。
-  }, [t, toast.push])
+    const timer = window.setInterval(() => { obsQ.refetch() }, 1500)
+    return () => { window.clearInterval(timer) }
+  }, [obsQ.refetch])
 
-  if (items === null) return <span className={styles.jevMuted}>{t('loading')}</span>
+  // 初载失败弹一次 toast（旧实现只有首轮报告失败）；轮询失败静默重试——观测卡不值得刷屏打扰。
+  // 硬失败（无数据）不再冒充「没有观测」：明确失败行 + 重试。
+  const toastedRef = useRef(false)
+  useEffect(() => {
+    if (obsQ.error === undefined || obsQ.data !== undefined || toastedRef.current) return
+    toastedRef.current = true
+    toast.push('error', `${t('jevObsLoadFailed')}: ${obsQ.error.message}`)
+  }, [obsQ.error, obsQ.data, toast.push, t])
+
+  const items = obsQ.data?.items ?? null
+  if (items === null) {
+    return obsQ.kind === 'error'
+      ? <FailureNotice t={t} failure={obsQ.error} onRetry={obsQ.refetch} />
+      : <span className={styles.jevMuted}>{t('loading')}</span>
+  }
   if (items.length === 0) return <span className={styles.jevMuted}>{t('jevObsEmpty')}</span>
 
   return (
@@ -2088,13 +2067,8 @@ function PluginLanguageCard({ t, snapshot, onReload, overlayHost, lang, onTestPa
    * независимый выбор: он не переключает панель и ничего не пишет в настройки.
    */
   const [dictLanguage, setDictLanguage] = useState<string>(lang)
-  /** Счётчики словарей выбранного языка; null — ещё не прочитаны. */
-  const [dictStats, setDictStats] = useState<readonly DictStatView[] | null>(null)
-  /** Просьба перечитать счётчики: после заведения словаря язык тот же, а данные новые. */
-  const [dictReload, setDictReload] = useState(0)
   /** Язык, выбранный справа в поле «Создать словарь» (подпись, а не код: так ищут глазами). */
   const [createLanguage, setCreateLanguage] = useState<string>('')
-  const [dictError, setDictError] = useState<string | null>(null)
   const tt = (key: EngramKey, params?: Record<string, string | number>): string => t(key, params)
   /**
    * Языки реестра. Список терпит отсутствие поля: клиент и сервер плагина едут разными
@@ -2108,28 +2082,18 @@ function PluginLanguageCard({ t, snapshot, onReload, overlayHost, lang, onTestPa
    * обслуживания: снимок описывает язык, на котором плагин считает сейчас, а человек
    * смотрит на язык, выбранный в блоке. Всего строк — это термины набора (строки
    * таблицы), заполнено — те, у которых правая клетка непустая.
+   *
+   * 迁 useQuery（0.13.26）：语言在路径里，键一变即重取；两路任一失败都不出计数
+   *（与旧 Promise.all 的口径一致），失败原因合并成一行。
    */
-  // biome-ignore lint/correctness/useExhaustiveDependencies: dictReload 只作触发器——全局重访时重拉词典计数，函数体不需要读它
-  useEffect(() => {
-    let alive = true
-    void (async () => {
-      try {
-        const [messages, panel] = await Promise.all([
-          api<DictionarySetView>(`dictionary?set=messages&language=${encodeURIComponent(dictLanguage)}`),
-          api<DictionarySetView>(`dictionary?set=panel&language=${encodeURIComponent(dictLanguage)}`),
-        ])
-        if (!alive) return
-        setDictStats([
-          { set: 'messages', label: 'registryDictionaryMessages', view: messages },
-          { set: 'panel', label: 'registryDictionaryPanel', view: panel },
-        ])
-        setDictError(null)
-      } catch (cause) {
-        if (alive) setDictError(cause instanceof Error ? cause.message : String(cause))
-      }
-    })()
-    return () => { alive = false }
-  }, [dictLanguage, dictReload])
+  const messagesQ = useQuery<DictionarySetView>(`dictionary?set=messages&language=${encodeURIComponent(dictLanguage)}`)
+  const panelSetQ = useQuery<DictionarySetView>(`dictionary?set=panel&language=${encodeURIComponent(dictLanguage)}`)
+  /** Счётчики словарей выбранного языка; null — ещё не прочитаны (или одна из дорог не доехала). */
+  const dictStats: readonly DictStatView[] | null = messagesQ.data === undefined || panelSetQ.data === undefined ? null : [
+    { set: 'messages', label: 'registryDictionaryMessages', view: messagesQ.data },
+    { set: 'panel', label: 'registryDictionaryPanel', view: panelSetQ.data },
+  ]
+  const dictError = messagesQ.error?.message ?? panelSetQ.error?.message ?? null
   /**
    * Языки для выбора в блоке «Язык Плагина»: те, что знает реестр языков, плюс язык
    * панели, если его там ещё нет. Своего списка клиент не держит намеренно — иначе
@@ -2195,10 +2159,12 @@ function PluginLanguageCard({ t, snapshot, onReload, overlayHost, lang, onTestPa
         // показывать выбор, которого больше нет, а снимок перечитываем — список языков
         // без словаря приходит с сервера, а не считается по памяти панели.
         setCreateLanguage('')
-        setDictLanguage(code)
         setDictionaryOpen(true)
         await onReload()
-        setDictReload(value => value + 1)
+        // Счётчики перечитываем (0.13.26: refetch вместо dictReload)。Сменился язык —
+        // ключ уже другой и запрос уйдёт сам; не сменился — форсируем перечитать.
+        if (code === dictLanguage) { messagesQ.refetch(); panelSetQ.refetch() }
+        setDictLanguage(code)
       })
       .catch((cause: Error) => { toast.push('error', tt('dictCreateFailed', { error: cause.message })) })
   }
@@ -2211,9 +2177,11 @@ function PluginLanguageCard({ t, snapshot, onReload, overlayHost, lang, onTestPa
           <h3 className={styles.cardTitle}>{tt('pluginLanguageTitle')}</h3>
           {onTestPanel === undefined ? null : (
             <button type="button" className={styles.button}
-              onClick={onTestPanel}>{tt('panelTestOpen')}</button>
+              onClick={() => { onTestPanel }}>{tt('panelTestOpen')}</button>
           )}
         </div>
+        {/* 面板语言 vs 宫殿语言是高频混淆（#61）：标题下给一行可见说明（原 SelectField 的 title 同文案）。 */}
+        <p className={styles.visibleHint}>{tt('hintPanelLanguage')}</p>
             {/* Две задачи — двумя группами, а не одним длинным рядом: «какой словарь сейчас»
                 и «завести новый» — разные дела, и в узкой колонке они встают друг на друга. */}
             <div className={styles.opsFieldGrid}>
@@ -2291,8 +2259,8 @@ function PluginLanguageCard({ t, snapshot, onReload, overlayHost, lang, onTestPa
   )
 }
 
-/** System 工作面的六个面向（0.13）：每个面向只回答一个问题。 */
-export type SystemSection = 'runtime' | 'storage' | 'models' | 'backfill' | 'jev' | 'logs'
+/** System 工作面的面向（0.13 起六个，0.13.26 加「关于」）：每个面向只回答一个问题。 */
+export type SystemSection = 'runtime' | 'storage' | 'models' | 'backfill' | 'jev' | 'logs' | 'about'
 
 /** jobs 只读 API 的行（插件级队列，不属于任何分库）。 */
 interface JobRowView {
@@ -2330,33 +2298,21 @@ function RuntimeSection({ t, reloadTick, telemetry }: {
   /** 总览遥测：embeds 块来自服务端进程级计数；旧服务端可能不下发，全部可选。 */
   telemetry: TelemetrySnapshot | null
 }): ReactElement {
-  const [version, setVersion] = useState<string | null>(null)
-  const [modes, setModes] = useState<{ readonly ingest?: string | undefined; readonly reflect?: string | undefined } | null>(null)
-  const [jobs, setJobs] = useState<JobsView | null>(null)
-  const [models, setModels] = useState<readonly { id: string; label: string | null; dtype: string; dimensions: number | null }[]>([])
-  const [failed, setFailed] = useState<string | null>(null)
-  /** 本地重试信号：失败行上的「重试」按钮走它，不必惊动整个面板的 reloadTick。 */
-  const [retryTick, setRetryTick] = useState(0)
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick 是重载信号——外部写操作后要重新取一次运行时事实
-  useEffect(() => {
-    let cancelled = false
-    Promise.all([
-      api<{ pluginVersion: string; ingest?: string; reflect?: string }>('version'),
-      api<JobsView>('jobs?limit=20'),
-      api<RegistrySnapshot>('registry'),
-    ])
-      .then(([v, j, r]) => {
-        if (cancelled) return
-        setVersion(v.pluginVersion)
-        setModes({ ingest: v.ingest, reflect: v.reflect })
-        setJobs(j)
-        setModels(r.models)
-        setFailed(null)
-      })
-      .catch((err: Error) => { if (!cancelled) setFailed(err.message) })
-    return () => { cancelled = true }
-  }, [reloadTick, retryTick])
+  // 三路运行时事实迁 useQuery（0.13.26）：version / jobs / registry 各自取数，registry 与
+  // SystemView 根部同 key（核心去重，不再双发）；reloadTick 走 rev。旧 Promise.all 是一票
+  // 否决；现在失败行只在硬失败（无数据）时合并展示，重试重发全部——有数据的卡片继续显示。
+  const versionQ = useQuery<{ pluginVersion: string; ingest?: string; reflect?: string }>('version', { rev: reloadTick })
+  const jobsQ = useQuery<JobsView>('jobs?limit=20', { rev: reloadTick })
+  const runtimeRegistryQ = useQuery<RegistrySnapshot>('registry', { rev: reloadTick })
+  const version = versionQ.data?.pluginVersion ?? null
+  const modes = versionQ.data === undefined ? null : { ingest: versionQ.data.ingest, reflect: versionQ.data.reflect }
+  const jobs = jobsQ.data ?? null
+  const models = runtimeRegistryQ.data?.models ?? []
+  /** 硬失败块：谁没数据报谁的第一个硬失败（统一失败块吃 QueryFailure）；软失败（有旧数据）不把卡片翻成失败态。 */
+  const failure = (versionQ.error !== undefined && versionQ.data === undefined ? versionQ.error : null)
+    ?? (jobsQ.error !== undefined && jobsQ.data === undefined ? jobsQ.error : null)
+    ?? (runtimeRegistryQ.error !== undefined && runtimeRegistryQ.data === undefined ? runtimeRegistryQ.error : null)
+  const retryAll = (): void => { versionQ.refetch(); jobsQ.refetch(); runtimeRegistryQ.refetch() }
 
   const mismatch = version !== null && version !== CLIENT_VERSION
   const embedFailures = telemetry?.embeds?.failures ?? 0
@@ -2366,7 +2322,7 @@ function RuntimeSection({ t, reloadTick, telemetry }: {
         <h4 className={styles.sectionTitle}>{t('systemRuntime')}</h4>
         <span className={styles.sectionHint}>{t('pageHeaderRuntimeSubtitle')}</span>
       </div>
-      {failed !== null && <LoadFailedLine t={t} msg={failed} onRetry={() => { setRetryTick(value => value + 1) }} />}
+      {failure !== null && <FailureNotice t={t} failure={failure} onRetry={retryAll} />}
       <div className={styles.panelCard}>
         <div className={styles.cardHead}>
           <h3 className={styles.cardTitle}>{t('systemVersionCard')}</h3>
@@ -2391,7 +2347,9 @@ function RuntimeSection({ t, reloadTick, telemetry }: {
           <h3 className={styles.cardTitle}>{t('systemJobsTitle')}</h3>
         </div>
         {jobs === null
-          ? <div className={styles.expandLoading}>{t('loading')}</div>
+          ? jobsQ.kind === 'error'
+            ? null
+            : <div className={styles.expandLoading}>{t('loading')}</div>
           : !jobs.available
             ? <p className={styles.sectionHint}>{t('systemJobsUnavailable')}</p>
             : (
@@ -2476,32 +2434,17 @@ function StorageSection({ t, reloadTick }: {
   t: T
   reloadTick: number
 }): ReactElement {
-  const [stores, setStores] = useState<readonly StoreStatsView[] | null>(null)
-  const [storage, setStorage] = useState<LogStorageInfo | null>(null)
-  const [failed, setFailed] = useState<string | null>(null)
-  /** 本地重试信号：失败后给「重试」按钮用，失败态下不再显示「加载中」。 */
-  const [retryTick, setRetryTick] = useState(0)
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick 是重载信号——外部写操作后要重新取一次存储事实
-  useEffect(() => {
-    let cancelled = false
-    Promise.all([
-      api<{ parts: readonly StoreStatsView[] }>('stats'),
-      api<LogStorageInfo>('log-info', undefined, true),
-    ])
-      .then(([s, l]) => {
-        if (cancelled) return
-        setStores(s.parts)
-        setStorage(l)
-        setFailed(null)
-      })
-      .catch((err: Error) => {
-        // log-info 走 project 作用域：清单解析中保持加载态（U4）。
-        if (cancelled || isProjectResolvingError(err)) return
-        setFailed(err.message)
-      })
-    return () => { cancelled = true }
-  }, [reloadTick, retryTick])
+  // 两路存储事实迁 useQuery（0.13.26）：stats 不吃选择器（键固定）；log-info 跟随项目
+  // 选择器——路径带 scope=project 进缓存键，清单解析中由 useQuery 搁置、就绪后重试，
+  // 不再需要 isProjectResolvingError 特判。失败行合并展示硬失败；有数据的表格继续显示。
+  const statsQ = useQuery<{ parts: readonly StoreStatsView[] }>('stats', { rev: reloadTick })
+  const logInfoQ = useQuery<LogStorageInfo>('log-info?scope=project', { rev: reloadTick })
+  const stores = statsQ.data?.parts ?? null
+  const storage = logInfoQ.data ?? null
+  /** 硬失败块：谁没数据报谁的第一个硬失败（统一失败块吃 QueryFailure）；软失败（有旧数据）不把卡片翻成失败态。 */
+  const failure = (statsQ.error !== undefined && statsQ.data === undefined ? statsQ.error : null)
+    ?? (logInfoQ.error !== undefined && logInfoQ.data === undefined ? logInfoQ.error : null)
+  const retryAll = (): void => { statsQ.refetch(); logInfoQ.refetch() }
 
   return (
     <div className={styles.cardStack}>
@@ -2509,10 +2452,10 @@ function StorageSection({ t, reloadTick }: {
         <h4 className={styles.sectionTitle}>{t('systemStorage')}</h4>
         <span className={styles.sectionHint}>{t('pageHeaderStorageSubtitle')}</span>
       </div>
-      {failed !== null && <LoadFailedLine t={t} msg={failed} onRetry={() => { setRetryTick(value => value + 1) }} />}
+      {failure !== null && <FailureNotice t={t} failure={failure} onRetry={retryAll} />}
       <div className={styles.panelCard}>
         {/* 失败后不再挂「读取中」：失败与加载互斥（U3），重试成功才回到表格。 */}
-        {failed !== null
+        {statsQ.kind === 'error' && stores === null
           ? null
           : stores === null
             ? <div className={styles.expandLoading}>{t('loading')}</div>
@@ -2633,10 +2576,21 @@ export function SystemView({
       </div>
     )
   }
+  if (section === 'about') {
+    return (
+      <div>
+        <div className={styles.sectionHead}>
+          <h4 className={styles.sectionTitle}>{tt('sysSectionAbout')}</h4>
+        </div>
+        {/* 版本卡与「更多作品」随 0.13.26 总览去推广收进这里（方案 §9.4）。 */}
+        <AboutView t={t} />
+      </div>
+    )
+  }
   // models
   if (error !== null) {
     // 失败给可用的「重试」，而不是一行死文案（U3）。
-    return <LoadFailedLine t={t} msg={`${tt('registryFailed')}: ${error}`} onRetry={() => { void reload() }} />
+    return <FailureNotice t={t} failure={registryQ.error} onRetry={() => { void reload() }} />
   }
   if (snapshot === null) return <div className={styles.expandLoading}>{tt('registryLoading')}</div>
   return (
@@ -2948,8 +2902,6 @@ function DictionaryEditor({ tt, host, toast, onClose, language }: {
   readonly language: string
 }): React.ReactElement {
   const [set, setSet] = useState<DictionarySetName>('panel')
-  const [view, setView] = useState<DictionarySetView | null>(null)
-  const [error, setError] = useState<string | null>(null)
   const [query, setQuery] = useState('')
   /**
    * Что показать из сверки: все строки, ключи без перевода или строки без ключа.
@@ -2998,28 +2950,23 @@ function DictionaryEditor({ tt, host, toast, onClose, language }: {
     }
   }, [host])
 
-  // Набор перечитывается на каждое переключение: «панель» и «сообщения» — разные
-  // файлы, и общий кэш здесь только запутал бы, чей перевод на экране. Заодно
-  // останавливается заполнение: партии другого набора в этот черновик не годятся.
+  // 词典读取迁 useQuery（0.13.26）：set/language 在键里，切换即重取；view/error 随查询
+  // 派生，不再手摆（键一换自然回到 loading / 空错误）。保存成功后 refetch 重读文件——
+  // 旧代码特意取最后一包的响应不重读；现在视图在一次本地往返内收敛到文件现状，
+  // 中途切换词典的竞态也由请求代数托管（旧 setView 反而可能把旧词典写进新视图）。
+  const viewQ = useQuery<DictionarySetView>(`dictionary?set=${set}&language=${encodeURIComponent(language)}`)
+  const view = viewQ.data ?? null
+  /** 读取失败原因：硬失败（无数据）才显示失败行，有数据（软失败）时表格照常。 */
+  const error = viewQ.error !== undefined && viewQ.data === undefined ? viewQ.error.message : null
+
+  // Заодно останавливается заполнение: партии другого набора в этот черновик не годятся.
   // 0.13.24: черновик при переключении не теряется — читается из кэша ремount'ов.
   useEffect(() => {
-    let alive = true
     stopFill.current = true
     setFill(null)
     setBusy(null)
-    setView(null)
-    setError(null)
     setDraft(dictionaryDraftCache.get(`${set}:${language}`) ?? new Map())
     setGroup('all')
-    void (async () => {
-      try {
-        const data = await api<DictionarySetView>(`dictionary?set=${set}&language=${encodeURIComponent(language)}`)
-        if (alive) setView(data)
-      } catch (cause) {
-        if (alive) setError(cause instanceof Error ? cause.message : String(cause))
-      }
-    })()
-    return () => { alive = false }
   }, [set, language])
 
   // 0.13.24: черновик живёт в кэше ремount'ов, пока есть правки; пустой — стирается
@@ -3113,9 +3060,9 @@ function DictionaryEditor({ tt, host, toast, onClose, language }: {
         toast.push('error', tt('dictSaveFailed', { error: text }))
         return
       } finally {
-        // Таблица продолжает показывать записанное: представление берём из ответа последней
-        // пачки, а не перечитываем — иначе «сохранил» и «вижу» расходятся на один запрос.
-        if (last !== null) setView(last.view)
+        // Таблица продолжает показывать записанное: перечитываем набор одним запросом
+        // (0.13.26 — представление живёт в useQuery, ответу пачки некуда класться).
+        if (last !== null) viewQ.refetch()
         // Записанные клетки возвращаются к слою: иначе снятая правка (пустая клетка)
         // навсегда осталась бы «изменённой» и кнопка сохранения не гасла бы.
         setDraft(current => {

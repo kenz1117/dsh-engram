@@ -171,8 +171,11 @@ class QueryStore implements QueryClient {
   ensure(key: string, path: string, opts?: EnsureOptions): Promise<void> {
     const rev = opts?.rev
     let record = this.records.get(key)
-    // force：显式传 force，或 rev 存在且大于该 key 上次见到的 rev（首见 = 强制）。
-    const force = opts?.force === true || (rev !== undefined && (record === undefined || record.seenRev === null || rev > record.seenRev))
+    // force：显式传 force，或 rev 严格大于该 key 上次见过的值。首见（这个 key 还没见过 rev）只在没有
+    // 在途请求时才算强制——否则「不带 rev 的订阅者先发起（子组件的 effect 先跑）、带 rev 的随后挂上」
+    // 会把同一个在途请求取消再重发（0.13.25 首屏实测多发一个被 abort 的 overview）。
+    const force = opts?.force === true || (rev !== undefined && (record === undefined
+      || (record.seenRev === null ? record.inflight === null : rev > record.seenRev)))
     const created = record === undefined
     if (record === undefined) {
       record = { key, path, loader: opts?.fetch ?? this.doFetch, entry: IDLE_ENTRY, seenRev: null, inflight: null }

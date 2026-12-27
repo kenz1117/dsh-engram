@@ -150,13 +150,5 @@ export function Metric({ label, value, tail, spark, color, delta, deltaTone, ton
   )
 }
 
-/** 加载失败行（紧凑）：文案 + 重试按钮，用于卡片内失败态；整页失败态用 EmptyState。
- *  #S3（审计）：禁止 catch 里把失败伪装成空态——失败与健康必须可区分。 */
-export function LoadFailedLine({ t, msg, onRetry }: { t: T; msg: string; onRetry: () => void }): React.ReactElement {
-  return (
-    <div className={styles.expandLoading}>
-      {t('loadFailed', { msg })}
-      <button type="button" className={styles.button} onClick={onRetry}>{t('retry')}</button>
-    </div>
-  )
-}
+/* 加载失败行（LoadFailedLine）已删（0.13.26）：失败一律走 ui/FailureNotice 的统一失败块
+   （失败码词典给 title/hint/detail），不再有「文案 + 重试」的旧样式行。 */

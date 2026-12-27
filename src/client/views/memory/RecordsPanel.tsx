@@ -13,6 +13,7 @@ import { useQuery } from '../../query/useQuery.ts'
 import { useDebouncedValue } from '../../ui/useDebouncedValue.ts'
 import { usePersistedState, usePersistedString } from '../../UiStorage.ts'
 import { EmptyState, kindLabel, KINDS, roomPillClass, type T } from '../../ui/panel-kit.tsx'
+import { FailureNotice } from '../../ui/FailureNotice.tsx'
 import { fmtTime, type ListResult, type MemoryRow, PAGE_SIZE, relTime, SCOPE_KEY, sourceLabel, STATUS_HINT_KEY, STATUS_KEY } from '../../ui/model.ts'
 import type { ToastController } from '../../Toast.tsx'
 
@@ -235,6 +236,8 @@ export function RecordsPanel({
           ))}
         </div>
       </div>
+      {/* 状态片行的可见说明：悬浮 title 在触屏够不着；一行弱化色小字说明三种状态意味着什么。 */}
+      <p className={styles.visibleHint}>{t('statusFilterHint')}</p>
       <div className={styles.chipRow}>
         {([
           ['all', t('allKinds')],
@@ -271,14 +274,8 @@ export function RecordsPanel({
         </div>
       )}
 
-      {listQ.kind === 'error' && (
-        <>
-          <EmptyState title={t('loadFailed', { msg: listQ.error?.message ?? '' })} hint={t('emptyHint')} />
-          <div className={styles.expandLoading}>
-            <button type="button" className={styles.button} onClick={listQ.refetch}>{t('retry')}</button>
-          </div>
-        </>
-      )}
+      {/* 硬失败（没数据可显示）：错误码词典统一的人话块 + 重试（不再伪装成空态插画）。 */}
+      {listQ.kind === 'error' && <FailureNotice t={t} failure={listQ.error} onRetry={listQ.refetch} />}
       {listQ.kind === 'loading' && (
         <div className={styles.skeletonList}>
           {[0, 1, 2, 3].map(index => (

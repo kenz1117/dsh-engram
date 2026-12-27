@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 // 直导两个零 react 依赖的模块：client 层测试从 0 起步的第一步（审计批次 3）。
 // 词典/插值行为与请求出口都不经组件渲染即可验证。
-import { ApiError, api, onProjectResolved, setProjectHealHandler, setActiveProjectSelector, setProjectResolving } from '../src/client/rpc.ts'
+import { ApiError, api, onProjectResolved, setProjectHealHandler, setActiveProjectSelector, setProjectResolving, toQueryFailure } from '../src/client/rpc.ts'
 import { makeT, ruPluralForm } from '../src/client/translate.ts'
 import { en, ru, zh } from '../src/client/locales/index.ts'
 
@@ -34,12 +34,12 @@ const SHELL_KEYS = [
 ] as const
 
 const ATTENTION_KEYS = [
-  'kpiExposures', 'attentionEmpty', 'attentionFailed', 'attentionGovernance', 'attentionJobsDead',
+  'kpiExposures', 'attentionFailed', 'attentionJobsDead',
   'attentionJobsQueued', 'attentionJobsUnavailable',
 ] as const
 
 const GOVERNANCE_KEYS = [
-  'benchInspect', 'governanceTitle', 'governanceHint', 'governanceCount', 'governanceEmpty', 'governanceFailed',
+  'benchInspect', 'governanceTitle', 'governanceHint', 'governanceCount', 'governanceEmpty',
   'governanceDismiss', 'governanceForgetSide', 'governanceForgetConfirm', 'governanceDismissHint',
   'governanceActionFailed', 'governanceStableId',
 ] as const
@@ -51,6 +51,32 @@ const STOPGAP_KEYS = [
   'dictBackConfirm', 'exportWorking', 'heroDeltaWindow', 'spiralRadiusLegend',
   'repairStepLabel', 'repairStepConvert', 'repairStepSeconds', 'repairStepError',
   'repairStepFailedCount', 'repairStepNothing',
+] as const
+
+/** B2 0.13.26 错误码词典的全部 64 个新键：与 describeFailure.ts 的映射一一对应。 */
+const FAILURE_DICT_KEYS = [
+  'errTimeoutTitle', 'errTimeoutHint', 'errNetworkTitle', 'errNetworkHint',
+  'errUnexpectedTitle', 'errUnexpectedHint', 'errServerTitle', 'errServerHint',
+  'errRejectedTitle', 'errRejectedHint', 'errUnknownTitle', 'errUnknownHint',
+  'errHttp404Title', 'errHttp404Hint', 'errHttp409Title', 'errHttp409Hint',
+  'errHttp413Title', 'errHttp413Hint', 'errBadInputTitle', 'errBadInputHint',
+  'errNotFoundTitle', 'errNotFoundHint', 'errEmptyContentTitle', 'errEmptyContentHint',
+  'errEmptyEntityNameTitle', 'errEmptyEntityNameHint', 'errJobInvalidTitle', 'errJobInvalidHint',
+  'errJobNotFoundTitle', 'errJobNotFoundHint', 'errJobOwnerMismatchTitle', 'errJobOwnerMismatchHint',
+  'errJobNotRunningTitle', 'errJobNotRunningHint', 'errJobLeaseExpiredTitle', 'errJobLeaseExpiredHint',
+  'errJobCorruptTitle', 'errJobCorruptHint', 'errVersionConflictTitle', 'errVersionConflictHint',
+  'errVectorTargetBadNameTitle', 'errVectorTargetBadNameHint',
+  'errEmbedderInvalidVectorTitle', 'errEmbedderInvalidVectorHint',
+  'errEmbedderDimensionMismatchTitle', 'errEmbedderDimensionMismatchHint',
+  'errEmbedderRemoteFailedTitle', 'errEmbedderRemoteFailedHint',
+  'errEmbedderDownloadFailedTitle', 'errEmbedderDownloadFailedHint',
+  'errEmbedderModelUnresolvedTitle', 'errEmbedderModelUnresolvedHint',
+  'errSchemaIncompatibleTitle', 'errSchemaIncompatibleHint',
+  'errLlmEmptyOutputTitle', 'errLlmEmptyOutputHint',
+  'errLanguageGuideMissingTitle', 'errLanguageGuideMissingHint',
+  'errDictFillTooManyTitle', 'errDictFillTooManyHint',
+  'errDictFillNoRouteTitle', 'errDictFillNoRouteHint',
+  'errDictFillEmptyTitle', 'errDictFillEmptyHint',
 ] as const
 
 describe('0.13.24 stop-gap locale parity', () => {
@@ -271,5 +297,113 @@ describe('ApiError / onProjectResolved（0.13.25 请求层）', () => {
     expect(first).toHaveBeenCalledTimes(1)
     expect(second).toHaveBeenCalledTimes(2)
     unsubSecond()
+  })
+})
+
+describe('failure dictionary locale parity（B2 0.13.26 错误码词典）', () => {
+  it('错误码词典的 64 个新键在 zh/en/ru 三语齐备且非空', () => {
+    for (const key of FAILURE_DICT_KEYS) {
+      expect(zh[key], `zh:${key}`).toBeTruthy()
+      expect(en[key], `en:${key}`).toBeTruthy()
+      expect(ru[key], `ru:${key}`).toBeTruthy()
+    }
+  })
+})
+
+describe('recall empty-state locale parity（B2 0.13.26 召回页空态教人）', () => {
+  // 本包新增的召回页文案键：示例/最近查询两组小片的标题与操作、未命中提示、示例查询本体。
+  const RECALL_STARTER_KEYS = [
+    'recallExamplesTitle',
+    'recallRecentTitle',
+    'recallRecentClear',
+    'recallNoHitHint',
+    'recallExample1',
+    'recallExample2',
+    'recallExample3',
+    'recallExample4',
+  ] as const
+
+  it('召回页空态的 8 个新增文案键在 zh/en/ru 三语齐备且非空', () => {
+    for (const key of RECALL_STARTER_KEYS) {
+      expect(zh[key], `zh:${key}`).toBeTruthy()
+      expect(en[key], `en:${key}`).toBeTruthy()
+      expect(ru[key], `ru:${key}`).toBeTruthy()
+    }
+  })
+})
+
+describe('toQueryFailure（B2 0.13.26 统一失败块的输入归一）', () => {
+  it('ApiError 带 status：code 用 body 的（缺省回退 HTTP_<status>），status 随行', () => {
+    const withCode = toQueryFailure(new ApiError('unknown route', 404, 'NOT_FOUND'))
+    expect(withCode).toEqual({ message: 'unknown route', code: 'NOT_FOUND', status: 404 })
+    const fallback = toQueryFailure(new ApiError('HTTP 502', 502))
+    expect(fallback).toEqual({ message: 'HTTP 502', code: 'HTTP_502', status: 502 })
+  })
+
+  it('ApiError 不带 status（理论边界）：只给 message 与 code，不带 status 字段', () => {
+    // api() 的错误路径总会带 status；这里直接构造无 status 的实例验证降级分支。
+    const failure = toQueryFailure(new ApiError('HTTP 0'))
+    expect(failure).toEqual({ message: 'HTTP 0', code: 'HTTP_0' })
+    expect('status' in failure).toBe(false)
+  })
+
+  it('普通 Error 与非 Error 值：按 NETWORK 归类，message 取原文', () => {
+    expect(toQueryFailure(new Error('boom'))).toEqual({ message: 'boom', code: 'NETWORK' })
+    expect(toQueryFailure('_str_')).toEqual({ message: '_str_', code: 'NETWORK' })
+    expect(toQueryFailure(42)).toEqual({ message: '42', code: 'NETWORK' })
+  })
+})
+
+describe('inbox locale parity（B2 0.13.26 待办收件箱 + 关于页签）', () => {
+  // 本包新增的文案键：收件箱标题 / 摘要 / 四行的计数名称与说明 / 两个去向按钮，以及系统页「关于」。
+  const INBOX_KEYS = [
+    'inboxTitle', 'inboxNeedsYou', 'inboxEmpty',
+    'inboxConflicts', 'inboxConflictsHint', 'inboxSuggestions', 'inboxSuggestionsHint',
+    'inboxJobs', 'inboxJobsHint', 'inboxDue', 'inboxDueHint', 'inboxGo', 'inboxView',
+    'sysSectionAbout',
+  ] as const
+
+  it('待办收件箱与「关于」的 14 个新增文案键在 zh/en/ru 三语齐备且非空', () => {
+    for (const key of INBOX_KEYS) {
+      expect(zh[key], `zh:${key}`).toBeTruthy()
+      expect(en[key], `en:${key}`).toBeTruthy()
+      expect(ru[key], `ru:${key}`).toBeTruthy()
+    }
+  })
+})
+
+describe('copy pass locale parity（B2 0.13.26 文案落地 WP5b）', () => {
+  // 本包新增的文案键：翻新清单区块头说明、记录页状态筛选说明、Toast 两个无障碍名、
+  // 巡游焦点 tablist 名，以及关系图 <title> 补齐的两条关系类型标签。
+  const COPY_PASS_KEYS = [
+    'refurbHint',
+    'statusFilterHint',
+    'toastLabel',
+    'toastDismiss',
+    'tourFocusLabel',
+    'relRefines',
+    'relSupports',
+  ] as const
+
+  it('文案落地批的 7 个新增文案键在 zh/en/ru 三语齐备且非空', () => {
+    for (const key of COPY_PASS_KEYS) {
+      expect(zh[key], `zh:${key}`).toBeTruthy()
+      expect(en[key], `en:${key}`).toBeTruthy()
+      expect(ru[key], `ru:${key}`).toBeTruthy()
+    }
+  })
+
+  it('改写后的动作词不再出现旧隐喻（zh 词典抽查：忘记 / 恢复 / 启用 / 已归档 / 已忘记）', () => {
+    expect(zh.forget).toBe('忘记')
+    expect(zh.restore).toBe('恢复')
+    expect(zh.statusActive).toBe('启用')
+    expect(zh.statusArchived).toBe('已归档')
+    expect(zh.statusForgotten).toBe('已忘记')
+    expect(zh.opForget).toBe('忘记')
+    expect(zh.hintForget).not.toContain('封门')
+    expect(zh.hintStatusActive).not.toContain('对外开放')
+    expect(zh.dueBadgeLabel).toContain('复习队列')
+    expect(zh.dueBadgeLabel).not.toContain('陈展')
+    expect(zh.spiralStatRadius).toBe('半径 = log(1 + 天数差)')
   })
 })

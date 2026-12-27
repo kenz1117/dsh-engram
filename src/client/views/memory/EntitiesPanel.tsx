@@ -7,7 +7,8 @@ import { useState } from 'react'
 import styles from '../../panel.module.css'
 import { useQuery } from '../../query/useQuery.ts'
 import { useDebouncedValue } from '../../ui/useDebouncedValue.ts'
-import { EmptyState, kindLabel, LoadFailedLine, type T } from '../../ui/panel-kit.tsx'
+import { EmptyState, kindLabel, type T } from '../../ui/panel-kit.tsx'
+import { FailureNotice } from '../../ui/FailureNotice.tsx'
 import { fmtTime, type MemoryRow } from '../../ui/model.ts'
 import type { EngramKey } from '../../locales/index.ts'
 
@@ -162,9 +163,10 @@ export function EntityView({ t, scope, reloadTick }: {
       </div>
       {/* 软失败：后台刷新失败但旧数据还在——照常显示，在工具行下加一行不阻塞的提示。 */}
       {staleHint && <span className={styles.sectionHint}>{t('queryStaleHint')}</span>}
-      {listQ.kind === 'error' && <LoadFailedLine t={t} msg={listQ.error?.message ?? ''} onRetry={listQ.refetch} />}
+      {/* 硬失败：列表 / 详情两请求各自的错误码词典人话块 + 重试。 */}
+      {listQ.kind === 'error' && <FailureNotice t={t} failure={listQ.error} onRetry={listQ.refetch} />}
       {detailId !== null && (entityQ.kind === 'error' || factsQ.kind === 'error') && (
-        <LoadFailedLine t={t} msg={(entityQ.error ?? factsQ.error)?.message ?? ''}
+        <FailureNotice t={t} failure={entityQ.error ?? factsQ.error}
           onRetry={() => { entityQ.refetch(); factsQ.refetch() }} />
       )}
       {detail !== null && (

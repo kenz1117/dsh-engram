@@ -447,3 +447,40 @@ describe('query core（加载器沿用与 deferred 重试）', () => {
     unsub()
   })
 })
+
+describe('query core（请求核心语义 15：首见不取消在途）', () => {
+  it('15a 不带 rev 的订阅者先发起、带 rev 的随后首次挂上 → 并入在途，只发一次（首屏不再多一发）', async () => {
+    // 真机场景：详情类子组件（effect 先跑）不带 rev 订阅 overview，面板根部随后带 rev 订阅同一个 key。
+    const { client, calls } = createHarness()
+    const first = client.ensure('k', '/k')
+    const second = client.ensure('k', '/k', { rev: 0 })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.signal.aborted).toBe(false)
+    calls[0]?.resolve({ data: 'v' })
+    await Promise.all([first, second])
+    expect(client.getEntry('k').data).toBe('v')
+  })
+
+  it('15b 首见且没有在途请求：即使缓存新鲜也强制重取（首见 = 强制不变）', async () => {
+    const { client, calls } = createHarness()
+    const warm = client.ensure('k', '/k')
+    calls[0]?.resolve({ data: 1 })
+    await warm
+    const seen = client.ensure('k', '/k', { rev: 0 })
+    expect(calls).toHaveLength(2)
+    calls[1]?.resolve({ data: 2 })
+    await seen
+    expect(client.getEntry('k').data).toBe(2)
+  })
+
+  it('15c rev 真正增长时仍然取代在途请求（abort 旧的）', async () => {
+    const { client, calls } = createHarness()
+    const first = client.ensure('k', '/k', { rev: 1 })
+    const second = client.ensure('k', '/k', { rev: 2 })
+    expect(calls).toHaveLength(2)
+    expect(calls[0]?.signal.aborted).toBe(true)
+    calls[1]?.resolve({ data: 2 })
+    await Promise.all([first, second])
+    expect(client.getEntry('k').data).toBe(2)
+  })
+})

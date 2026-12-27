@@ -129,7 +129,7 @@ export function SpiralMap({ t, records, windowMs }: SpiralMapProps): ReactElemen
             cx={node.x} cy={node.y} r={node.radius}
             fill={KIND_COLOR[node.kind] ?? 'var(--dsw-alias-label-tertiary)'}
             opacity={node.opacity}>
-            <title>{`${node.kind} · ${node.accessCount}× · ${formatDate(node.createdAt)}\n${truncate(node.content, 80)}`}</title>
+            <title>{`${kindLabel(t, node.kind)} · ${node.accessCount}× · ${formatDate(node.createdAt)}\n${truncate(node.content, 80)}`}</title>
           </circle>
         ))}
       </svg>
