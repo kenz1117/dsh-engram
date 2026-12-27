@@ -1812,3 +1812,114 @@ describe('migration policy through the real Loader and session tools', () => {
     expect(sharedPart?.stats.total).toBe(0)
     expect(existsSync(join(root!, 'engram', 'shared.db'))).toBe(false)
   })
+
+/**
+ * GET /api/engram/overview：面板总览首屏的聚合接口（六个 GET 并成一个请求）。
+ * 三条护栏：分部 body 必须与原路由同源（防聚合接口与原路由各自漂移）、
+ * 单分部失败不拖倒整体也不伪装成空数据、GET 只读不建库。
+ */
+describe('GET /api/engram/overview 聚合', () => {
+  /** overview 各分部 ↔ 等价的原路由 query（overview 内部就是按这组 query 调同一份组装逻辑）。 */
+  const ORIGINALS: readonly { part: string, path: (scope: string) => string, volatile?: readonly string[] }[] = [
+    { part: 'stats', path: scope => `/api/engram/stats?scope=${scope}` },
+    { part: 'telemetry', path: scope => `/api/engram/telemetry?days=182&scope=${scope}`, volatile: ['sinceMs', 'untilMs'] },
+    { part: 'health', path: scope => `/api/engram/health?scope=${scope}`, volatile: ['evaluatedAt'] },
+    { part: 'jobs', path: () => '/api/engram/jobs?limit=20' },
+    { part: 'governance', path: scope => `/api/engram/governance?scope=${scope}&limit=50` },
+    { part: 'profileBlock', path: scope => `/api/engram/profile-block?scope=${scope}` },
+  ]
+  const PART_NAMES = ['stats', 'telemetry', 'health', 'jobs', 'governance', 'profileBlock'] as const
+
+  /** 抹掉两次调用各自 Date.now() 产生的字段后再比对：这些字段由同一份辅助函数生成，
+   *  不可能单独漂移；其余字段必须逐个一致（只在场不比对等于没护栏）。 */
+  function withoutVolatile(body: unknown, keys: readonly string[]): Record<string, unknown> {
+    const copy = { ...(body as Record<string, unknown>) }
+    for (const key of keys) delete copy[key]
+    return copy
+  }
+
+  it('形状：六分部全部 ok:true；scope 缺省 = user', { timeout: 60_000 }, async () => {
+    const loaded = await loadComposition()
+    const port = loaded.webServer.port
+    const overview = await call(port, 'GET', '/api/engram/overview')
+    expect(overview.status).toBe(200)
+    const body = overview.json as { scope: string, parts: Record<string, { ok: boolean, data?: unknown, error?: string }> }
+    expect(body.scope).toBe('user')
+    for (const name of PART_NAMES) {
+      expect(body.parts[name]?.ok).toBe(true)
+    }
+  })
+
+  it('等价性：六个分部与原路由（同 query）body 一致，user 与 project 两个 scope', { timeout: 60_000 }, async () => {
+    const loaded = await loadComposition()
+    const port = loaded.webServer.port
+    for (const scope of ['user', 'project'] as const) {
+      const overview = await call(port, 'GET', `/api/engram/overview?scope=${scope}`)
+      expect(overview.status).toBe(200)
+      const body = overview.json as { scope: string, parts: Record<string, { ok: boolean, data?: unknown, error?: string }> }
+      expect(body.scope).toBe(scope)
+      for (const name of PART_NAMES) {
+        expect(body.parts[name]?.ok).toBe(true)
+      }
+      for (const entry of ORIGINALS) {
+        const original = await call(port, 'GET', entry.path(scope))
+        expect(original.status).toBe(200)
+        const part = body.parts[entry.part] as { ok: boolean, data: unknown }
+        if (entry.volatile === undefined) {
+          expect(part.data).toEqual(original.json)
+        } else {
+          // 时间戳字段两边都在场且是数字（同源生成），数值比对时抹平。
+          for (const key of entry.volatile) {
+            expect(typeof (part.data as Record<string, unknown>)[key]).toBe('number')
+            expect(typeof (original.json as Record<string, unknown>)[key]).toBe('number')
+          }
+          expect(withoutVolatile(part.data, entry.volatile)).toEqual(withoutVolatile(original.json, entry.volatile))
+        }
+      }
+    }
+  })
+
+  it('部分失败不拖倒整体：shared.db 损坏时只有 stats 分部 ok:false，HTTP 仍 200', { timeout: 60_000 }, async () => {
+    const loaded = await loadComposition([], undefined, async (dbDir) => {
+      // 损坏的共享库「在场但打不开」：stats 是唯一必然开全部三库的分部，它会失败；
+      // 其余分部在 scope=user 下根本不碰 shared（telemetry 还会把逐库失败吸收进快照）。
+      await writeFile(join(dbDir, 'shared.db'), 'this is not a sqlite database')
+    })
+    const port = loaded.webServer.port
+    const overview = await call(port, 'GET', '/api/engram/overview?scope=user')
+    expect(overview.status).toBe(200)
+    const parts = (overview.json as { parts: Record<string, { ok: boolean, error?: string, data?: unknown }> }).parts
+    expect(parts.stats?.ok).toBe(false)
+    expect(typeof parts.stats?.error).toBe('string')
+    expect(parts.stats?.error).not.toBe('')
+    for (const name of ['telemetry', 'health', 'jobs', 'governance', 'profileBlock'] as const) {
+      expect(parts[name]?.ok).toBe(true)
+    }
+  })
+
+  it('GET overview 不为速览凭空建出 shared.db（GET 不建库）', { timeout: 60_000 }, async () => {
+    const loaded = await loadComposition()
+    const port = loaded.webServer.port
+    const overview = await call(port, 'GET', '/api/engram/overview?scope=user')
+    expect(overview.status).toBe(200)
+    expect(existsSync(join(root!, 'engram', 'shared.db'))).toBe(false)
+    // shared 缺席时 stats 分部仍要带零分部（与原路由同形），health 分部照常给分。
+    const statsData = ((overview.json as { parts: Record<string, { data?: unknown }> }).parts.stats?.data ?? null) as
+      { parts: { scope: string, stats: { total: number } }[] } | null
+    expect(statsData?.parts.find(part => part.scope === 'shared')?.stats.total).toBe(0)
+    const healthData = ((overview.json as { parts: Record<string, { data?: unknown }> }).parts.health?.data ?? null) as
+      { overall: number, parts: { scope: string, score: number }[] } | null
+    // health 分部带显式 scope：只评估该库（与原路由同语义），shared 缺席也不掺进来。
+    expect(healthData?.parts.map(part => part.scope)).toEqual(['user'])
+    expect(existsSync(join(root!, 'engram', 'shared.db'))).toBe(false)
+  })
+
+  it('非法 scope → 400 BAD_INPUT', { timeout: 60_000 }, async () => {
+    const loaded = await loadComposition()
+    const port = loaded.webServer.port
+    const bad = await call(port, 'GET', '/api/engram/overview?scope=banana')
+    expect(bad.status).toBe(400)
+    expect(bad.json).toMatchObject({ code: 'BAD_INPUT' })
+    expect(typeof (bad.json as { error?: string }).error).toBe('string')
+  })
+})

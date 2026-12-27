@@ -612,7 +612,14 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
     // 遗留自环边清理（0.13.23 前 callers 不跳过 from === to，真实库里存在 contradicts
     // 自环，治理界面把一条记忆与自己判成矛盾）。开库即清一次：干净库上是 no-op，幂等；
     // 只清 contradicts，其他边型的自环不属于本修复范围。
-    db.prepare('DELETE FROM edges WHERE type = \'contradicts\' AND from_id = to_id').run()
+    // 删了什么要留痕：仅当真的删了行才写 op_log——干净库每次开库都写一行，
+    // 等于把「没有的事」刷成日志。op_log 的 sqlLog 在后面才定义，这里就地 prepare。
+    const removedSelfloops = Number(db.prepare('DELETE FROM edges WHERE type = \'contradicts\' AND from_id = to_id').run().changes)
+    if (removedSelfloops > 0) {
+      db.prepare('INSERT INTO op_log (at, op, target_id, detail) VALUES (?, ?, ?, ?)').run(
+        Date.now(), 'edge-selfloop-cleanup', 'AUX', JSON.stringify({ removed: removedSelfloops, type: 'contradicts' }),
+      )
+    }
     storedDim = computeStoredDim()
   } catch (error) {
     // 审计 N3：打开/迁移中途失败的句柄必须就地关掉——否则进程握着写锁直到退出，

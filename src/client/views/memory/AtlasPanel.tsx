@@ -4,10 +4,10 @@
  * @module @kenz1117/dsh-engram/client/views/memory/AtlasPanel
  */
 
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import styles from '../../panel.module.css'
 import spiralStyles from '../../spiral.module.css'
-import { api, isProjectResolvingError } from '../../rpc.ts'
+import { useQuery } from '../../query/useQuery.ts'
 import { usePersistedState } from '../../UiStorage.ts'
 import { CorridorMap, EDGE_STYLE, FloorplanMap, KIND_COLOR } from '../../CorridorMap.tsx'
 import { SpiralMap, type SpiralRecord } from '../../SpiralMap.tsx'
@@ -28,17 +28,21 @@ interface CorridorGraph {
   readonly edges: ReadonlyArray<{ readonly id: string; readonly from: string; readonly to: string; readonly type: string }>
 }
 
-export function CorridorPanel({ t, scope, project, onSelect, onOpenRoom }: {
+export function CorridorPanel({ t, scope, onSelect, onOpenRoom }: {
   t: T
   scope: 'user' | 'project' | 'shared'
-  /** 项目宫殿选择器（仅用于重载依赖；注入在 api() 里做）。 */
+  /** 项目宫殿选择器（宿主仍在传；scope=project 时由 useQuery 的缓存键自动并入，不进路径/依赖）。 */
   project: string | null
   onSelect: (id: string) => void
   /** 平面图模式点房间 → 宿主接「陈展」按房筛选。 */
   onOpenRoom: (kind: string) => void
 }): React.ReactElement {
-  const [graph, setGraph] = useState<CorridorGraph | null>(null)
-  const [failed, setFailed] = useState<string | null>(null)
+  // 走廊图迁 useQuery（0.13.25）：去重/缓存/SWR/超时内建，nodes 为 0 判空态；
+  // project 选择器由缓存键并入，路径里不拼选择器。
+  const corridorQ = useQuery<CorridorGraph>(`corridor?status=active,archived&scope=${scope}`, {
+    isEmpty: view => view.nodes.length === 0,
+  })
+  const graph = corridorQ.data ?? null
   // v0.8.4 走廊双模式：平面图（建筑平面,默认,设计稿 #floorplan）/ 关系图（力导向,保留边价值）
   const [mode, setMode] = usePersistedState<'floorplan' | 'graph'>('corridor.mode', 'floorplan', ['floorplan', 'graph'])
   // v0.8.7 右侧房间索引条：按驻留数降序（与平面图排房一致）
@@ -52,19 +56,14 @@ export function CorridorPanel({ t, scope, project, onSelect, onOpenRoom }: {
   // 存量库里存在这类历史脏行（早期写入路径未挡自己），这里直接剔除，
   // 让关系图与图例说的是实话（没有真关系就显示「还没有关系边」）。
   const edges = useMemo(() => (graph === null ? [] : graph.edges.filter(e => e.from !== e.to)), [graph])
-  useEffect(() => {
-    let cancelled = false
-    api<CorridorGraph>(`corridor?status=active,archived&scope=${scope}`)
-      // setFailed(null) 收进守卫（U11）：迟到的失败响应不该清掉新一轮的失败标记。
-      .then(data => { if (!cancelled) { setGraph(data); setFailed(null) } })
-      .catch((err: Error) => {
-        // 清单解析中：保持加载态（U4）。
-        if (cancelled || isProjectResolvingError(err)) return
-        setFailed(err.message)
-      })
-    return () => { cancelled = true }
-  }, [scope, project])
-  if (failed !== null) return <div className={styles.expandLoading}>{t('corridorFailed')}：{failed}</div>
+  if (corridorQ.kind === 'error') {
+    return (
+      <div className={styles.expandLoading}>
+        {t('corridorFailed')}：{corridorQ.error?.message ?? ''}
+        <button type="button" className={styles.button} onClick={corridorQ.refetch}>{t('retry')}</button>
+      </div>
+    )
+  }
   if (graph === null) return <div className={styles.expandLoading}>{t('corridorLoad')}</div>
   if (graph.nodes.length === 0) return <EmptyState title={t('corridorEmpty')} hint={t('emptyHint')} />
   return (
@@ -82,6 +81,8 @@ export function CorridorPanel({ t, scope, project, onSelect, onOpenRoom }: {
             {t('corridorModeGraph')}
           </button>
         </div>
+        {/* 软失败：后台刷新失败但旧图还在——照常显示，在工具行加一行不阻塞的提示。 */}
+        {corridorQ.error !== undefined && <span className={styles.sectionHint}>{t('queryStaleHint')}</span>}
       </div>
       {mode === 'floorplan'
         ? (
@@ -177,30 +178,23 @@ interface SpiralTimelineView {
 
 /** 回忆螺旋视图包装：拉数据 + 工具条（时间窗 segmented）+ 把 records 喂给 SpiralMap 渲染。
  *  复用段控 .segGroup + .segItem 视觉语言，跟其他 tab 的过滤选择保持一致。 */
-export function SpiralPanel({ t, scope, project, reloadTick }: {
+export function SpiralPanel({ t, scope, reloadTick }: {
   t: T
   scope: 'user' | 'project' | 'shared'
+  /** 项目宫殿选择器（宿主仍在传；scope=project 时由 useQuery 的缓存键自动并入，不进路径/依赖）。 */
   project: string | null
   reloadTick: number
 }): React.ReactElement {
-  const [records, setRecords] = useState<readonly SpiralRecord[] | null>(null)
-  const [failed, setFailed] = useState<string | null>(null)
+  // 螺旋数据迁 useQuery（0.13.25）：reloadTick 走 rev 重载信号（写操作后父级 bump），
+  // records 为 0 判空态；project 选择器由缓存键并入，路径里不拼选择器。
+  const spiralQ = useQuery<SpiralTimelineView>(`timeline?scope=${scope}&limit=500`, {
+    rev: reloadTick,
+    isEmpty: view => view.records.length === 0,
+    keepPreviousData: true,
+  })
   /** 时间窗：30 天 / 半年 / 全部（持久化——其他 segmented 控件也都持久化）。 */
   const [windowKey, setWindowKey] = usePersistedState<'30d' | '180d' | 'all'>('spiral.window', 'all', ['30d', '180d', 'all'])
-
-  useEffect(() => {
-    let cancelled = false
-    setRecords(null)
-    setFailed(null)
-    api<SpiralTimelineView>(`timeline?scope=${scope}&limit=500`)
-      .then(data => { if (!cancelled) setRecords(data.records) })
-      .catch(err => {
-        // 清单解析中：保持加载态（U4）。
-        if (cancelled || isProjectResolvingError(err)) return
-        setFailed(err instanceof Error ? err.message : String(err))
-      })
-    return () => { cancelled = true }
-  }, [scope, project, reloadTick])
+  const records = spiralQ.data?.records ?? null
 
   const windowMs = windowKey === '30d' ? 30 * 86_400_000 : windowKey === '180d' ? 180 * 86_400_000 : null
   const filteredCount = records === null ? null : records.filter(rec => windowMs === null || (Date.now() - rec.createdAt) <= windowMs).length
@@ -229,17 +223,26 @@ export function SpiralPanel({ t, scope, project, reloadTick }: {
           {filteredCount === null ? t('spiralLoading') : `${t('spiralStatCount')} · ${String(filteredCount)}`}
         </span>
       </div>
-      {failed !== null && (
-        <div className={styles.panelCard}><EmptyState title={t('spiralFailed')} hint={failed} /></div>
+      {/* 软失败：后台刷新失败但旧数据还在——照常显示，在工具行下加一行不阻塞的提示。 */}
+      {spiralQ.error !== undefined && records !== null && (
+        <span className={styles.sectionHint}>{t('queryStaleHint')}</span>
+      )}
+      {spiralQ.kind === 'error' && (
+        <div className={styles.panelCard}>
+          <EmptyState title={t('spiralFailed')} hint={spiralQ.error?.message ?? ''} />
+          <div className={styles.expandLoading}>
+            <button type="button" className={styles.button} onClick={spiralQ.refetch}>{t('retry')}</button>
+          </div>
+        </div>
       )}
       {/* 加载与空态分开：宫殿空态插画不再顶替「读取中」（U2）。 */}
-      {failed === null && records === null && (
+      {spiralQ.kind === 'loading' && (
         <div className={styles.panelCard}><div className={styles.expandLoading}>{t('loading')}</div></div>
       )}
-      {failed === null && records !== null && records.length === 0 && (
+      {spiralQ.kind === 'empty' && (
         <div className={styles.panelCard}><EmptyState title={t('spiralEmpty')} hint={t('emptyHint')} /></div>
       )}
-      {failed === null && records !== null && records.length > 0 && (
+      {spiralQ.kind === 'success' && records !== null && (
         <SpiralMap t={t} records={records} windowMs={windowMs} />
       )}
     </div>

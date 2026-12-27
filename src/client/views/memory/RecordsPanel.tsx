@@ -8,7 +8,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
 import styles from '../../panel.module.css'
-import { api, isProjectResolvingError } from '../../rpc.ts'
+import { api } from '../../rpc.ts'
+import { useQuery } from '../../query/useQuery.ts'
 import { useDebouncedValue } from '../../ui/useDebouncedValue.ts'
 import { usePersistedState, usePersistedString } from '../../UiStorage.ts'
 import { EmptyState, kindLabel, KINDS, roomPillClass, type T } from '../../ui/panel-kit.tsx'
@@ -53,10 +54,24 @@ export function RecordsPanel({
   /** 今日到期筛选：只显示复习调度今天到期的条目。 */
   const [dueOnly, setDueOnly] = useState(false)
   const [offset, setOffset] = useState(0)
-  const [list, setList] = useState<ListResult | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  /** U10：搜索词防抖 250ms——取数 effect 依赖防抖值，输入框仍由原文受控。 */
+  /** U10：搜索词防抖 250ms——查询路径依赖防抖值，输入框仍由原文受控。 */
   const debouncedQ = useDebouncedValue(q, 250)
+  // 列表查询迁 useQuery（0.13.25）：scope/status/kind/防抖 q/sort/offset 全在路径里，
+  // reloadTick 走 rev 重载信号（写操作后父级 bump），total 为 0 判空态；
+  // project 选择器由缓存键自动并入（不进路径/依赖），路径里不再拼 tick。
+  // q 保留原文（输入法/词组中间空格），只在请求边界 trim——trim 过早会让含空格查询永远打不出来。
+  const listParams = new URLSearchParams({
+    scope, status, kind, redacted: 'all', limit: String(PAGE_SIZE), offset: String(offset),
+  })
+  if (debouncedQ.trim() !== '') listParams.set('q', debouncedQ.trim())
+  if (sort === 'tour') listParams.set('sort', 'tour')
+  const listQ = useQuery<ListResult>(`list?${listParams.toString()}`, {
+    rev: reloadTick,
+    isEmpty: data => data.total === 0,
+    // 翻页 / 换筛选时先显示上一页，不闪骨架屏（与迁移前行为一致）。
+    keepPreviousData: true,
+  })
+  const list = listQ.data ?? null
   /** U7：批量/单条操作进行中（`${mode}`），期间禁用动作按钮、忽略重复点击。 */
   const [mutationBusy, setMutationBusy] = useState(false)
   /** U9：列表滚动容器（.panelBody），翻页后回顶。 */
@@ -83,26 +98,6 @@ export function RecordsPanel({
     setSelected(new Set())
     onRequestApplied()
   }, [request, onRequestApplied, setKind])
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick/project 只作重载信号——实际选择器由 api() 在渲染期注入，换库时需重新取数
-  useEffect(() => {
-    let cancelled = false
-    // q 保留原文（输入法/词组中间空格），只在请求边界 trim——trim 过早会让含空格查询永远打不出来。
-    const query = debouncedQ.trim()
-    const qs = new URLSearchParams({
-      scope, status, kind, redacted: 'all', limit: String(PAGE_SIZE), offset: String(offset),
-    })
-    if (query !== '') qs.set('q', query)
-    if (sort === 'tour') qs.set('sort', 'tour')
-    api<ListResult>(`list?${qs.toString()}`)
-      .then((data) => { if (!cancelled) { setList(data); setError(null) } })
-      .catch((loadError: Error) => {
-        // 清单解析中：保持加载态（U4），选择器就绪后 project 变化会重取。
-        if (cancelled || isProjectResolvingError(loadError)) return
-        setError(loadError.message)
-      })
-    return () => { cancelled = true }
-  }, [scope, status, kind, debouncedQ, sort, offset, reloadTick, project])
 
   // U9：total 缩水（如批量遗忘后）时 offset 可能指到最后一页之外——夹回最后一个有效页首，
   // 消灭「第 2 / 1 页 + 暂无记忆」的鬼页。
@@ -253,6 +248,11 @@ export function RecordsPanel({
         ))}
       </div>
 
+      {/* 软失败：后台刷新失败但旧数据还在——照常显示，在工具行下加一行不阻塞的提示。 */}
+      {listQ.error !== undefined && list !== null && (
+        <span className={styles.sectionHint}>{t('queryStaleHint')}</span>
+      )}
+
       {selected.size > 0 && (
         <div className={styles.batchBar}>
           <span>{t('selectedCount', { n: selected.size })}</span>
@@ -271,17 +271,22 @@ export function RecordsPanel({
         </div>
       )}
 
-      {error !== null && (
-        <EmptyState title={t('loadFailed', { msg: error })} hint={t('emptyHint')} />
+      {listQ.kind === 'error' && (
+        <>
+          <EmptyState title={t('loadFailed', { msg: listQ.error?.message ?? '' })} hint={t('emptyHint')} />
+          <div className={styles.expandLoading}>
+            <button type="button" className={styles.button} onClick={listQ.refetch}>{t('retry')}</button>
+          </div>
+        </>
       )}
-      {error === null && list === null && (
+      {listQ.kind === 'loading' && (
         <div className={styles.skeletonList}>
           {[0, 1, 2, 3].map(index => (
             <div key={index} className={styles.skeleton} style={{ animationDelay: `${String(index * 60)}ms` }}><i /><i /><i /></div>
           ))}
         </div>
       )}
-      {error === null && list !== null && pageRecords.length === 0 && (
+      {listQ.data !== undefined && pageRecords.length === 0 && (
         <EmptyState title={t('empty')} hint={t('emptyHint')} />
       )}
 

@@ -73,3 +73,41 @@ describe('порядок хуков в клиенте', () => {
     }
   })
 })
+
+describe('сторож видит кастомные хуки (useQuery / useDebouncedValue)', () => {
+  it('хук после раннего выхода ловится и для useQuery, и для useDebouncedValue (0.13.24 пропустил второй)', async () => {
+    const gate = await loadGate()
+    const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const dir = mkdtempSync(join(tmpdir(), 'hook-order-'))
+    try {
+      const buggy = join(dir, 'buggy.tsx')
+      writeFileSync(buggy, [
+        'function Late({ t }: { readonly t: string }): React.ReactElement {',
+        '  const [b] = useState<number | null>(null)',
+        '  if (b === null) return <div>{t}</div>',
+        '  const query = useQuery<string>(t)',
+        '  const debounced = useDebouncedValue(query.data, 250)',
+        '  return <div>{String(debounced)}</div>',
+        '}',
+        '',
+      ].join('\n'), 'utf8')
+      const clean = join(dir, 'clean.tsx')
+      writeFileSync(clean, [
+        'function Early({ t }: { readonly t: string }): React.ReactElement {',
+        '  const query = useQuery<string>(t)',
+        '  const debounced = useDebouncedValue(query.data, 250)',
+        '  const [b] = useState<number | null>(null)',
+        '  if (b === null) return <div>{t}</div>',
+        '  return <div>{String(debounced)}</div>',
+        '}',
+        '',
+      ].join('\n'), 'utf8')
+      // 两个自定义 hook 各记一笔，都在 Late 里
+      expect(gate.findViolations([buggy], dir).map(hit => hit.fn)).toEqual(['Late', 'Late'])
+      expect(gate.findViolations([clean], dir)).toEqual([])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

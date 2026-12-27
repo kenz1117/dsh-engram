@@ -719,4 +719,5 @@ export const en: Record<EngramKey, string> = {
   exportWorking: 'Exporting…',
   heroDeltaWindow: '↑ +{n} / last 6 months',
   dictBackConfirm: 'Unsaved edits — click again to leave',
+  queryStaleHint: 'Refresh failed — showing data from the last successful load',
 }

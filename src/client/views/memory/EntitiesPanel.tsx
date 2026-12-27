@@ -3,11 +3,11 @@
  * @module @kenz1117/dsh-engram/client/views/memory/EntitiesPanel
  */
 
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import styles from '../../panel.module.css'
-import { api, isProjectResolvingError } from '../../rpc.ts'
+import { useQuery } from '../../query/useQuery.ts'
 import { useDebouncedValue } from '../../ui/useDebouncedValue.ts'
-import { EmptyState, kindLabel, type T } from '../../ui/panel-kit.tsx'
+import { EmptyState, kindLabel, LoadFailedLine, type T } from '../../ui/panel-kit.tsx'
 import { fmtTime, type MemoryRow } from '../../ui/model.ts'
 import type { EngramKey } from '../../locales/index.ts'
 
@@ -78,50 +78,45 @@ function entityKindLabel(t: T, kind: string): string {
  * 实体词典视图：浏览摄取期从记忆中抽取的实体（人物/项目/工具/概念），
  * 类别 chips + 名称/别名子串过滤；点「查看」展开该实体牵出的关联记忆卡。
  */
-export function EntityView({ t, scope, project, reloadTick }: {
+export function EntityView({ t, scope, reloadTick }: {
   t: T
   scope: 'user' | 'project' | 'shared'
-  /** 项目宫殿选择器（仅用于重载依赖；注入在 api() 里做）。 */
+  /** 项目宫殿选择器（宿主仍在传；scope=project 时由 useQuery 的缓存键自动并入，不进路径/依赖）。 */
   project: string | null
   reloadTick: number
 }): React.ReactElement {
   const [kind, setKind] = useState<'all' | (typeof ENTITY_KINDS)[number]>('all')
   const [q, setQ] = useState('')
-  // U10：名称/别名过滤防抖 250ms，取数 effect 依赖防抖值；输入框仍由原文受控。
+  // U10：名称/别名过滤防抖 250ms，查询路径依赖防抖值；输入框仍由原文受控。
   const debouncedQ = useDebouncedValue(q, 250)
-  const [data, setData] = useState<EntityListView | null>(null)
-  const [failed, setFailed] = useState<string | null>(null)
-  /** 展开的实体详情卡（null = 未展开）；busy 防重复点击。 */
-  const [detail, setDetail] = useState<EntityDetailView | null>(null)
-  const [facts, setFacts] = useState<EntityFactsView | null>(null)
-  const [detailBusy, setDetailBusy] = useState(false)
-
-  useEffect(() => {
-    let cancelled = false
-    const query = debouncedQ.trim()
-    const params = new URLSearchParams({ scope })
-    if (kind !== 'all') params.set('kind', kind)
-    if (query !== '') params.set('q', query)
-    api<EntityListView>(`entities?${params.toString()}`)
-      .then(d => { if (!cancelled) { setData(d); setFailed(null) } })
-      .catch((err: Error) => {
-        // 清单解析中：保持加载态（U4）。
-        if (cancelled || isProjectResolvingError(err)) return
-        setFailed(err.message)
-      })
-    return () => { cancelled = true }
-  }, [scope, project, kind, debouncedQ, reloadTick])
+  /** 展开的实体 id（null = 未展开）；详情两请求由 useQuery 按它并行取。 */
+  const [detailId, setDetailId] = useState<string | null>(null)
+  // 列表查询迁 useQuery（0.13.25）：reloadTick 走 rev 重载信号，items 为 0 判空态；
+  // project 选择器由缓存键并入，路径里不拼选择器。
+  const listParams = new URLSearchParams({ scope })
+  if (kind !== 'all') listParams.set('kind', kind)
+  if (debouncedQ.trim() !== '') listParams.set('q', debouncedQ.trim())
+  const listQ = useQuery<EntityListView>(`entities?${listParams.toString()}`, {
+    rev: reloadTick,
+    isEmpty: view => view.items.length === 0,
+    // 换筛选 / 作用域时先显示上一份列表（与迁移前行为一致）。
+    keepPreviousData: true,
+  })
+  // 详情两请求迁 useQuery（未选中 = null 不发）：旧 openDetail 的 Promise.all 拆成两条并行查询，
+  // 失败不再与列表失败混在同一行。reloadTick 不进 rev——旧实现只在点开时取一次。
+  const entityQ = useQuery<EntityDetailView>(detailId === null ? null : `entity?scope=${scope}&id=${encodeURIComponent(detailId)}`)
+  const factsQ = useQuery<EntityFactsView>(detailId === null ? null : `facts?scope=${scope}&entityId=${encodeURIComponent(detailId)}&includeInvalid=1`)
+  const detail = entityQ.data ?? null
+  const facts = factsQ.data ?? null
+  /** busy 防重复点击：详情两请求任一在途即进行中（旧 Promise.all 的整体等待语义）。 */
+  const detailBusy = entityQ.kind === 'loading' || factsQ.kind === 'loading'
+  /** 软失败（有数据、后台刷新失败）：任一条查询旧数据在场即提示，不阻塞渲染。 */
+  const staleHint = (listQ.error !== undefined && listQ.data !== undefined)
+    || (entityQ.error !== undefined && entityQ.data !== undefined)
+    || (factsQ.error !== undefined && factsQ.data !== undefined)
 
   /** 展开实体详情：实体记录 + 关联记忆 + 事实链全貌（含已失效，看事实如何演变）。 */
-  const openDetail = (id: string): void => {
-    setDetailBusy(true)
-    Promise.all([
-      api<EntityDetailView>(`entity?scope=${scope}&id=${encodeURIComponent(id)}`),
-      api<EntityFactsView>(`facts?scope=${scope}&entityId=${encodeURIComponent(id)}&includeInvalid=1`),
-    ])
-      .then(([d, f]) => { setDetail(d); setFacts(f); setDetailBusy(false); setFailed(null) })
-      .catch((err: Error) => { setFailed(err.message); setDetailBusy(false) })
-  }
+  const openDetail = (id: string): void => { setDetailId(id) }
 
   /** 详情卡里的关联记忆行：时刻 + 房间 + 内容（只读观测，不提供编辑入口）。 */
   const renderMemory = (row: MemoryRow): React.ReactElement => (
@@ -151,7 +146,7 @@ export function EntityView({ t, scope, project, reloadTick }: {
         ] as const).map(([value, label]) => (
           <button key={value} type="button" aria-pressed={kind === value}
             className={kind === value ? `${styles.chip} ${styles.chipOn}` : styles.chip}
-            onClick={() => { setKind(value); setDetail(null); setFacts(null) }}>
+            onClick={() => { setKind(value); setDetailId(null) }}>
             {value !== 'all' && (
               <span className={styles.chipDot} style={{ background: ENTITY_DOT[value] ?? 'var(--entity-other)' }} aria-hidden="true" />
             )}
@@ -161,17 +156,23 @@ export function EntityView({ t, scope, project, reloadTick }: {
         <span className={styles.searchBox}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="M16.5 16.5 L21 21" /></svg>
           <input className={`${styles.input} ${styles.search}`} placeholder={t('entitySearchPlaceholder')} value={q}
-            onChange={event => { setQ(event.target.value); setDetail(null); setFacts(null) }} />
+            onChange={event => { setQ(event.target.value); setDetailId(null) }} />
         </span>
-        {data !== null && <span className={styles.toolbarCount}>{t('entityCount', { n: data.total })}</span>}
+        {listQ.data !== undefined && <span className={styles.toolbarCount}>{t('entityCount', { n: listQ.data.total })}</span>}
       </div>
-      {failed !== null && <div className={styles.expandLoading}>{t('loadFailed', { msg: failed })}</div>}
+      {/* 软失败：后台刷新失败但旧数据还在——照常显示，在工具行下加一行不阻塞的提示。 */}
+      {staleHint && <span className={styles.sectionHint}>{t('queryStaleHint')}</span>}
+      {listQ.kind === 'error' && <LoadFailedLine t={t} msg={listQ.error?.message ?? ''} onRetry={listQ.refetch} />}
+      {detailId !== null && (entityQ.kind === 'error' || factsQ.kind === 'error') && (
+        <LoadFailedLine t={t} msg={(entityQ.error ?? factsQ.error)?.message ?? ''}
+          onRetry={() => { entityQ.refetch(); factsQ.refetch() }} />
+      )}
       {detail !== null && (
         <section className={`${styles.panelCard} ${styles.episodeAround}`}>
           <header className={styles.episodeAroundHead}>
             <b>{detail.entity.name}</b>
             <span className={styles.episodeRowKind}>{entityKindLabel(t, detail.entity.kind)}</span>
-            <button type="button" className={styles.button} onClick={() => { setDetail(null); setFacts(null) }}>
+            <button type="button" className={styles.button} onClick={() => { setDetailId(null) }}>
               {t('episodeClose')}
             </button>
           </header>
@@ -191,11 +192,11 @@ export function EntityView({ t, scope, project, reloadTick }: {
           )}
         </section>
       )}
-      {data === null && failed === null && <div className={styles.expandLoading}>{t('loading')}</div>}
-      {data !== null && data.items.length === 0 && <EmptyState title={t('entityEmpty')} hint={t('emptyHint')} />}
-      {data !== null && data.items.length > 0 && (
+      {listQ.kind === 'loading' && <div className={styles.expandLoading}>{t('loading')}</div>}
+      {listQ.kind === 'empty' && <EmptyState title={t('entityEmpty')} hint={t('emptyHint')} />}
+      {listQ.data !== undefined && listQ.data.items.length > 0 && (
         <div className={styles.entityList}>
-          {data.items.map((item, index) => (
+          {listQ.data.items.map((item, index) => (
             <button key={item.entity?.id ?? `entity-${String(index)}`} type="button" className={styles.entityRow}
               title={item.entity?.id} disabled={detailBusy}
               onClick={() => { if (item.entity !== undefined) openDetail(item.entity.id) }}>

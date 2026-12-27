@@ -1,6 +1,6 @@
 /**
  * 面板的唯一请求出口与项目作用域注入（从 EngramPanel 抽出，审计批次 3）：
- * 抽成独立模块让 useApi 可以复用 api() 而不与之构成循环导入——client 半按 CJS 打包，
+ * 抽成独立模块让取数 hook 可以复用 api() 而不与之构成循环导入——client 半按 CJS 打包，
  * 循环依赖在闭包工厂产物里会变成「用到时还是 undefined」的运行时地雷。
  * @module @kenz1117/dsh-engram/client/rpc
  */
@@ -19,14 +19,53 @@ let activeProjectSelector: string | null = null
  */
 let projectResolving = false
 
-/** 渲染期注入点：true = project 请求暂缓（清单还没解析出分库）。 */
+/** 当前选择器的只读快照（useQuery 组装缓存键用）；null = 未注入，服务端走进程默认库。 */
+export function getActiveProjectSelector(): string | null {
+  return activeProjectSelector
+}
+
+/** 该路径是否 project 作用域（只看 URL）：useQuery 组装缓存键用——POST body 作用域判定留在 api() 内部。 */
+export function isProjectScopedPath(path: string): boolean {
+  return /(?:^|[?&])scope=project(?:&|$)/.test(path)
+}
+
+/** 清单解析完成（true→false 跳变）的订阅者：useQuery 在此对搁置的取数调 retryAllDeferred。 */
+const projectResolvedListeners = new Set<() => void>()
+
+/** 渲染期注入点：true = project 请求暂缓（清单还没解析出分库）。true→false 跳变会通知 onProjectResolved 订阅者。 */
 export function setProjectResolving(resolving: boolean): void {
+  const wasResolving = projectResolving
   projectResolving = resolving
+  if (wasResolving && !resolving) {
+    for (const listener of [...projectResolvedListeners]) listener()
+  }
+}
+
+/** 订阅清单解析完成（只在 true→false 跳变时触发一次）；返回退订函数。 */
+export function onProjectResolved(listener: () => void): () => void {
+  projectResolvedListeners.add(listener)
+  return () => { projectResolvedListeners.delete(listener) }
 }
 
 /** 该错误是否表示「清单还在解析」：调用方应保持加载态，而不是把它当失败渲染。 */
 export function isProjectResolvingError(error: unknown): boolean {
   return error instanceof Error && error.name === 'ProjectResolving'
+}
+
+/**
+ * 非 2xx / 空响应的归一化错误（0.13.25 请求层）：message 沿用旧文案，status 与 body.code
+ * 随行，供取数层归类成 QueryFailure（code 缺省回退 HTTP_<status>，如代理错误页 502）。
+ */
+export class ApiError extends Error {
+  readonly status?: number
+  readonly code?: string
+
+  constructor(message: string, status?: number, code?: string) {
+    super(message)
+    this.name = 'ApiError'
+    if (status !== undefined) this.status = status
+    if (code !== undefined) this.code = code
+  }
 }
 
 /**
@@ -45,9 +84,9 @@ export function setProjectHealHandler(heal: (() => void) | null): void {
   healDeadProject = heal
 }
 
-/** 请求是否属于 project 作用域：URL 里的 scope=project，或 POST JSON body 的 scope === 'project'。 */
+/** 请求是否属于 project 作用域：URL 里的 scope=project（见 isProjectScopedPath），或 POST JSON body 的 scope === 'project'。 */
 function isProjectScoped(path: string, init?: RequestInit): boolean {
-  if (/(?:^|[?&])scope=project(?:&|$)/.test(path)) return true
+  if (isProjectScopedPath(path)) return true
   const body = init?.body
   if (typeof body !== 'string' || body === '') return false
   try {
@@ -99,7 +138,7 @@ export async function api<T>(path: string, init?: RequestInit, forceProject = fa
   }
   const wantsProject = forceProject || isProjectScoped(path, requestInit)
   // 抑制窗口：按 URL/body 判定作用域（与选择器有无无关）——清单未解析时 project 请求早失败，
-  // useApi 与取数点把它当「仍在加载」，清单就绪后依赖变化会重新发起，恰好只发一次。
+  // useQuery 把它当「仍在加载」（deferred），清单就绪后统一重试，恰好只发一次。
   if (wantsProject && projectResolving) {
     const blocked = new Error('project resolving')
     blocked.name = 'ProjectResolving'
@@ -118,13 +157,17 @@ export async function api<T>(path: string, init?: RequestInit, forceProject = fa
   // 先读文本、后判 ok、再尝试按 JSON 解析：代理/宿主的错误页不是 JSON，
   // 直接 json() 会把 HTTP 502 伪装成 «Unexpected token <» —— 状态码反而丢了。
   const raw = await response.text()
-  let parsed: (T & { error?: string }) | undefined
-  try { parsed = raw === '' ? undefined : JSON.parse(raw) as T & { error?: string } } catch { parsed = undefined }
+  let parsed: (T & { error?: string; code?: string }) | undefined
+  try { parsed = raw === '' ? undefined : JSON.parse(raw) as T & { error?: string; code?: string } } catch { parsed = undefined }
   if (!response.ok) {
     // 自愈：固定的分库已失效（工作区被删/改名）→ 回到跟随并重载，避免面板卡在错误态。
     if (projectScoped && response.status === 404 && parsed?.error === 'unknown project') healDeadProject?.()
-    throw new Error(parsed?.error ?? `HTTP ${String(response.status)}`)
+    throw new ApiError(
+      parsed?.error ?? `HTTP ${String(response.status)}`,
+      response.status,
+      typeof parsed?.code === 'string' ? parsed.code : `HTTP_${String(response.status)}`,
+    )
   }
-  if (parsed === undefined) throw new Error(`HTTP ${String(response.status)}`)
+  if (parsed === undefined) throw new ApiError(`HTTP ${String(response.status)}`, response.status, `HTTP_${String(response.status)}`)
   return parsed
 }

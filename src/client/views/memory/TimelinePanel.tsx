@@ -4,10 +4,10 @@
  * @module @kenz1117/dsh-engram/client/views/memory/TimelinePanel
  */
 
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import styles from '../../panel.module.css'
-import { api, isProjectResolvingError } from '../../rpc.ts'
-import { EmptyState, kindLabel, type T } from '../../ui/panel-kit.tsx'
+import { useQuery } from '../../query/useQuery.ts'
+import { EmptyState, kindLabel, LoadFailedLine, type T } from '../../ui/panel-kit.tsx'
 import { fmtTime } from '../../ui/model.ts'
 import type {
   EpisodeTimelineAround,
@@ -28,10 +28,10 @@ type EpisodeAroundView = EpisodeTimelineAround
  * 情景时间线视图：按会话分组浏览 episode 往事，组头展示摄取期生成的一句话摘要；
  * 条目点「邻近」展开该时刻 ± 窗口的时间邻近扩展卡（回答「当时前后还发生了什么」）。
  */
-export function EpisodeTimelineView({ t, scope, project, reloadTick }: {
+export function EpisodeTimelineView({ t, scope, reloadTick }: {
   t: T
   scope: 'user' | 'project' | 'shared'
-  /** 项目宫殿选择器（仅用于重载依赖；注入在 api() 里做）。 */
+  /** 项目宫殿选择器（宿主仍在传；scope=project 时由 useQuery 的缓存键自动并入，不进路径/依赖）。 */
   project: string | null
   reloadTick: number
 }): React.ReactElement {
@@ -40,49 +40,37 @@ export function EpisodeTimelineView({ t, scope, project, reloadTick }: {
   const [sessionIdInput, setSessionIdInput] = useState('')
   /** 已应用的过滤条件：date/文本输入不即时触发请求，点「应用」才生效。 */
   const [applied, setApplied] = useState<{ readonly since: string; readonly until: string; readonly sessionId: string }>({ since: '', until: '', sessionId: '' })
-  const [data, setData] = useState<EpisodeGroupsView | null>(null)
-  const [failed, setFailed] = useState<string | null>(null)
-  /** 邻近扩展卡（null = 未展开）；busy 防重复点击。 */
-  const [around, setAround] = useState<EpisodeAroundView | null>(null)
-  const [aroundBusy, setAroundBusy] = useState(false)
-
-  useEffect(() => {
-    let cancelled = false
-    const params = new URLSearchParams({ scope })
-    // date input 值按本地时区折算成当天首尾毫秒（T00:00:00 / T23:59:59.999）。
-    if (applied.since !== '') params.set('since', String(new Date(`${applied.since}T00:00:00`).getTime()))
-    if (applied.until !== '') params.set('until', String(new Date(`${applied.until}T23:59:59.999`).getTime()))
-    if (applied.sessionId !== '') params.set('sessionId', applied.sessionId)
-    api<EpisodeGroupsView>(`episode-timeline?${params.toString()}`)
-      .then(d => { if (!cancelled) { setData(d); setFailed(null) } })
-      .catch((err: Error) => {
-        // 清单解析中：保持加载态（U4），选择器就绪后依赖变化会重取。
-        if (cancelled || isProjectResolvingError(err)) return
-        setFailed(err.message)
-      })
-    return () => { cancelled = true }
-  }, [scope, project, applied, reloadTick])
+  /** 邻近扩展的锚点条目 id（null = 未展开）。 */
+  const [aroundId, setAroundId] = useState<string | null>(null)
+  // 分组查询迁 useQuery（0.13.25）：参数来自 applied 筛选，reloadTick 走 rev 重载信号，
+  // groups 为 0 判空态；project 选择器由缓存键并入，路径里不拼选择器。
+  const params = new URLSearchParams({ scope })
+  // date input 值按本地时区折算成当天首尾毫秒（T00:00:00 / T23:59:59.999）。
+  if (applied.since !== '') params.set('since', String(new Date(`${applied.since}T00:00:00`).getTime()))
+  if (applied.until !== '') params.set('until', String(new Date(`${applied.until}T23:59:59.999`).getTime()))
+  if (applied.sessionId !== '') params.set('sessionId', applied.sessionId)
+  const groupsQ = useQuery<EpisodeGroupsView>(`episode-timeline?${params.toString()}`, {
+    rev: reloadTick,
+    isEmpty: view => view.groups.length === 0,
+    keepPreviousData: true,
+  })
+  // 邻近扩展（点「邻近」才发）也迁 useQuery：未选中锚点 = null 不发；
+  // aroundBusy 改由在途状态推导，语义不变（请求期间禁用行内「邻近」按钮）。
+  const aroundQ = useQuery<EpisodeTimelineAroundResponse>(aroundId === null
+    ? null
+    : `episode-timeline?scope=${scope}&around=${encodeURIComponent(aroundId)}`)
+  const around: EpisodeAroundView | null = aroundQ.data?.around ?? null
+  const aroundBusy = aroundQ.kind === 'loading'
+  /** 软失败（有数据、后台刷新失败）：任一条查询旧数据在场即提示，不阻塞渲染。 */
+  const staleHint = (groupsQ.error !== undefined && groupsQ.data !== undefined)
+    || (aroundQ.error !== undefined && aroundQ.data !== undefined)
+  // 服务器的形状是 `{ around: { anchor, neighbors } }`（同一条路由在分组模式下回
+  // `{ groups }`），这里必须取出内层：直接当 `EpisodeAroundView` 用会得到
+  // `anchor === undefined`，渲染锚点行时读 `.id` 就把整个视图带崩了。
+  const aroundMissing = aroundQ.data !== undefined && aroundQ.data.around === undefined
 
   /** 展开邻近扩展：以该条目为锚点查同库 ±60 分钟窗口内的情景（窗口由 host 缺省）。 */
-  const openAround = (id: string): void => {
-    setAroundBusy(true)
-    // 服务器的形状是 `{ around: { anchor, neighbors } }`（同一条路由在分组模式下回
-    // `{ groups }`），这里必须取出内层：直接当 `EpisodeAroundView` 用会得到
-    // `anchor === undefined`，渲染锚点行时读 `.id` 就把整个视图带崩了。
-    api<EpisodeTimelineAroundResponse>(`episode-timeline?scope=${scope}&around=${encodeURIComponent(id)}`)
-      .then(d => {
-        const view = d.around
-        if (view === undefined) {
-          setFailed(t('episodeAroundMissing'))
-          setAround(null)
-        } else {
-          setAround(view)
-          setFailed(null)
-        }
-        setAroundBusy(false)
-      })
-      .catch((err: Error) => { setFailed(err.message); setAroundBusy(false) })
-  }
+  const openAround = (id: string): void => { setAroundId(id) }
 
   /** 条目行：时刻 + 房间 + 内容 + 邻近按钮；id 放 title 便于复制。 */
   const renderRow = (row: EpisodeRowView): React.ReactElement => (
@@ -109,23 +97,27 @@ export function EpisodeTimelineView({ t, scope, project, reloadTick }: {
         <input className={`${styles.input} ${styles.search}`} placeholder={t('episodeSessionId')} value={sessionIdInput}
           onChange={event => { setSessionIdInput(event.target.value) }} />
         <button type="button" className={`${styles.button} ${styles.primary}`}
-          onClick={() => { setApplied({ since: sinceDate, until: untilDate, sessionId: sessionIdInput.trim() }); setAround(null) }}>
+          onClick={() => { setApplied({ since: sinceDate, until: untilDate, sessionId: sessionIdInput.trim() }); setAroundId(null) }}>
           {t('episodeApply')}
         </button>
         <button type="button" className={styles.button}
           onClick={() => {
             setSinceDate(''); setUntilDate(''); setSessionIdInput('')
-            setApplied({ since: '', until: '', sessionId: '' }); setAround(null)
+            setApplied({ since: '', until: '', sessionId: '' }); setAroundId(null)
           }}>
           {t('episodeReset')}
         </button>
       </div>
-      {failed !== null && <div className={styles.expandLoading}>{t('loadFailed', { msg: failed })}</div>}
+      {/* 软失败：后台刷新失败但旧数据还在——照常显示，在工具行下加一行不阻塞的提示。 */}
+      {staleHint && <span className={styles.sectionHint}>{t('queryStaleHint')}</span>}
+      {groupsQ.kind === 'error' && <LoadFailedLine t={t} msg={groupsQ.error?.message ?? ''} onRetry={groupsQ.refetch} />}
+      {aroundQ.kind === 'error' && <LoadFailedLine t={t} msg={aroundQ.error?.message ?? ''} onRetry={aroundQ.refetch} />}
+      {aroundMissing && <div className={styles.expandLoading}>{t('loadFailed', { msg: t('episodeAroundMissing') })}</div>}
       {around !== null && (
         <section className={`${styles.panelCard} ${styles.episodeAround}`}>
           <header className={styles.episodeAroundHead}>
             <b>{t('episodeAroundTitle')}</b>
-            <button type="button" className={styles.button} onClick={() => { setAround(null) }}>
+            <button type="button" className={styles.button} onClick={() => { setAroundId(null) }}>
               {t('episodeClose')}
             </button>
           </header>
@@ -135,9 +127,9 @@ export function EpisodeTimelineView({ t, scope, project, reloadTick }: {
             : (around.neighbors ?? []).map(renderRow)}
         </section>
       )}
-      {data === null && failed === null && <div className={styles.expandLoading}>{t('loading')}</div>}
-      {data !== null && data.groups.length === 0 && <EmptyState title={t('episodeNoGroups')} hint={t('emptyHint')} />}
-      {data?.groups.map(group => (
+      {groupsQ.kind === 'loading' && <div className={styles.expandLoading}>{t('loading')}</div>}
+      {groupsQ.kind === 'empty' && <EmptyState title={t('episodeNoGroups')} hint={t('emptyHint')} />}
+      {groupsQ.data?.groups.map(group => (
         <section key={group.sessionId ?? 'none'} className={styles.panelCard}>
           <header className={styles.episodeHead}>
             {group.summary === undefined

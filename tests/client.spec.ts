@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 // 直导两个零 react 依赖的模块：client 层测试从 0 起步的第一步（审计批次 3）。
 // 词典/插值行为与请求出口都不经组件渲染即可验证。
-import { api, setProjectHealHandler, setActiveProjectSelector } from '../src/client/rpc.ts'
+import { ApiError, api, onProjectResolved, setProjectHealHandler, setActiveProjectSelector, setProjectResolving } from '../src/client/rpc.ts'
 import { makeT, ruPluralForm } from '../src/client/translate.ts'
 import { en, ru, zh } from '../src/client/locales/index.ts'
 
@@ -200,5 +200,76 @@ describe('api()（唯一请求出口）', () => {
     setActiveProjectSelector(null)
     await expect(api('stats')).rejects.toThrow('unknown project')
     expect(heal).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('ApiError / onProjectResolved（0.13.25 请求层）', () => {
+  const okResponse = (body: string, status = 200): Response => new Response(body, { status, headers: { 'content-type': 'application/json' } })
+
+  beforeEach(() => {
+    setActiveProjectSelector(null)
+    setProjectHealHandler(null)
+    setProjectResolving(false)
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    setActiveProjectSelector(null)
+    setProjectHealHandler(null)
+    setProjectResolving(false)
+  })
+
+  it('非 2xx JSON body { error, code }：ApiError 带 name/message/status/code', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => okResponse('{"error":"id required","code":"E_ID"}', 404)))
+    const cause = await api('stats').then(() => undefined, (error: unknown) => error)
+    expect(cause).toBeInstanceOf(ApiError)
+    expect((cause as ApiError).name).toBe('ApiError')
+    expect((cause as ApiError).message).toBe('id required')
+    expect((cause as ApiError).status).toBe(404)
+    expect((cause as ApiError).code).toBe('E_ID')
+  })
+
+  it('非 JSON 错误页 502：message 保持 HTTP 502，code 回退 HTTP_502', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('<html>502 Bad Gateway</html>', { status: 502 })))
+    const cause = await api('stats').then(() => undefined, (error: unknown) => error)
+    expect(cause).toBeInstanceOf(ApiError)
+    expect((cause as ApiError).message).toBe('HTTP 502')
+    expect((cause as ApiError).status).toBe(502)
+    expect((cause as ApiError).code).toBe('HTTP_502')
+  })
+
+  it('2xx 空 body：显式 HTTP 200 且 code HTTP_200；成功路径不受影响（整体返回、不抛）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 200 })))
+    const cause = await api('stats').then(() => undefined, (error: unknown) => error)
+    expect(cause).toBeInstanceOf(ApiError)
+    expect((cause as ApiError).message).toBe('HTTP 200')
+    expect((cause as ApiError).status).toBe(200)
+    expect((cause as ApiError).code).toBe('HTTP_200')
+    // 成功路径：body 里有 code 字段也原样作为数据返回，不走 ApiError
+    vi.stubGlobal('fetch', vi.fn(async () => okResponse('{"ok":true,"code":"E_IGNORED"}')))
+    await expect(api('stats')).resolves.toEqual({ ok: true, code: 'E_IGNORED' })
+  })
+
+  it('onProjectResolved：只在 true→false 跳变各触发一次；退订后不再触发', () => {
+    const first = vi.fn()
+    const second = vi.fn()
+    const unsubFirst = onProjectResolved(first)
+    const unsubSecond = onProjectResolved(second)
+    setProjectResolving(true)
+    expect(first).not.toHaveBeenCalled()
+    setProjectResolving(true)
+    expect(first).not.toHaveBeenCalled()
+    setProjectResolving(false)
+    expect(first).toHaveBeenCalledTimes(1)
+    expect(second).toHaveBeenCalledTimes(1)
+    // false→false：不触发
+    setProjectResolving(false)
+    expect(first).toHaveBeenCalledTimes(1)
+    // 退订后 true→false：不再触发；未退订的照常
+    unsubFirst()
+    setProjectResolving(true)
+    setProjectResolving(false)
+    expect(first).toHaveBeenCalledTimes(1)
+    expect(second).toHaveBeenCalledTimes(2)
+    unsubSecond()
   })
 })

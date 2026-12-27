@@ -719,4 +719,5 @@ export const zh: Record<EngramKey, string> = {
   exportWorking: '正在导出…',
   heroDeltaWindow: '↑ +{n} / 近半年',
   dictBackConfirm: '有未保存修改，再点一次返回',
+  queryStaleHint: '刷新失败，显示的是上次取到的数据',
 }

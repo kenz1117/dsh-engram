@@ -20,7 +20,7 @@ import { join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { argv } from 'node:process'
 
-const HOOK = /(?:\buse(?:State|Effect|Memo|Ref|Callback|LayoutEffect|SyncExternalStore|Context)\b|\buseToast\s*\()/
+const HOOK = /(?:\buse(?:State|Effect|Memo|Ref|Callback|LayoutEffect|SyncExternalStore|Context|Query|DebouncedValue)\b|\buseToast\s*\()/
 const FUNC = /^\s*(?:export\s+)?function\s+([A-Za-z0-9_$]+)|^\s*const\s+([A-Za-z0-9_$]+)\s*=\s*(?:memo\s*\(|\(|<)/
 
 /**

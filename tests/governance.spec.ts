@@ -160,4 +160,28 @@ describe('contradiction governance', () => {
       { from_id: String(b.id), to_id: String(b.id), type: 'related' },
     ])
   })
+
+  it('开库清理删了自环要留痕：op_log 恰好一行 edge-selfloop-cleanup，removed 数正确', async () => {
+    const a = await store.write({ scope: 'user', kind: 'fact', content: '甲条目' })
+    const b = await store.write({ scope: 'user', kind: 'fact', content: '乙条目' })
+    const path = join(dir, 'user.db')
+    await store.close()
+    await insertEdgeRaw(path, String(a.id), String(a.id), 'contradicts') // 遗留自环：应删并留痕
+    await insertEdgeRaw(path, String(a.id), String(b.id), 'contradicts') // 正常矛盾：应留，不计入 removed
+    store = await openEngramStore(path) as typeof store
+    const cleanups = (await store.recentOps(100)).filter(op => op.op === 'edge-selfloop-cleanup')
+    expect(cleanups).toHaveLength(1)
+    expect(cleanups[0]?.targetId).toBe('AUX')
+    expect(JSON.parse(cleanups[0]!.detail!)).toEqual({ removed: 1, type: 'contradicts' })
+
+    // 重复开库：自环早已清光（changes=0），干净开库不再写第二行。
+    await store.close()
+    store = await openEngramStore(path) as typeof store
+    expect((await store.recentOps(100)).filter(op => op.op === 'edge-selfloop-cleanup')).toHaveLength(1)
+  })
+
+  it('干净库开库不写 edge-selfloop-cleanup：no-op 不留痕', async () => {
+    // beforeEach 刚开过库：清理跑过一次但没删任何行，op_log 里不该有这条 op。
+    expect((await store.recentOps(100)).filter(op => op.op === 'edge-selfloop-cleanup')).toHaveLength(0)
+  })
 })

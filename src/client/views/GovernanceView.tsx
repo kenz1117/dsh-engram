@@ -9,7 +9,7 @@ import { useState } from 'react'
 import type { ReactElement } from 'react'
 import styles from '../panel.module.css'
 import { api } from '../rpc.ts'
-import { useApi } from '../useApi.ts'
+import { useQuery } from '../query/useQuery.ts'
 import { EmptyState, kindLabel, roomPillClass, type T } from '../ui/panel-kit.tsx'
 import { IdentityBadge } from '../ui/IdentityBadge.tsx'
 import { ConfirmButton } from '../ui/ConfirmButton.tsx'
@@ -51,7 +51,7 @@ interface JobsList {
 interface GovernanceViewProps {
   readonly t: T
   readonly scope: 'user' | 'project' | 'shared'
-  /** 项目宫殿选择器（仅作重载依赖；注入在 api() 里做）。 */
+  /** 项目宫殿选择器（宿主仍在传；scope=project 时由 useQuery 的缓存键自动并入，不进路径/依赖）。 */
   readonly project: string | null
   readonly reloadTick: number
   readonly onChanged: () => void
@@ -64,16 +64,20 @@ interface GovernanceAction {
   readonly loserId?: string
 }
 
-export function GovernanceView({ t, scope, project, reloadTick, onChanged }: GovernanceViewProps): ReactElement {
-  const path = `governance?scope=${scope}&limit=50&tick=${String(reloadTick)}`
-  // project 进 deps：follow 模式选择器就绪（或抑制解除）后恰好重发一次（U4）。
-  const { data, failed, reload } = useApi<GovernanceList>(path, [project])
-  const jobs = useApi<JobsList>('jobs?limit=20')
+export function GovernanceView({ t, scope, reloadTick, onChanged }: GovernanceViewProps): ReactElement {
+  // 取数迁 useQuery（0.13.25）：去重/缓存/SWR/超时内建；reloadTick 走 rev 重载信号，
+  // 路径里不再拼 tick（tick 不进缓存键）；project 选择器由缓存键自动并入，不进依赖。
+  const gov = useQuery<GovernanceList>(`governance?scope=${scope}&limit=50`, {
+    rev: reloadTick,
+    isEmpty: list => list.items.length === 0,
+    keepPreviousData: true,
+  })
+  const jobs = useQuery<JobsList>('jobs?limit=20')
   const [busy, setBusy] = useState<string | null>(null)
   const [failedAction, setFailedAction] = useState<string | null>(null)
-  const items = data?.items ?? []
+  const items = gov.data?.items ?? []
   /** 服务器侧总数：超过本页条数时如实显示「显示 N / 共 M」（U8），不做分页。 */
-  const total = data?.total ?? null
+  const total = gov.data?.total ?? null
 
   const act = (body: GovernanceAction, key: string): void => {
     if (busy !== null) return
@@ -83,7 +87,7 @@ export function GovernanceView({ t, scope, project, reloadTick, onChanged }: Gov
       method: 'POST',
       body: JSON.stringify({ ...body, scope }),
     })
-      .then(() => { reload(); onChanged() })
+      .then(() => { gov.refetch(); jobs.refetch(); onChanged() })
       .catch((actionError: unknown) => {
         setFailedAction(actionError instanceof Error ? actionError.message : String(actionError))
       })
@@ -115,8 +119,13 @@ export function GovernanceView({ t, scope, project, reloadTick, onChanged }: Gov
 
   return (
     <div>
-      {failed !== null && <div className={styles.expandLoading}>{t('governanceFailed')}</div>}
-      {failed === null && (
+      {gov.kind === 'error' && (
+        <div className={styles.expandLoading}>
+          {t('governanceFailed')}
+          <button type="button" className={styles.button} onClick={gov.refetch}>{t('retry')}</button>
+        </div>
+      )}
+      {gov.kind !== 'error' && (
         <>
           <div className={styles.sectionHead}>
             <h4 className={styles.sectionTitle}>{t('governanceTitle')}</h4>
@@ -127,16 +136,20 @@ export function GovernanceView({ t, scope, project, reloadTick, onChanged }: Gov
             <span className={styles.toolbarCount}>{total !== null && total > items.length
               ? t('listShowingTotal', { shown: items.length, total })
               : t('governanceCount', { n: items.length })}</span>
-            {jobs.data !== null && (
+            {jobs.data !== undefined && (
               <span className={styles.toolbarCount}>
                 {t('attentionJobsQueued', { n: jobs.data.summary.queued })}
                 {jobs.data.summary.dead > 0 ? ` · ${t('attentionJobsDead', { n: jobs.data.summary.dead })}` : ''}
               </span>
             )}
+            {/* 软失败：后台刷新失败但旧数据还在——照常显示，加一行不阻塞的提示。 */}
+            {((gov.error !== undefined && gov.data !== undefined) || (jobs.error !== undefined && jobs.data !== undefined)) && (
+              <span className={styles.sectionHint}>{t('queryStaleHint')}</span>
+            )}
           </div>
           {/* 加载与空态分开：数据没回来不画「没有待处置矛盾」（U2）。 */}
-          {data !== null && items.length === 0 && <EmptyState title={t('governanceEmpty')} />}
-          {data === null && <div className={styles.expandLoading}>{t('loading')}</div>}
+          {gov.kind === 'empty' && <EmptyState title={t('governanceEmpty')} />}
+          {gov.kind === 'loading' && <div className={styles.expandLoading}>{t('loading')}</div>}
           <div className={styles.govList}>
             {items.map(pair => {
               const pairKey = `${String(pair.first.id)}:${String(pair.second.id)}`

@@ -13,7 +13,7 @@ import type { ReactElement } from 'react'
 import { createPortal } from 'react-dom'
 import styles from '../../panel.module.css'
 import { api, isProjectResolvingError } from '../../rpc.ts'
-import { useApi } from '../../useApi.ts'
+import { useQuery } from '../../query/useQuery.ts'
 import { usePersistedState, usePersistedString } from '../../UiStorage.ts'
 import type { ToastController } from '../../Toast.tsx'
 import { EmptyState, LoadFailedLine, Metric, SelectField, type T } from '../../ui/panel-kit.tsx'
@@ -1384,7 +1384,7 @@ function PalaceLanguageCard({ t, snapshot, onReload, blockRefs, toast, onChanged
   readonly t: T
   /** Снимок обслуживания: язык, модель, базы. */
   readonly snapshot: RegistrySnapshot
-  /** Перечитать снимок (после починки или смены языка); OpsTab 的 useApi.reload 返回 void。 */
+  /** Перечитать снимок (после починки или смены языка); OpsTab 里 useQuery 的 refetch 返回 void。 */
   readonly onReload: () => void | Promise<void>
   /** Узел блока для верхней навигации по странице обслуживания. */
   readonly blockRefs?: { readonly current: Record<string, HTMLElement | null> }
@@ -2582,8 +2582,11 @@ export function SystemView({
   reloadTick: number
   onCleared: () => void
 }): ReactElement {
-  // reloadTick 进 deps：全局刷新（清日志/升级成功后）也要重读维护快照（U3）。
-  const { data: snapshot, failed: error, reload } = useApi<RegistrySnapshot>('registry', [reloadTick])
+  // reloadTick 走 rev：全局刷新（清日志/升级成功后）也要重读维护快照（U3）。
+  const registryQ = useQuery<RegistrySnapshot>('registry', { rev: reloadTick })
+  const snapshot = registryQ.data ?? null
+  const error = registryQ.error?.message ?? null
+  const reload = registryQ.refetch
   /** Узлы блоков: верхняя навигация прокручивает к ним. */
   const blocks = useRef<Record<string, HTMLElement | null>>({})
 

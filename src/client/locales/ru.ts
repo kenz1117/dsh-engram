@@ -730,4 +730,5 @@ export const ru: Record<EngramKey, string> = {
   exportWorking: 'Экспортирую…',
   heroDeltaWindow: '↑ +{n} / за полгода',
   dictBackConfirm: 'Есть несохранённые правки — нажмите ещё раз, чтобы уйти',
+  queryStaleHint: 'Обновить не удалось — показаны данные прошлой загрузки',
 }

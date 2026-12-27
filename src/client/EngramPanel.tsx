@@ -95,20 +95,6 @@ function Icon({ name, className }: { readonly name: IconName; readonly className
   )
 }
 
-interface StatsPart {
-  readonly scope: 'user' | 'project' | 'shared'
-  readonly stats: {
-    readonly total: number
-    readonly active: number
-    readonly archived: number
-    readonly forgotten: number
-    readonly redacted: number
-    readonly signalRatio: number
-    /** 各房间（kind）条目数；stats 路由的 byKind 字段（房间目录数据源）。 */
-    readonly byKind?: Readonly<Record<string, number>>
-  }
-}
-
 /** 面板内部传递的翻译函数（渲染器按注册的 locale 声明合成的 t 的窄化签名）。 */
 // 面板级词典合成与俄语复数抽到 translate.ts（审计批次 3）：纯函数零 react 依赖，
 // client 测试直接可测。此处 re-export 维持既有引用面。
@@ -119,10 +105,13 @@ import { api, isProjectResolvingError, setActiveProjectSelector, setProjectHealH
 // 跟随解析（#74）：会话四级解析 + 分库匹配 + 快照订阅，纯函数层在 follow.ts（可单测）。
 import { matchSessionPalace, pickFollowSession, subscribeSnapshot } from './follow.ts'
 import type { SessionListLike } from './follow.ts'
-import { useApi } from './useApi.ts'
-// 请求出口与项目作用域注入抽到 rpc.ts（审计批次 3）：useApi 复用 api() 不构成循环导入。
-// api / setActiveProjectSelector / setProjectHealHandler 在此 re-export，组件内的既有
-// 调用点与测试都不必改 import 来源。
+import { useQuery } from './query/useQuery.ts'
+// 总览聚合加载器（0.13.25 请求层）：loadOverview 满足 QueryLoader（模块级稳定引用，
+// 传给 useQuery 不触发重取）；isMissingRoute 与面板视图类型也随之搬到那里导出。
+import { isMissingRoute, loadOverview } from './overviewLoader.ts'
+import type { HealthReport, JobsView, OverviewView, StatsPart } from './overviewLoader.ts'
+// 请求出口与项目作用域注入抽到 rpc.ts（审计批次 3）：api / setActiveProjectSelector /
+// setProjectHealHandler 在此 re-export，组件内的既有调用点与测试都不必改 import 来源。
 export { api, setActiveProjectSelector, setProjectHealHandler } from './rpc.ts'
 
 /** host 项目宫殿清单的行（GET /api/engram/workspaces）。 */
@@ -370,25 +359,21 @@ function RelChips({ ids }: { ids: readonly string[] }): React.ReactElement {
 }
 
 /** 行内审计区：属性网格 + 关系 chips + 操作时间线（review API）。 */
-function ReviewBody({ t, recordId, scope, project, onEdit }: {
+function ReviewBody({ t, recordId, scope, project: _project, reloadTick, onEdit }: {
   onEdit: (record: MemoryRow) => void
   t: T
   recordId: string
   scope: 'user' | 'project' | 'shared'
-  /** 项目宫殿选择器（仅用于重载依赖；注入在 api() 里做）。 */
+  /** 项目宫殿选择器（经缓存键参与取数；注入在 rpc.ts 里做）。 */
   project: string | null
+  /** 全局重载信号：写操作之后审计区也要重读（与迁移前把它放进依赖的行为一致）。 */
+  reloadTick: number
 }): React.ReactElement {
-  const [view, setView] = useState<ReviewView | null>(null)
-  const [failed, setFailed] = useState<string | null>(null)
-  useEffect(() => {
-    let cancelled = false
-    api<ReviewView>(`review?scope=${scope}&id=${encodeURIComponent(recordId)}`)
-      .then((data) => { if (!cancelled) setView(data) })
-      .catch((error: Error) => { if (!cancelled) setFailed(error.message) })
-    return () => { cancelled = true }
-  }, [recordId, scope, project, t])
-  if (failed !== null) return <div className={styles.expandLoading}>{t('loadFailed', { msg: failed })}</div>
-  if (view === null) return <div className={styles.expandLoading}>{t('loading')}</div>
+  // 详情走请求层：recordId/scope 在路径里；ProjectResolving 搁置与竞态由核心托管。
+  const query = useQuery<ReviewView>(`review?scope=${scope}&id=${encodeURIComponent(recordId)}`, { rev: reloadTick })
+  if (query.kind === 'error') return <div className={styles.expandLoading}>{t('loadFailed', { msg: query.error?.message ?? '' })}</div>
+  if (query.data === undefined) return <div className={styles.expandLoading}>{t('loading')}</div>
+  const view = query.data
   const { record } = view
   const relations = (['supersededBy', 'supersedes', 'contradicts', 'related'] as const)
     .map(key => ({ key, label: REL_KEY[key], ids: view[key] ?? [] }))
@@ -557,41 +542,32 @@ function lineDiff(oldText: string, newText: string): readonly { kind: 'same' | '
   return rows
 }
 
-/** profile-block 路由的响应体（block 为 null = 该 scope 尚未创建 curated block）。 */
-interface ProfileBlockView {
-  scope: string
-  block: { content: string; version: number; updatedAt: number } | null
-  versions: readonly { version: number; content: string; source: string; at: number }[]
-}
-
 /**
  * 画像 curated block 审计卡：当前内容 + 版本历史 + 任意两版本的行级 diff。
- * 只读视图（编辑走 engram_profile_edit 工具，乐观锁在存储层）；scope/project 变化时重载。
+ * 只读视图（编辑走 engram_profile_edit 工具，乐观锁在存储层）；取 profileBlock 分部，
+ * 走总览聚合（与 usePalaceOverview 同 key：核心去重，旧后端回退路径也一样）。
  */
-function ProfileCard({ t, scope, project }: { t: T; scope: 'user' | 'project' | 'shared'; project: string | null }): React.ReactElement {
-  const [data, setData] = useState<ProfileBlockView | null>(null)
-  const [failed, setFailed] = useState(false)
+function ProfileCard({ t, scope, project: _project }: { t: T; scope: 'user' | 'project' | 'shared'; project: string | null }): React.ReactElement {
+  const query = useQuery<OverviewView>(`overview?scope=${scope}`, { load: loadOverview })
   const [baseVersion, setBaseVersion] = useState<number | null>(null)
   const [targetVersion, setTargetVersion] = useState<number | null>(null)
+  const profilePart = query.data?.parts.profileBlock
+  const data = profilePart?.ok === true ? profilePart.data : null
+  // 默认对比只在换库时设一次（基准 = 上一版，目标 = 当前版；仅一版时不启用 diff）：
+  // 后台刷新会换数据对象，不能借机把人选好的对比版本重置掉。
+  const defaultsFor = useRef<string | null>(null)
   useEffect(() => {
-    let cancelled = false
-    api<ProfileBlockView>(`profile-block?scope=${scope}`, undefined, true)
-      .then((view) => {
-        if (cancelled) return
-        setData(view)
-        setFailed(false)
-        // 默认对比：基准 = 上一版，目标 = 当前版（仅一版时不启用 diff）。
-        setBaseVersion(view.versions.length > 1 ? view.versions[1]!.version : null)
-        setTargetVersion(view.versions.length > 0 ? view.versions[0]!.version : null)
-      })
-      .catch((cause: unknown) => {
-        // 清单解析中：保持加载态（U4）；其余失败照旧标记。
-        if (cancelled || isProjectResolvingError(cause)) return
-        setFailed(true)
-      })
-    return () => { cancelled = true }
-  }, [scope, scope === 'project' ? project : null])
-  if (failed) {
+    if (data === null) return
+    const storeKey = scope === 'project' ? `${scope}:${_project ?? ''}` : scope
+    if (defaultsFor.current === storeKey) return
+    defaultsFor.current = storeKey
+    setBaseVersion(data.versions.length > 1 ? data.versions[1]!.version : null)
+    setTargetVersion(data.versions.length > 0 ? data.versions[0]!.version : null)
+  }, [data, scope, _project])
+  if (query.kind === 'error') {
+    return <div className={styles.expandLoading}>{t('profileLoadFailed')}</div>
+  }
+  if (profilePart !== undefined && profilePart.ok === false) {
     return <div className={styles.expandLoading}>{t('profileLoadFailed')}</div>
   }
   if (data === null) {
@@ -833,10 +809,10 @@ class ViewErrorBoundary extends Component<{
 /** 入殿导航：根据当前 scope 的 active 记忆给出开场邀请 + 候选记忆列表；点击可展开抽屉。
  *  顶部 kind chip（全部 / fact / preference / decision / episode / skill）切换 focusKind，
  *  触发后端按该 kind 优先选前 N 条作为开场建议。 */
-function TourProposalCard({ t, scope, project, onSelect }: {
+function TourProposalCard({ t, scope, project: _project, onSelect }: {
   t: T
   scope: 'user' | 'project' | 'shared'
-  /** 项目宫殿选择器（仅用于重载依赖；注入在 api() 里做）。 */
+  /** 项目宫殿选择器（经缓存键参与取数；注入在 rpc.ts 里做）。 */
   project: string | null
   onSelect: (id: string) => void
 }): React.ReactElement {
@@ -844,29 +820,20 @@ function TourProposalCard({ t, scope, project, onSelect }: {
   interface Proposal { greeting: string; activeCount: number; empty: boolean; suggestedStops: readonly Stop[] }
   const KINDS_FOCUS = ['', 'fact', 'preference', 'decision', 'episode', 'skill'] as const
   const [focusKind, setFocusKind] = usePersistedState<string>('tour.focusKind', '', KINDS_FOCUS)
-  const [proposal, setProposal] = useState<Proposal | null>(null)
-  const [failed, setFailed] = useState<string | null>(null)
-  const [reloadTick, setReloadTick] = useState(0)
-  useEffect(() => {
-    let cancelled = false
-    const path = focusKind === ''
-      ? `tour-proposal?scope=${scope}`
-      : `tour-proposal?scope=${scope}&focusKind=${focusKind}`
-    api<Proposal>(path)
-      .then((data) => { if (!cancelled) { setProposal(data); setFailed(null) } })
-      .catch((error: Error) => {
-        // 清单解析中：保持加载态，选择器就绪后依赖变化会重取（U4）。
-        if (cancelled || isProjectResolvingError(error)) return
-        setFailed(error.message)
-      })
-    return () => { cancelled = true }
-  }, [t, scope, scope === 'project' ? project : null, focusKind, reloadTick])
+  // 入殿导航走请求层：focusKind 在路径里（每种聚焦各占一条缓存），重试走 refetch。
+  const tourPath = focusKind === ''
+    ? `tour-proposal?scope=${scope}`
+    : `tour-proposal?scope=${scope}&focusKind=${focusKind}`
+  const tourQuery = useQuery<Proposal>(tourPath)
+  const proposal = tourQuery.data ?? null
   const labelKind = (kind: string): string => {
     if (kind === '') return t('tourFocusAll')
     const key = KIND_KEY[kind]
     return key === undefined ? kind : t(key)
   }
-  if (failed !== null) return <LoadFailedLine t={t} msg={failed} onRetry={() => { setReloadTick(tick => tick + 1) }} />
+  if (tourQuery.kind === 'error') {
+    return <LoadFailedLine t={t} msg={tourQuery.error?.message ?? ''} onRetry={tourQuery.refetch} />
+  }
   if (proposal === null) return <div className={styles.expandLoading}>{t('loading')}</div>
   return (
     <div className={styles.tourProposal}>
@@ -912,11 +879,13 @@ const EMPTY_PREVIEWS: readonly { id: string; kind: string; content: string; impo
  *  - review / split：跳到对应记忆抽屉查看（无副作用）。
  *  - demote：调用面板 forget 路由，记忆转 forgotten（遗忘墓碑桶，进「闭馆考古」视图）。
  *  - merge：按候选种子触发当前 scope 的 consolidate，归档旧记忆并合并相似条目。 */
-function RefurbCard({ t, scope, project, onSelect, onAfterAction, toast, lang }: {
+function RefurbCard({ t, scope, project: _project, reloadTick, onSelect, onAfterAction, toast, lang }: {
   t: T
   scope: 'user' | 'project' | 'shared'
-  /** 项目宫殿选择器（仅用于重载依赖；注入在 api() 里做）。 */
+  /** 项目宫殿选择器（经缓存键参与取数；注入在 rpc.ts 里做）。 */
   project: string | null
+  /** 外部重载信号（rev）：日志清理/导入后重扫清单。 */
+  reloadTick: number
   onSelect: (id: string) => void
   onAfterAction: () => void
   toast: ToastController
@@ -936,21 +905,13 @@ function RefurbCard({ t, scope, project, onSelect, onAfterAction, toast, lang }:
     candidatePreviews?: readonly MemoryPreview[]
   }
   interface RefurbReport { count: number; suggestions: readonly Suggestion[] }
-  const [report, setReport] = useState<RefurbReport | null>(null)
-  const [failed, setFailed] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
-  const reload = useCallback(() => {
-    setBusy(true)
-    api<RefurbReport>(`refurb?scope=${scope}&lang=${lang}`)
-      .then((data) => { setReport(data); setFailed(null) })
-      .catch((error: Error) => {
-        // 清单解析中：保持加载态，选择器就绪后 project 变化会重取（U4）。
-        if (isProjectResolvingError(error)) return
-        setFailed(error.message)
-      })
-      .finally(() => { setBusy(false) })
-  }, [scope, scope === 'project' ? project : null, lang])
-  useEffect(() => { reload() }, [reload])
+  // 翻新清单走请求层：rev = reloadTick；ProjectResolving 搁置与竞态由核心托管。
+  // busy 语义保持：写操作在途（writeBusy）或刷新中（refreshing）。
+  const query = useQuery<RefurbReport>(`refurb?scope=${scope}&lang=${lang}`, { rev: reloadTick })
+  const report = query.data ?? null
+  const [writeBusy, setWriteBusy] = useState(false)
+  const busy = writeBusy || query.refreshing
+  const reload = useCallback((): void => { query.refetch() }, [query.refetch])
   const labelOf = (action: Suggestion['action']): string => {
     switch (action) {
       case 'demote': return t('refurbActionDemote')
@@ -966,7 +927,7 @@ function RefurbCard({ t, scope, project, onSelect, onAfterAction, toast, lang }:
       return
     }
     if (suggestion.action === 'demote') {
-      setBusy(true)
+      setWriteBusy(true)
       // 墓志铭三问走词典（审计 I3）：原先是硬编码中文字面量，EN/RU 用户的 op_log 里全是中文。
       api<{ id: string }>('forget', {
         method: 'POST',
@@ -984,7 +945,7 @@ function RefurbCard({ t, scope, project, onSelect, onAfterAction, toast, lang }:
           toast.push('success', t('refurbDemoteDone'))
         })
         .catch((error: Error) => { toast.push('error', t('refurbActionFailed', { msg: error.message })) })
-        .finally(() => { setBusy(false) })
+        .finally(() => { setWriteBusy(false) })
       return
     }
     if (suggestion.action === 'merge') {
@@ -993,7 +954,7 @@ function RefurbCard({ t, scope, project, onSelect, onAfterAction, toast, lang }:
         toast.push('warning', t('refurbMergeEmpty'))
         return
       }
-      setBusy(true)
+      setWriteBusy(true)
       // 透传 candidates：后端 runConsolidation 仅把这些 ids 当合并种子，其它条目仅在与种子相似时被并入。
       const candidates = [suggestion.primaryId, ...suggestion.candidates]
       api<{ merged?: number; archived?: number; skipped?: number }>('consolidate', {
@@ -1008,10 +969,10 @@ function RefurbCard({ t, scope, project, onSelect, onAfterAction, toast, lang }:
           }))
         })
         .catch((error: Error) => { toast.push('error', t('refurbActionFailed', { msg: error.message })) })
-        .finally(() => { setBusy(false) })
+        .finally(() => { setWriteBusy(false) })
     }
   }, [onSelect, onAfterAction, toast.push, t, scope])
-  if (failed !== null) return <LoadFailedLine t={t} msg={failed} onRetry={reload} />
+  if (query.kind === 'error') return <LoadFailedLine t={t} msg={query.error?.message ?? ''} onRetry={reload} />
   if (report === null) return <div className={styles.expandLoading}>{t('loading')}</div>
   return (
     <div className={styles.refurb}>
@@ -1288,21 +1249,6 @@ function BeliefsView({ t, scope, project, reloadTick, toast }: {
   )
 }
 
-/** 宫殿健康分卡：5 维 0-100 + 总分 + 每维度进度条。 */
-interface HealthReport {
-  readonly overall: number
-  readonly parts: ReadonlyArray<{
-    readonly scope: string
-    readonly score: number
-    readonly signal: number
-    readonly activeRatio: number
-    readonly edgeCount: number
-    readonly redacted: number
-    readonly archivedRatio: number
-  }>
-  readonly evaluatedAt: number
-}
-
 /** 房间目录：kind → 条目数（stats.byKind）；色块与房间 pill 同色相。 */
 function RoomDirectory({ t, byKind }: { t: T; byKind: Readonly<Record<string, number>> }): React.ReactElement {
   return (
@@ -1320,136 +1266,75 @@ function RoomDirectory({ t, byKind }: { t: T; byKind: Readonly<Record<string, nu
 
 /** 宫殿遥测：最近 7 天 op_log 聚合（写 / 摄取 / 整理 / 闭环等计数）。 */
 
+/** stats 分部缺席时 byKind 的稳定空表（每次渲染新建 {} 会让纯展示组件无谓重渲染）。 */
+const NO_BY_KIND: Readonly<Record<string, number>> = {}
+
 /**
  * 宫殿总览取数：规模（stats，含房间分布）+ 近 7 天活动（telemetry）+ 健康分（health）
- * 一次并行拉齐，供今日速览、健康分构成与房间目录共用（同一路由不重复请求）。
+ * 走 GET overview 聚合（旧后端缺该路由时由 loadOverview 回退为原来的六个 GET），
+ * 供今日速览、健康分构成与房间目录共用；useConsoleAttention 复用同一 key（核心去重）。
  * @param scope - 当前观察的宫殿（跟随 Header 三宫格）。
- * @param project - 项目宫殿选择器（仅用于选择器变化时重载；实际注入在 api() 里做）。
+ * @param _project - 未读：选择器经 rpc.ts 渲染期注入缓存键（键随选择器变即重取）；保留参数位。
  * @param reloadTick - 外部重载信号（如日志清理后）：变化时重新取数，让遥测计数不再是旧值。
- * @returns 各段数据与取数失败原因（失败时保留上一次成功值）。
+ * @param active - 消费总览数据的工作面是否激活（false = 不发请求，kind 'idle'）。
+ * @returns 各段数据与取数失败原因；partialFailed = 有分部失败且也有分部成功；
+ *   stale = 软失败（数据是上次成功取到的，最新刷新失败）。
  */
-function usePalaceOverview(scope: 'user' | 'project' | 'shared', project: string | null, reloadTick = 0): {
+function usePalaceOverview(scope: 'user' | 'project' | 'shared', _project: string | null, reloadTick: number, active: boolean): {
   stats: StatsPart['stats'] | null
   byKind: Readonly<Record<string, number>>
   telemetry: TelemetrySnapshot | null
   health: HealthReport | null
   failed: string | null
+  partialFailed: boolean
+  stale: boolean
 } {
-  const [state, setState] = useState<{
-    stats: StatsPart['stats'] | null
-    byKind: Readonly<Record<string, number>>
-    telemetry: TelemetrySnapshot | null
-    health: HealthReport | null
-    failed: string | null
-  }>({ stats: null, byKind: {}, telemetry: null, health: null, failed: null })
-  // biome-ignore lint/correctness/useExhaustiveDependencies: project（仅 project 作用域）与 reloadTick 只作重载信号——选择器由 api() 渲染期注入，函数体不读它们
-  useEffect(() => {
-    let cancelled = false
-    Promise.all([
-      // stats 带 scope：project 时经 api() 注入选择器，host 让 project 段按选择器解析（缺省行为不变）。
-      api<{ parts: StatsPart[] }>(`stats?scope=${scope}`),
-      // v0.8.6+ 取 26 周(182 天)窗口给活动热力日历,正好填满左宽列
-      api<TelemetrySnapshot>(`telemetry?days=182&scope=${scope}`),
-      api<HealthReport>(`health?scope=${scope}`),
-    ])
-      .then(([statRes, tele, health]) => {
-        if (cancelled) return
-        const stats = (statRes.parts ?? []).find(part => part.scope === scope)?.stats ?? null
-        setState({ stats, byKind: stats?.byKind ?? {}, telemetry: tele, health, failed: null })
-      })
-      .catch((error: Error) => {
-        // 清单解析中：保留加载态（数据留 null），选择器就绪后依赖变化会重取。
-        if (isProjectResolvingError(error) || cancelled) return
-        setState(current => ({ ...current, failed: error.message }))
-      })
-    return () => { cancelled = true }
-    // project 只在 project 作用域下才是重载信号：user/shared 作用域的请求与选择器无关，
-    // 否则 follow 模式下 workspaces 一返回（选择器 null → 分库名）这批请求就白重发一遍。
-  }, [scope, scope === 'project' ? project : null, reloadTick])
-  return state
-}
-
-/** Durable jobs 的只读投影；payload 不进面板，避免把实现细节/大对象拖进 UI。 */
-interface JobSummaryView {
-  readonly id: string
-  readonly kind: string
-  readonly status: 'queued' | 'running' | 'done' | 'dead'
-  readonly attempts: number
-  readonly maxAttempts: number
-  readonly lastError: string | null
-}
-
-interface JobsView {
-  readonly available: boolean
-  readonly summary: { readonly total: number; readonly queued: number; readonly running: number; readonly done: number; readonly dead: number }
-  readonly items: readonly JobSummaryView[]
-}
-
-/** 治理待办只取计数；完整双侧队列仍在治理工作面展示。 */
-interface GovernanceSummaryView {
-  readonly items: readonly unknown[]
-  readonly total: number
+  const query = useQuery<OverviewView>(active ? `overview?scope=${scope}` : null, { rev: reloadTick, load: loadOverview })
+  const parts = query.data?.parts
+  const statsPart = parts?.stats
+  const telemetryPart = parts?.telemetry
+  const healthPart = parts?.health
+  // stats 带 scope：project 时经选择器注入，取当前 scope 的分部（与旧 stats 路由一致）。
+  const stats = statsPart?.ok === true ? statsPart.data.parts.find(part => part.scope === scope)?.stats ?? null : null
+  const telemetry = telemetryPart?.ok === true ? telemetryPart.data : null
+  const health = healthPart?.ok === true ? healthPart.data : null
+  const partFailure = statsPart?.ok === false ? statsPart.error
+    : telemetryPart?.ok === false ? telemetryPart.error
+      : healthPart?.ok === false ? healthPart.error : null
+  const failed = query.kind === 'error' ? query.error?.message ?? null : partFailure
+  const outcomes = [statsPart, telemetryPart, healthPart]
+  const partialFailed = outcomes.some(part => part?.ok === false) && outcomes.some(part => part?.ok === true)
+  // 软失败：有数据且最近一次后台刷新失败——数据是旧的，诊断行给不阻塞提示。
+  const stale = query.data !== undefined && query.error !== undefined
+  return { stats, byKind: stats?.byKind ?? NO_BY_KIND, telemetry, health, failed, partialFailed, stale }
 }
 
 /**
- * 控制台待办：jobs 是插件级队列；governance 跟随当前 scope。
- * 分开拉取，任一失败不拖倒另一个事实源。
+ * 控制台待办：jobs 是插件级队列；governance 跟随当前 scope。两段都从 GET overview
+ * 聚合的同名分部取（与 usePalaceOverview 同 key：核心去重，首屏只发一次；旧后端
+ * 回退路径下也只发一轮六个请求）。分部彼此独立，任一失败不拖倒另一个事实源。
+ * @param scope - 当前观察的宫殿（governance 仅 project 时随选择器变；jobs 不分库）。
+ * @param _project - 未读：选择器经 rpc.ts 渲染期注入缓存键（键随选择器变即重取）；保留参数位。
+ * @param reloadTick - 外部重载信号（如日志清理后）。
+ * @param active - 消费待办数据的工作面是否激活（false = 不发请求，kind 'idle'）。
  */
-/**
- * 后端尚未提供该路由（插件进程比客户端旧）：这是版本偏斜，不是数据错误。
- * 面板要如实说「不可用」，而不是把 unknown route 当成故障甩给人看。
- */
-function isMissingRoute(reason: unknown): boolean {
-  const message = reason instanceof Error ? reason.message : String(reason)
-  return message.includes('unknown route') || message.includes('HTTP 404')
-}
-
-/**
- * 控制台待办：jobs 是插件级队列；governance 跟随当前 scope。
- * 两个事实源分开取，任一缺失都不拖倒另一个。
- */
-function useConsoleAttention(scope: 'user' | 'project' | 'shared', project: string | null, reloadTick = 0): {
+function useConsoleAttention(scope: 'user' | 'project' | 'shared', _project: string | null, reloadTick: number, active: boolean): {
   jobs: JobsView | null
   /** 后端没有作业队列路由（进程版本落后）：显示「不可用」而不是失败。 */
   jobsUnavailable: boolean
   governanceTotal: number | null
   failed: string | null
 } {
-  const [state, setState] = useState<{
-    jobs: JobsView | null
-    jobsUnavailable: boolean
-    governanceTotal: number | null
-    failed: string | null
-  }>({
-    jobs: null, jobsUnavailable: false, governanceTotal: null, failed: null,
-  })
-  useEffect(() => {
-    let cancelled = false
-    void (async () => {
-      const [jobsResult, governanceResult] = await Promise.allSettled([
-        api<JobsView>('jobs?limit=20'),
-        api<GovernanceSummaryView>(`governance?scope=${scope}&limit=50`),
-      ])
-      if (cancelled) return
-      // 清单解析中：governance 侧是 project 请求会被抑制——整体保持加载态，选择器就绪后重取。
-      if (governanceResult.status === 'rejected' && isProjectResolvingError(governanceResult.reason)) return
-      const jobs = jobsResult.status === 'fulfilled' ? jobsResult.value : null
-      const jobsUnavailable = jobsResult.status === 'rejected' && isMissingRoute(jobsResult.reason)
-      const governanceTotal = governanceResult.status === 'fulfilled' ? governanceResult.value.total : null
-      const failure = jobsResult.status === 'rejected' && !jobsUnavailable
-        ? jobsResult.reason
-        : governanceResult.status === 'rejected' ? governanceResult.reason : null
-      setState({
-        jobs,
-        jobsUnavailable,
-        governanceTotal,
-        failed: failure === null ? null : failure instanceof Error ? failure.message : String(failure),
-      })
-    })()
-    return () => { cancelled = true }
-    // project 只在 project 作用域下才是重载信号（jobs 不分库；governance 仅 project 时随选择器变）。
-  }, [scope, scope === 'project' ? project : null, reloadTick])
-  return state
+  const query = useQuery<OverviewView>(active ? `overview?scope=${scope}` : null, { rev: reloadTick, load: loadOverview })
+  const jobsPart = query.data?.parts.jobs
+  const governancePart = query.data?.parts.governance
+  const jobs = jobsPart?.ok === true ? jobsPart.data : null
+  const governanceTotal = governancePart?.ok === true ? governancePart.data.total : null
+  const jobsUnavailable = jobsPart?.ok === false && isMissingRoute(jobsPart.error)
+  const jobsFailure = jobsPart?.ok === false && !jobsUnavailable ? jobsPart.error : null
+  const governanceFailure = governancePart?.ok === false ? governancePart.error : null
+  const failed = query.kind === 'error' ? query.error?.message ?? null : jobsFailure ?? governanceFailure
+  return { jobs, jobsUnavailable, governanceTotal, failed }
 }
 
 /**
@@ -1555,6 +1440,8 @@ function TodayHero({ t, overview, dueCount, attention }: {
       </div>
       <div className={styles.attentionStrip} role="status">
         {attention.failed !== null && <span>{t('attentionFailed')}: {attention.failed}</span>}
+        {/* 软失败（数据是上次成功取到的）：诊断行附近一行不阻塞提示，失败不画成空。 */}
+        {overview.stale && <span className={styles.sectionHint}>{t('queryStaleHint')}</span>}
         {attention.failed === null && attentionItems.length === 0 && !attention.jobsUnavailable && <span>{t('attentionEmpty')}</span>}
         {attentionItems.map(item => (
           <span key={item.id} className={`${styles.attentionItem} ${styles[ATTENTION_TONE_CLASS[item.tone]]}`}>{item.label}</span>
@@ -1953,39 +1840,30 @@ function replayHashShort(hash: string): string {
  * 上下文回放工作面（0.12.0）：列表只取 head，正文按 id 按需读取。
  * 事实源是 `injection_snapshots.packet`；这里不做“相似重建”，避免回放 UI 与模型所见分叉。
  */
-function ContextReplayView({ t, scope, project, reloadTick }: {
+function ContextReplayView({ t, scope, project: _project, reloadTick }: {
   readonly t: T
   readonly scope: 'user' | 'project' | 'shared'
-  /** 项目宫殿选择器（仅作重载依赖；注入在 api() 里做）。 */
+  /** 项目宫殿选择器（经缓存键参与取数；注入在 rpc.ts 里做）。 */
   readonly project: string | null
   readonly reloadTick: number
 }): React.ReactElement {
   const [session, setSession] = useState('')
   const [selected, setSelected] = useState<string | null>(null)
-  const [detail, setDetail] = useState<InjectionSnapshotView | null>(null)
-  const [detailFailed, setDetailFailed] = useState<string | null>(null)
   // 输入防抖（U10）：打字期间不发请求，250ms 静默后才取数；输入框仍由原文驱动。
   const debouncedSession = useDebouncedValue(session, 250)
-  const query = debouncedSession.trim()
-  const listPath = query === ''
+  const filter = debouncedSession.trim()
+  const listPath = filter === ''
     ? `injections?scope=${scope}&limit=50&tick=${String(reloadTick)}`
-    : `injections?scope=${scope}&sessionId=${encodeURIComponent(query)}&limit=50&tick=${String(reloadTick)}`
-  const { data, failed } = useApi<{ items: readonly InjectionSnapshotHeadView[]; total?: number }>(listPath, [project])
+    : `injections?scope=${scope}&sessionId=${encodeURIComponent(filter)}&limit=50&tick=${String(reloadTick)}`
+  // 清单走请求层：tick 在路径里即 rev（revisionOf 提取），换 tick 即强制重取。
+  const listQuery = useQuery<{ items: readonly InjectionSnapshotHeadView[]; total?: number }>(listPath)
+  const data = listQuery.data ?? null
+  const failed = listQuery.kind === 'error' ? listQuery.error?.message ?? '' : null
   const items = data?.items ?? []
-
-  useEffect(() => {
-    // 换卡先清旧包：上一次的 packet 不能顶着新开的卡显示（U11）。
-    setDetail(null)
-    setDetailFailed(null)
-    if (selected === null) return
-    let cancelled = false
-    api<InjectionSnapshotView>(`injection?scope=${scope}&id=${encodeURIComponent(selected)}`)
-      .then((packetDetail) => { if (!cancelled) { setDetail(packetDetail); setDetailFailed(null) } })
-      .catch((loadError: unknown) => {
-        if (!cancelled) setDetailFailed(loadError instanceof Error ? loadError.message : String(loadError))
-      })
-    return () => { cancelled = true }
-  }, [selected, scope])
+  // 详情按 id 建键：换卡即换缓存键，旧包不会顶着新卡显示（U11 的键控答案，「先清旧包」effect 不再需要）。
+  const detailQuery = useQuery<InjectionSnapshotView>(selected === null ? null : `injection?scope=${scope}&id=${encodeURIComponent(selected)}`)
+  const detail = detailQuery.data ?? null
+  const detailFailed = detailQuery.kind === 'error' ? detailQuery.error?.message ?? null : null
 
   return (
     <div className={styles.tabPanel}>
@@ -2160,10 +2038,12 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
   /** 面板级重载信号：清日志后总览遥测要跟着重取，否则瓦片计数停在清理前的旧值。 */
   const reload = useCallback((): void => { setReloadTick(tick => tick + 1) }, [])
 
-  /** 今日速览、健康分构成与房间目录共用一份总览数据（同一路由不重复请求）。 */
-  const overview = usePalaceOverview(scope, projectSelector, reloadTick)
-  /** 控制台待办：jobs/governance 独立事实源，Today 与后续治理面共用。 */
-  const attention = useConsoleAttention(scope, projectSelector, reloadTick)
+  /** 今日速览、健康分构成与房间目录共用一份总览数据（同一路由不重复请求）；
+   *  system 面板的遥测卡也吃同一份 telemetry（overview.telemetry 唯一的跨工作面消费者），
+   *  所以 today 与 system 任一激活都要取数。 */
+  const overview = usePalaceOverview(scope, projectSelector, reloadTick, activeWorkface === 'today' || activeWorkface === 'system')
+  /** 控制台待办：jobs/governance 独立事实源，只有 TodayHero 消费 attention。 */
+  const attention = useConsoleAttention(scope, projectSelector, reloadTick, activeWorkface === 'today')
 
   /** 失效选择器的自愈：同一轮只触发一次，回到 follow 后复位（见 api() 的 404 分支）。 */
   const healingRef = useRef(false)
@@ -2387,7 +2267,7 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
               <div className={styles.drawerBody}>
                 {expanded.kind === 'review'
                   ? <ReviewBody key={expanded.record.id} t={t} recordId={expanded.record.id} scope={expanded.record.scope}
-                      project={projectSelector} onEdit={record => { toggleRecord(record, 'edit') }} />
+                      project={projectSelector} reloadTick={reloadTick} onEdit={record => { toggleRecord(record, 'edit') }} />
                   : <EditForm t={t} record={expanded.record} onClose={() => { setExpanded(null) }}
                       onSaved={() => { setExpanded(null); reload() }} toast={toast} />}
               </div>
@@ -2528,7 +2408,7 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
                   <h4 className={styles.sectionTitle}>{t('refurbTitle')}</h4>
                 </div>
                 <div className={styles.panelCard}>
-                  <RefurbCard key={`${scope}-${reloadTick}`} t={t} scope={scope} project={projectSelector} onSelect={openReview} onAfterAction={reload} toast={toast} lang={lang} />
+                  <RefurbCard key={`${scope}-${reloadTick}`} t={t} scope={scope} project={projectSelector} reloadTick={reloadTick} onSelect={openReview} onAfterAction={reload} toast={toast} lang={lang} />
                 </div>
               </section>
             </div>

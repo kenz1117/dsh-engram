@@ -39,7 +39,7 @@ import { isDictionarySet } from './i18n/dictionary-terms.ts'
 import type { DictionarySet } from './i18n/dictionary-terms.ts'
 import { createBackup, restoreBackup, BACKUP_SCHEMA_VERSION } from './backup/tar.ts'
 import { runConsolidation } from './consolidation/run.ts'
-import { aggregateTelemetry, StoreAbsentError } from './telemetry/aggregate.ts'
+import { aggregateTelemetry, StoreAbsentError, type TelemetrySnapshot } from './telemetry/aggregate.ts'
 import { buildTourProposal } from './tour-proposal.ts'
 import { gatherRefurbSuggestions, DEFAULT_REFURB_OPTIONS } from './refurb.ts'
 
@@ -824,6 +824,20 @@ export interface RouteDeps {
 }
 
 /**
+ * overview 聚合响应的单个分部：各自成功或失败。任一分部失败既不拖倒整个请求，
+ * 也不把失败伪装成空数据——ok: false 时 error 是错误消息，code 是 EngramError 的码（若有）。
+ */
+export type OverviewPart<T> = { ok: true; data: T } | { ok: false; error: string; code?: string }
+
+/** Promise.allSettled 的结果 → 分部视图：fulfilled 带数据，rejected 照实说原因。 */
+function toPart<T>(settled: PromiseSettledResult<T>): OverviewPart<T> {
+  if (settled.status === 'fulfilled') return { ok: true, data: settled.value }
+  const error = settled.reason instanceof Error ? settled.reason.message : String(settled.reason)
+  const code = settled.reason instanceof EngramError ? settled.reason.code : undefined
+  return { ok: false, error, ...(code === undefined ? {} : { code }) }
+}
+
+/**
  * 注册 /engram 页面与 /api/engram/* 接口（effect 由调用方持有，disposer 可逆）。
  * @param ctx - 携带 webServer 服务的宿主上下文。
  */
@@ -853,6 +867,125 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
           const raw = body?.project
           if (typeof raw === 'string' && raw !== '') selectorRef.value = raw
         }
+        /**
+         * 六个面板首屏分部的 200 body 组装：原路由与 GET overview 共用同一份逻辑，
+         * 聚合接口才不会与原路由各自漂移。每个辅助函数吃 url 并自行解析 query。
+         */
+        /** GET stats 的 200 body：三库 parts（stats 不吃 query 参数，overview 复用时无需传参）。
+         *  shared 必须在内（#19 后续发现）：scope 选择器提供「共享」，速览却因 parts 缺
+         *  shared 分部而永远显示 0——一行修复前它是真实的幽灵 scope。
+         *  GET 不建库：shared 文件还没创建时给零分部，不为速览凭空建出 shared.db。 */
+        const statsView = async (): Promise<{ parts: { scope: EngramScope; stats: StoreStats }[] }> => {
+          const scopes: EngramScope[] = ['user', 'project', 'shared']
+          const parts = await Promise.all(scopes.map(async (scope) => ({
+            scope,
+            stats: scope === 'shared' && !existsSync(join(deps.dbDir, 'shared.db'))
+              ? EMPTY_SHARED_STATS
+              : await (await storeFor(scope)).stats(),
+          })))
+          return { parts }
+        }
+        /** GET telemetry 的 200 body：op_log 近 N 天关键指标聚合（days 缺省 7，上限 366），
+         *  全部数据本地保留。可选 scope 查询：限定只看某一库（不传 = 三库聚合，向后兼容）。
+         *  项目 scope 的遥测也随选择器走（面板切工作区时计数同步切换）。
+         *  GET 不建库：shared 文件还没创建时抛哨兵（打开不存在的 sqlite 文件会建库），
+         *  聚合安静跳过该库。 */
+        const telemetryView = async (url: URL): Promise<TelemetrySnapshot> => {
+          const windowDays = Math.min(366, Math.max(1, Number(url.searchParams.get('days') ?? 7) || 7))
+          const rawScope = url.searchParams.get('scope')
+          const scopeFilter: 'user' | 'project' | 'shared' | undefined =
+            rawScope === 'user' ? 'user' : rawScope === 'project' ? 'project' : rawScope === 'shared' ? 'shared' : undefined
+          return aggregateTelemetry(async scope => {
+            if (scope === 'shared' && !existsSync(join(deps.dbDir, 'shared.db'))) throw new StoreAbsentError(scope)
+            return storeFor(scope)
+          }, windowDays, scopeFilter)
+        }
+        /** GET jobs 的 200 body：durable jobs 只读诊断。jobs 是插件级队列，不属于
+         *  user/project/shared 任何分库；project 参数忽略。reflect worker 未启动时回
+         *  空摘要（available=false），面板显示“未运行”而不是假数据。 */
+        const jobsView = async (url: URL) => {
+          const statusParam = url.searchParams.get('status')
+          const statuses = statusParam === null || statusParam === '' || statusParam === 'all'
+            ? undefined
+            : statusParam.split(',').map(raw => raw.trim()).filter((raw): raw is 'queued' | 'running' | 'done' | 'dead' => (
+                raw === 'queued' || raw === 'running' || raw === 'done' || raw === 'dead'
+              ))
+          const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') ?? 50) || 50))
+          return {
+            available: deps.jobs !== undefined,
+            summary: deps.jobs?.summary() ?? { total: 0, queued: 0, running: 0, done: 0, dead: 0 },
+            items: deps.jobs?.list({ ...(statuses === undefined ? {} : { statuses }), limit }) ?? [],
+          }
+        }
+        /** GET governance 的 200 body：治理队列，只返回双侧 active 的 contradicts 边，
+         *  避免把已闭馆旧冲突反复推给人。 */
+        const governanceView = async (url: URL) => {
+          const scope = scopeOf(url.searchParams.get('scope'), 'user')
+          const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') ?? 50) || 50))
+          const store = await storeFor(scope)
+          const all = await store.listContradictions(200)
+          return { scope, items: all.slice(0, limit), total: all.length }
+        }
+        /** GET health 的 200 body：健康评分（Memory Prize scorecard）：5 维 0-100，越高宫殿越稳。
+         *    - 存量比（字段名 signal，0-40）：active / total，0-1 线性——不是信噪比
+         *    - 活跃率 (0-25)：active / total，越接近目标活跃率越满分（user/project=0.85；shared=0.7）
+         *    - 走廊密度 (0-15)：edges / active，封顶 0.5
+         *    - 涂改率惩罚 (0-10)：redacted 占比反向
+         *    - 衰减覆盖 (0-10)：archived / total 落入区间给满分（user/project=[0.15, 0.45]；
+         *      shared=[0.25, 0.5]，更严因为公开过期的风险更高）
+         *  scope 查询参数：限定只看某一库（不传 = 三库合并；shared 有内容才计入——
+         *  空的 shared 在平均分里只能贡献 ~0 分，会把没用 shared 的用户健康分无故拖低）。
+         *  GET 不建库：shared 文件还没创建时按空库跳过（total=0 本来就不计分）。 */
+        const healthView = async (url: URL) => {
+          const rawScope = url.searchParams.get('scope')
+          const scopes: EngramScope[] = rawScope === 'user' || rawScope === 'project' || rawScope === 'shared'
+            ? [rawScope]
+            : ['user', 'project', 'shared']
+          const parts = (await Promise.all(scopes.map(async scope => {
+            if (scope === 'shared' && !existsSync(join(deps.dbDir, 'shared.db'))) return null
+            const store = await storeFor(scope)
+            const s = await store.stats()
+            if (scope === 'shared' && s.total === 0) return null
+            // 边数 stats() 已带（COUNT(*)），不再为它物化整库导出（曾把十万行明细拖进 JS）。
+            const edgeCount = s.edges
+            const total = Math.max(s.total, 1)
+            const signal = s.signalRatio
+            const activeRatio = s.active / total
+            const corridorRatio = Math.min(0.5, edgeCount / Math.max(s.active, 1)) / 0.5
+            const redactedPenalty = Math.max(0, 1 - s.redacted / total)
+            const archivedRatio = s.archived / total
+            // shared 库的「最优活跃率」与「衰减区间」与 user/project 不同：公开意味着大部分应当有效，
+            // 过期可见会让其他 agent 学到错误信息；门槛更高。
+            const isShared = scope === 'shared'
+            const targetActive = isShared ? 0.7 : 0.85
+            const decayLow = isShared ? 0.25 : 0.15
+            const decayHigh = isShared ? 0.5 : 0.45
+            const decayWindow = isShared ? 0.25 : 0.3
+            const decayCoverage = archivedRatio >= decayLow && archivedRatio <= decayHigh
+              ? 1
+              : Math.max(0, 1 - Math.min(Math.abs(archivedRatio - decayLow), Math.abs(archivedRatio - decayHigh)) / decayWindow)
+            const score = Math.round(
+              signal * 40
+              + (1 - Math.abs(activeRatio - targetActive) / targetActive) * 25
+              + corridorRatio * 15
+              + redactedPenalty * 10
+              + decayCoverage * 10,
+            )
+            return { scope, score: Math.min(100, Math.max(0, score)), signal, activeRatio, edgeCount, redacted: s.redacted, archivedRatio }
+          })))
+          const scored = parts.filter((part): part is Exclude<typeof part, null> => part !== null)
+          const overall = Math.round(scored.reduce((sum, part) => sum + part.score, 0) / scored.length)
+          return { overall, parts: scored, evaluatedAt: Date.now() }
+        }
+        /** GET profile-block 的 200 body：画像 curated block 审计视图：当前态 + 版本历史
+         *  （新→旧，最多 20 条）。面板 diff 审计用；编辑走 engram_profile_edit 工具（乐观锁在存储层）。 */
+        const profileBlockView = async (url: URL) => {
+          const scope = scopeOf(url.searchParams.get('scope'), 'user')
+          const store = await storeFor(scope)
+          const block = await store.getProfileBlock(scope)
+          const versions = await store.listProfileBlockVersions(scope, 20)
+          return { scope, block: block ?? null, versions }
+        }
         try {
           if (req.method === 'GET' && route === 'workspaces') {
             // 项目宫殿清单：面板据此显示当前工作区、并支持手动切换（不建空库）。
@@ -873,33 +1006,11 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             return
           }
           if (req.method === 'GET' && route === 'jobs') {
-            // Durable jobs 是插件级队列，不属于 user/project/shared 任何分库；project 参数忽略。
-            const statusParam = url.searchParams.get('status')
-            const statuses = statusParam === null || statusParam === '' || statusParam === 'all'
-              ? undefined
-              : statusParam.split(',').map(raw => raw.trim()).filter((raw): raw is 'queued' | 'running' | 'done' | 'dead' => (
-                  raw === 'queued' || raw === 'running' || raw === 'done' || raw === 'dead'
-                ))
-            const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') ?? 50) || 50))
-            json(res, 200, {
-              available: deps.jobs !== undefined,
-              summary: deps.jobs?.summary() ?? { total: 0, queued: 0, running: 0, done: 0, dead: 0 },
-              items: deps.jobs?.list({ ...(statuses === undefined ? {} : { statuses }), limit }) ?? [],
-            })
+            json(res, 200, await jobsView(url))
             return
           }
           if (req.method === 'GET' && route === 'stats') {
-            // shared 必须在内（#19 后续发现）：scope 选择器提供「共享」，速览却因
-            // parts 缺 shared 分部而永远显示 0——一行修复前它是真实的幽灵 scope。
-            const scopes: EngramScope[] = ['user', 'project', 'shared']
-            // GET 不建库：shared 文件还没创建时给零分部，不为速览凭空建出 shared.db。
-            const parts = await Promise.all(scopes.map(async (scope) => ({
-              scope,
-              stats: scope === 'shared' && !existsSync(join(deps.dbDir, 'shared.db'))
-                ? EMPTY_SHARED_STATS
-                : await (await storeFor(scope)).stats(),
-            })))
-            json(res, 200, { parts })
+            json(res, 200, await statsView())
             return
           }
           if (req.method === 'GET' && route === 'injections') {
@@ -982,16 +1093,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             return
           }
           if (req.method === 'GET' && route === 'governance') {
-            // 治理队列：只返回双侧 active 的 contradicts 边，避免把已闭馆旧冲突反复推给人。
-            const scope = scopeOf(url.searchParams.get('scope'), 'user')
-            const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') ?? 50) || 50))
-            const store = await storeFor(scope)
-            const all = await store.listContradictions(200)
-            json(res, 200, {
-              scope,
-              items: all.slice(0, limit),
-              total: all.length,
-            })
+            json(res, 200, await governanceView(url))
             return
           }
           if (req.method === 'POST' && route === 'governance') {
@@ -1432,55 +1534,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             return
           }
           if (req.method === 'GET' && route === 'health') {
-            // 健康评分（Memory Prize scorecard）：5 维 0-100，越高宫殿越稳。
-            //   - 存量比（字段名 signal，0-40）：active / total，0-1 线性——不是信噪比
-            //   - 活跃率 (0-25)：active / total，越接近目标活跃率越满分（user/project=0.85；shared=0.7）
-            //   - 走廊密度 (0-15)：edges / active，封顶 0.5
-            //   - 涂改率惩罚 (0-10)：redacted 占比反向
-            //   - 衰减覆盖 (0-10)：archived / total 落入区间给满分（user/project=[0.15, 0.45]；
-            //     shared=[0.25, 0.5]，更严因为公开过期的风险更高）
-            // scope 查询参数：限定只看某一库（不传 = 三库合并；shared 有内容才计入——
-            // 空的 shared 在平均分里只能贡献 ~0 分，会把没用 shared 的用户健康分无故拖低）。
-            const rawScope = url.searchParams.get('scope')
-            const scopes: EngramScope[] = rawScope === 'user' || rawScope === 'project' || rawScope === 'shared'
-              ? [rawScope]
-              : ['user', 'project', 'shared']
-            const parts = (await Promise.all(scopes.map(async scope => {
-              // GET 不建库：shared 文件还没创建时按空库跳过（total=0 本来就不计分）。
-              if (scope === 'shared' && !existsSync(join(deps.dbDir, 'shared.db'))) return null
-              const store = await storeFor(scope)
-              const s = await store.stats()
-              if (scope === 'shared' && s.total === 0) return null
-              // 边数 stats() 已带（COUNT(*)），不再为它物化整库导出（曾把十万行明细拖进 JS）。
-              const edgeCount = s.edges
-              const total = Math.max(s.total, 1)
-              const signal = s.signalRatio
-              const activeRatio = s.active / total
-              const corridorRatio = Math.min(0.5, edgeCount / Math.max(s.active, 1)) / 0.5
-              const redactedPenalty = Math.max(0, 1 - s.redacted / total)
-              const archivedRatio = s.archived / total
-              // shared 库的「最优活跃率」与「衰减区间」与 user/project 不同：公开意味着大部分应当有效，
-              // 过期可见会让其他 agent 学到错误信息；门槛更高。
-              const isShared = scope === 'shared'
-              const targetActive = isShared ? 0.7 : 0.85
-              const decayLow = isShared ? 0.25 : 0.15
-              const decayHigh = isShared ? 0.5 : 0.45
-              const decayWindow = isShared ? 0.25 : 0.3
-              const decayCoverage = archivedRatio >= decayLow && archivedRatio <= decayHigh
-                ? 1
-                : Math.max(0, 1 - Math.min(Math.abs(archivedRatio - decayLow), Math.abs(archivedRatio - decayHigh)) / decayWindow)
-              const score = Math.round(
-                signal * 40
-                + (1 - Math.abs(activeRatio - targetActive) / targetActive) * 25
-                + corridorRatio * 15
-                + redactedPenalty * 10
-                + decayCoverage * 10,
-              )
-              return { scope, score: Math.min(100, Math.max(0, score)), signal, activeRatio, edgeCount, redacted: s.redacted, archivedRatio }
-            })))
-            const scored = parts.filter((part): part is Exclude<typeof part, null> => part !== null)
-            const overall = Math.round(scored.reduce((sum, part) => sum + part.score, 0) / scored.length)
-            json(res, 200, { overall, parts: scored, evaluatedAt: Date.now() })
+            json(res, 200, await healthView(url))
             return
           }
           if (req.method === 'GET' && route === 'corridor') {
@@ -1522,20 +1576,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             return
           }
           if (req.method === 'GET' && route === 'telemetry') {
-            // 宫殿遥测：本地聚合 op_log 近 N 天的关键指标，全部数据本地保留。
-            // 可选 scope 查询：限定只看某一库（不传 = 三库聚合，向后兼容）。
-            const windowDays = Math.min(366, Math.max(1, Number(url.searchParams.get('days') ?? 7) || 7))
-            const rawScope = url.searchParams.get('scope')
-            const scopeFilter: 'user' | 'project' | 'shared' | undefined =
-              rawScope === 'user' ? 'user' : rawScope === 'project' ? 'project' : rawScope === 'shared' ? 'shared' : undefined
-            // 项目 scope 的遥测也随选择器走（面板切工作区时计数同步切换）。
-            // GET 不建库：shared 文件还没创建时抛哨兵（打开不存在的 sqlite 文件会建库），
-            // 聚合安静跳过该库。
-            const snapshot = await aggregateTelemetry(async scope => {
-              if (scope === 'shared' && !existsSync(join(deps.dbDir, 'shared.db'))) throw new StoreAbsentError(scope)
-              return storeFor(scope)
-            }, windowDays, scopeFilter)
-            json(res, 200, snapshot)
+            json(res, 200, await telemetryView(url))
             return
           }
           if (req.method === 'GET' && route === 'tour-proposal') {
@@ -1847,13 +1888,40 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             return
           }
           if (req.method === 'GET' && route === 'profile-block') {
-            // 画像 curated block 审计视图：当前态 + 版本历史（新→旧，最多 20 条）。
-            // 面板 diff 审计用；编辑走 engram_profile_edit 工具（乐观锁在存储层）。
-            const scope = scopeOf(url.searchParams.get('scope'), 'user')
-            const store = await storeFor(scope)
-            const block = await store.getProfileBlock(scope)
-            const versions = await store.listProfileBlockVersions(scope, 20)
-            json(res, 200, { scope, block: block ?? null, versions })
+            json(res, 200, await profileBlockView(url))
+            return
+          }
+          if (req.method === 'GET' && route === 'overview') {
+            // 面板总览首屏聚合：六个 GET（stats/telemetry/health/jobs/governance/profile-block）
+            // 并成一个请求。分部 query 与面板首屏逐条发的完全一致，body 由与原路由同一份
+            // 辅助函数组装——聚合接口与原路由不许各说各话。六分部并行（allSettled），
+            // 单分部失败只影响该分部：ok: false 照实说原因，既不拖倒整个请求，也不把
+            // 失败伪装成空数据。
+            const rawScope = url.searchParams.get('scope')
+            if (rawScope !== null && rawScope !== '' && rawScope !== 'user' && rawScope !== 'project' && rawScope !== 'shared') {
+              json(res, 400, { error: 'scope must be one of user|project|shared', code: 'BAD_INPUT' })
+              return
+            }
+            const scope = scopeOf(rawScope, 'user')
+            const [stats, telemetry, health, jobs, governance, profileBlock] = await Promise.allSettled([
+              statsView(),
+              telemetryView(new URL(`/api/engram/telemetry?days=182&scope=${scope}`, 'http://127.0.0.1')),
+              healthView(new URL(`/api/engram/health?scope=${scope}`, 'http://127.0.0.1')),
+              jobsView(new URL('/api/engram/jobs?limit=20', 'http://127.0.0.1')),
+              governanceView(new URL(`/api/engram/governance?scope=${scope}&limit=50`, 'http://127.0.0.1')),
+              profileBlockView(new URL(`/api/engram/profile-block?scope=${scope}`, 'http://127.0.0.1')),
+            ])
+            json(res, 200, {
+              scope,
+              parts: {
+                stats: toPart(stats),
+                telemetry: toPart(telemetry),
+                health: toPart(health),
+                jobs: toPart(jobs),
+                governance: toPart(governance),
+                profileBlock: toPart(profileBlock),
+              },
+            })
             return
           }
           if (req.method === 'GET' && route === 'history-backfill') {
