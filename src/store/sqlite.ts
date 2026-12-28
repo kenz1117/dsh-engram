@@ -17,7 +17,7 @@ import { message } from '../i18n/messages.ts'
 // 余弦相似度：store 检索与巩固聚类共享 src/vec.ts 的单一实现（维度不匹配告警一次）。
 import { cosine, isDimensionMismatch } from '../vec.ts'
 import type {
-  DecayOptions, EngramEdgeType, EngramScope, EntityDetail, EntityId, EntityListFilter,
+  DecayOptions, EngramEdgeType, EngramKind, EngramScope, EngramStatus, EntityDetail, EntityId, EntityListFilter,
   EntityListResult, EntityMention, EntityRecord, ExportData, FactListFilter, FactListResult,
   FactRecord, FactWriteInput, ForgettingTombstone, ForgottenAuditRow, ImageryLabel,
   ImportEntryClass, ImportOptions, ImportPreview, ImportResult,
@@ -28,7 +28,7 @@ import type {
   TimelineQuery, UpdateInput, WriteInput,
   EpisodeTimelineQuery, EpisodeTimelineResult,
 } from '../types.ts'
-import type { EngramStore, RoomState, VectorTarget } from './interface.ts'
+import type { CorridorGraphData, CorridorGraphOptions, CorridorNode, EngramStore, RoomState, VectorTarget } from './interface.ts'
 
 /** 当前 schema 版本；结构性变更必须 +1。可空列与伴随表走增量迁移（见 openEngramStore 的迁移段）。
  *  v12→v13 是纯数据迁移（历史房名归一化），但同样借版本号作为「只跑一次」的开关。
@@ -755,6 +755,21 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
   const sqlCountRedacted = db.prepare("SELECT COUNT(*) AS n FROM nodes WHERE content LIKE '%[REDACTED:%'")
   const sqlAllNodes = db.prepare('SELECT * FROM nodes ORDER BY created_at')
   const sqlAllEdges = db.prepare('SELECT * FROM edges')
+  // 走廊图专用轻量查询：只选渲染所需的标量列与 41 字符内容头，不读 embedding BLOB / imagery_json / entities；
+  // ORDER BY 保持与旧版 JS 排序同口径（重要度×置信度降序、同分按 created_at 升序），避免整库物化。
+  const sqlCorridorNodes = db.prepare(`SELECT id, scope, kind, status, importance, confidence, substr(content, 1, 41) AS content_head
+    FROM nodes
+    WHERE status IN (SELECT value FROM json_each(?))
+    ORDER BY (importance * confidence) DESC, created_at ASC, id ASC
+    LIMIT ?`)
+  const sqlCorridorCount = db.prepare(`SELECT COUNT(*) AS n
+    FROM nodes
+    WHERE status IN (SELECT value FROM json_each(?))`)
+  const sqlCorridorEdges = db.prepare(`SELECT from_id, to_id, type, created_at
+    FROM edges
+    WHERE from_id IN (SELECT value FROM json_each(?))
+      AND to_id IN (SELECT value FROM json_each(?))
+    ORDER BY from_id, to_id, type`)
   // 导入路径：全字段插入（不经 write 的写入期自动化——导入条目保留导出侧的桩位/复习调度/时间戳），
   // 内容全等查重（nodes 无内容哈希列，个人库量级逐条 LIMIT 1 查询够用），实体别名并集回写。
   const sqlImportInsert = db.prepare(`INSERT INTO nodes
@@ -1886,6 +1901,49 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
         opLogCount: opCount,
         signalRatio: total === 0 ? 0 : active / total,
       }
+    },
+
+    async corridorGraph(options: CorridorGraphOptions): Promise<CorridorGraphData> {
+      const statuses = [...new Set(options.statuses)]
+      const limit = Math.max(0, Math.floor(options.limit))
+      if (statuses.length === 0) return { nodes: [], edges: [], total: 0 }
+      const statusesJson = JSON.stringify(statuses)
+      const total = (sqlCorridorCount.get(statusesJson) as unknown as { n: number }).n
+      if (total === 0 || limit === 0) return { nodes: [], edges: [], total }
+      const rows = sqlCorridorNodes.all(statusesJson, limit) as unknown as {
+        id: string
+        scope: string
+        kind: string
+        status: string
+        importance: number
+        confidence: number
+        content_head: string
+      }[]
+      const nodes: CorridorNode[] = rows.map(row => ({
+        id: asMemoryId(row.id),
+        scope: row.scope as EngramScope,
+        kind: row.kind as EngramKind,
+        status: row.status as EngramStatus,
+        importance: row.importance,
+        confidence: row.confidence,
+        // substr(content, 1, 41) 对任意 Unicode（含代理对 emoji）均与全文 .length > 40 截断等价。
+        title: row.content_head.length > 40 ? `${row.content_head.slice(0, 40)}…` : row.content_head,
+      }))
+      if (nodes.length === 0) return { nodes, edges: [], total }
+      const idsJson = JSON.stringify(nodes.map(node => node.id))
+      const edgeRows = sqlCorridorEdges.all(idsJson, idsJson) as unknown as {
+        from_id: string
+        to_id: string
+        type: string
+        created_at: number
+      }[]
+      const edges: MemoryEdge[] = edgeRows.map(edge => ({
+        from: asMemoryId(edge.from_id),
+        to: asMemoryId(edge.to_id),
+        type: edge.type as MemoryEdge['type'],
+        createdAt: edge.created_at,
+      }))
+      return { nodes, edges, total }
     },
 
     async exportAll(): Promise<ExportData> {

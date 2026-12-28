@@ -108,6 +108,41 @@ describe('EngramStore v2 additions', () => {
     expect(asMemoryId(data.edges[0]!.from)).toBe(a.id)
   })
 
+  it('corridorGraph 按 status/排序/limit 返回轻量节点与子图边，且标题截断与 exportAll 同口径', async () => {
+    const longText = '一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十超过四十'
+    const emojiText = `${'🚀'.repeat(25)}tail`
+    const high = await store.write({ scope: 'user', kind: 'fact', content: longText, importance: 0.9, confidence: 0.9, embedding: new Float32Array(4).fill(0.5) })
+    const mid = await store.write({ scope: 'user', kind: 'preference', content: emojiText, importance: 0.8, confidence: 0.8, embedding: new Float32Array(4).fill(0.25) })
+    const low = await store.write({ scope: 'user', kind: 'skill', content: '低分将被截断', importance: 0.2, confidence: 0.5 })
+    const archived = await store.write({ scope: 'user', kind: 'decision', content: '已归档节点', importance: 0.95, confidence: 0.95 })
+    await store.supersedeMany({ scope: 'user', kind: 'decision', content: '新版本节点', importance: 0.7, confidence: 0.7 }, [archived.id])
+    const forgotten = await store.write({ scope: 'user', kind: 'episode', content: '已遗忘节点', importance: 0.99, confidence: 0.99 })
+    await store.forget(forgotten.id)
+
+    await store.linkEdge(high.id, mid.id, 'related')
+    await store.linkEdge(high.id, low.id, 'supports')
+    await store.linkEdge(mid.id, forgotten.id, 'refines')
+
+    // 仅 active、limit=2：返回 high 和 mid；total 是全部 4 条 active；
+    // 边只留双端都在 {high, mid} 内的 high->mid（排除指向被截断的 low 或 forgotten 的边）。
+    const activeTop2 = await store.corridorGraph({ statuses: ['active'], limit: 2 })
+    expect(activeTop2.total).toBe(4)
+    expect(activeTop2.nodes.map(node => node.id)).toEqual([high.id, mid.id])
+    expect(activeTop2.nodes[0]?.title).toBe(`${longText.slice(0, 40)}…`)
+    expect(activeTop2.nodes[1]?.title).toBe(`${emojiText.slice(0, 40)}…`)
+    expect(activeTop2.edges.map(edge => `${edge.from}->${edge.to}:${edge.type}`)).toEqual([`${high.id}->${mid.id}:related`])
+
+    // active + archived：archived 得分 0.9025 排第一，total=5。
+    const withArchived = await store.corridorGraph({ statuses: ['active', 'archived'], limit: 10 })
+    expect(withArchived.total).toBe(5)
+    expect(withArchived.nodes[0]?.id).toBe(archived.id)
+    expect(withArchived.nodes.some(node => node.id === forgotten.id)).toBe(false)
+
+    // 边界：空状态集或 limit=0 不崩。
+    expect(await store.corridorGraph({ statuses: [], limit: 10 })).toEqual({ nodes: [], edges: [], total: 0 })
+    expect(await store.corridorGraph({ statuses: ['active'], limit: 0 })).toEqual({ nodes: [], edges: [], total: 4 })
+  })
+
   it('search 命中不改 confidence/accessCount（检索曝光不再冒充反馈——0.12.0）', async () => {
     const record = await store.write({ scope: 'user', kind: 'fact', content: '置信度不变条目', confidence: 0.5 })
     await store.search({ text: '置信度', scopes: ['user'] }, undefined)

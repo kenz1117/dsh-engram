@@ -5,12 +5,12 @@
  */
 
 import type {
-  DecayOptions, EngramEdgeType, EngramScope, EntityDetail, EntityId, EntityListFilter,
+  DecayOptions, EngramEdgeType, EngramKind, EngramScope, EngramStatus, EntityDetail, EntityId, EntityListFilter,
   EntityListResult, EntityMention, EntityRecord, EpisodeTimelineQuery, EpisodeTimelineResult, ExportData,
   FactListFilter, FactListResult, FactRecord, FactWriteInput,
   ForgettingTombstone, ForgottenAuditRow, ImportOptions, ImportPreview, ImportResult,
   InjectionSnapshot, InjectionSnapshotFilter, InjectionSnapshotHead, InjectionSnapshotInput, ListFilter, ListResult,
-  MemoryId, MemoryOutcome, MemoryRecord, ObservationId, ObservationListFilter, ObservationRecord,
+  MemoryEdge, MemoryId, MemoryOutcome, MemoryRecord, ObservationId, ObservationListFilter, ObservationRecord,
   ObservationWriteInput, OperationLogRow, ProfileBlock, ProfileBlockVersion,
   ReviewGrade, ReviewView, SearchQuery, SearchResult, Slot, StoreStats, TimelineQuery, UpdateInput, WriteInput,
 } from '../types.ts'
@@ -46,6 +46,31 @@ export interface VectorTarget {
   readonly vector: string
   readonly id: string
   readonly embedding: Float32Array
+}
+
+/** 走廊图轻量节点（只取渲染所需字段，不读 embedding BLOB 等重列）。 */
+export interface CorridorNode {
+  readonly id: MemoryId
+  readonly scope: EngramScope
+  readonly kind: EngramKind
+  readonly status: EngramStatus
+  readonly importance: number
+  readonly confidence: number
+  /** 至多 40 字符的标题摘要（超长加省略号）。 */
+  readonly title: string
+}
+
+/** 走廊图子图查询参数。 */
+export interface CorridorGraphOptions {
+  readonly statuses: readonly EngramStatus[]
+  readonly limit: number
+}
+
+/** 走廊图子图查询结果（节点 + 双端均在节点集内的边 + 满足状态条件的总条数）。 */
+export interface CorridorGraphData {
+  readonly nodes: readonly CorridorNode[]
+  readonly edges: readonly MemoryEdge[]
+  readonly total: number
 }
 
 /** 存储接口。所有方法在库不可用时抛 EngramError。 */
@@ -167,6 +192,12 @@ export interface EngramStore {
   pruneOps(olderThanMs: number, keepOps: readonly string[]): Promise<number>
   /** 全库统计。 */
   stats(): Promise<StoreStats>
+  /**
+   * 走廊图子图读取（不物化整库，不读 embedding BLOB 或 entities 表）：
+   * 按 status 过滤、以 importance * confidence 降序取前 limit 条轻量节点，
+   * 并仅查询双端均落在该节点集内的边，同时返回满足状态条件的总条数。
+   */
+  corridorGraph(options: CorridorGraphOptions): Promise<CorridorGraphData>
   /** 全库导出（任意状态条目 + 全部边），数据可携带。 */
   exportAll(): Promise<ExportData>
   /**

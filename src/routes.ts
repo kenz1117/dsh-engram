@@ -1558,38 +1558,43 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             // 走廊图：节点 = 记忆（按房间分簇），边 = related/supersedes/contradicts/refines/supports。
             // 同一作用域只读一份；面板组件默认只画 active 记忆的子图，避免闭馆节点遮蔽。
             const scope = scopeOf(url.searchParams.get('scope'), 'user')
-            const includeStatuses = new Set(['active'])
+            // GET 不建库：shared.db 尚未创建时直接返回空图，不为只读视图凭空建出空库。
+            if (scope === 'shared' && !existsSync(join(deps.dbDir, 'shared.db'))) {
+              json(res, 200, { scope, nodes: [], edges: [], total: 0 })
+              return
+            }
+            const includeStatuses = new Set<EngramStatus>(['active'])
             const rawStatus = url.searchParams.get('status')
             if (rawStatus !== null && rawStatus !== '' && rawStatus !== 'all') {
               for (const s of rawStatus.split(',')) {
                 if (s === 'active' || s === 'archived' || s === 'forgotten') includeStatuses.add(s)
               }
             }
-            // 截顶（审计 N18/N20）：按 重要度×置信 取前 N 条——过去整库返回让响应无界，
-            // 客户端 O(n²) 布局随库线性变慢（几千条 = 数秒冻结）。limit 可调但夹在 50–1000。
+            // 截顶（审计 N18/N20）：按 重要度×置信 取前 N 条——直接走 SQL 轻量查询（跳过
+            // embedding BLOB 与 entities 表），不再经 exportAll() 物化整库。limit 夹在 50–1000。
             const limit = Math.min(1000, Math.max(50, Number(url.searchParams.get('limit') ?? 400) || 400))
-            const data = await (await storeFor(scope)).exportAll()
-            const capped = data.records
-              .filter(r => includeStatuses.has(r.status))
-              .sort((a, b) => (b.importance * b.confidence) - (a.importance * a.confidence))
-              .slice(0, limit)
-            const nodes = capped
-              .map(r => ({
-                id: r.id,
-                scope: r.scope,
-                kind: r.kind,
-                status: r.status,
-                importance: r.importance,
-                confidence: r.confidence,
-                // 只留 40 字标题：客户端标签经 fitText 截断，全文从未被消费；
-                // 客户端按 content ?? title 取词，老客户端在偏斜窗口内自动回落标题。
-                title: r.content.length > 40 ? `${r.content.slice(0, 40)}…` : r.content,
-              }))
-            const allowedIds = new Set(nodes.map(n => n.id))
-            const edges = data.edges
-              .filter(e => allowedIds.has(e.from) && allowedIds.has(e.to))
-              .map(e => ({ id: `${e.from}-${e.to}-${e.type}`, from: e.from, to: e.to, type: e.type }))
-            json(res, 200, { scope, nodes, edges, total: data.records.filter(r => includeStatuses.has(r.status)).length })
+            const graph = await (await storeFor(scope)).corridorGraph({
+              statuses: [...includeStatuses],
+              limit,
+            })
+            const nodes = graph.nodes.map(node => ({
+              id: node.id,
+              scope: node.scope,
+              kind: node.kind,
+              status: node.status,
+              importance: node.importance,
+              confidence: node.confidence,
+              // 只留 40 字标题：客户端标签经 fitText 截断，全文从未被消费；
+              // 客户端按 content ?? title 取词，老客户端在偏斜窗口内自动回落标题。
+              title: node.title,
+            }))
+            const edges = graph.edges.map(edge => ({
+              id: `${edge.from}-${edge.to}-${edge.type}`,
+              from: edge.from,
+              to: edge.to,
+              type: edge.type,
+            }))
+            json(res, 200, { scope, nodes, edges, total: graph.total })
             return
           }
           if (req.method === 'GET' && route === 'telemetry') {
