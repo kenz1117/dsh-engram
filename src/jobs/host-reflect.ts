@@ -11,7 +11,7 @@ import type { EngramEmbedder } from '../embedder/interface.ts'
 import { message } from '../i18n/messages.ts'
 import type { EngramStore } from '../store/interface.ts'
 import type { EngramScope } from '../types.ts'
-import { openJobQueue } from './queue.ts'
+import { JOBS_DB_FILENAME, openJobQueue } from './queue.ts'
 import type { JobListFilter, JobQueueSummary, JobSummary } from './queue.ts'
 import { DurableReflectWorker } from './reflect-worker.ts'
 import type { ReflectJobPayload } from './reflect-worker.ts'
@@ -40,7 +40,7 @@ const PRUNE_INTERVAL_MS = 24 * 3_600_000
 
 /** 启动真实 reflect worker；stop 先取消在途执行，再关闭独立 jobs.db。 */
 export async function startAutoReflectWorker(options: AutoReflectHostOptions): Promise<HostedReflectWorker> {
-  const queue = await openJobQueue(join(options.dbDir, 'jobs.db'))
+  const queue = await openJobQueue(join(options.dbDir, JOBS_DB_FILENAME))
   // 历史回收班车：启动即清一次过期终态作业，此后每 24 小时一班；
   // 单次失败不反向终止调度，等下一班再试。
   try { queue.prune(PRUNE_RETENTION_MS) } catch (error) {

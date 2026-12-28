@@ -38,6 +38,7 @@ import type { DictionarySetView } from './i18n/dictionary-edit.ts'
 import { isDictionarySet } from './i18n/dictionary-terms.ts'
 import type { DictionarySet } from './i18n/dictionary-terms.ts'
 import { createBackup, restoreBackup, BACKUP_SCHEMA_VERSION } from './backup/tar.ts'
+import type { RestoreResult } from './backup/tar.ts'
 import { runConsolidation } from './consolidation/run.ts'
 import { aggregateTelemetry, StoreAbsentError, type TelemetrySnapshot } from './telemetry/aggregate.ts'
 import { buildTourProposal } from './tour-proposal.ts'
@@ -616,6 +617,11 @@ export interface RouteDeps {
    * （审计 F16，数据丢失级）。
    */
   readonly closeStores: () => Promise<void>
+  /**
+   * 恢复前停用会重开主库的后台作业（如 reflect worker），返回恢复结束后（无论成败）
+   * 必调的重启钩子（方案 C12）。可选：缺省时 restore-backup 照旧只调 closeStores。
+   */
+  readonly beforeRestore?: () => Promise<() => Promise<void>>
   /**
    * 项目宫殿（工作区）清单与解析：面板「项目」scope 的落点随 GUI 当前工作区切换。
    * `open(undefined)` = 插件进程目录兜底（旧行为，issue #74 起 `open` 还认路径/标题
@@ -2093,16 +2099,27 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
               json(res, 400, { error: messageIn(deps.language, 'misc.archivePathOutsideDbDir') })
               return
             }
+            let outcome: { readonly ok: true; readonly result: RestoreResult } | { readonly ok: false; readonly message: string }
+            let releaseRestore: (() => Promise<void>) | undefined
             try {
-              // 审计 N2：先关后换——交换发生时本进程的缓存连接已全部关闭，在途写不会
-              // 落到旧 inode；外部 DSH 进程由 restoreBackup 的 checkpoint 探测拒绝，
-              // 不再从活连接脚下换文件。失败路径下分库按 F17 范式惰性重开。
+              // 审计 N2 + 方案 C12：先停后台 reflect worker（避免换库间隙重开主库或持有旧句柄），
+              // 再关本进程缓存连接，最后做原子交换；外部 DSH 进程由 restoreBackup 的 checkpoint
+              // 探测拒绝。无论成败，finally 先把 worker 恢复完毕再回包，避免面板紧随其后的
+              // overview/jobs 刷新读到空队列；失败路径下分库按 F17 范式惰性重开。
+              releaseRestore = await deps.beforeRestore?.()
               await deps.closeStores()
               const result = await restoreBackup(normalized, deps.dbDir)
-              json(res, 200, { restored: result.restored, meta: result.archiveMeta })
+              outcome = { ok: true, result }
             } catch (restoreError: unknown) {
               const message = restoreError instanceof Error ? restoreError.message : String(restoreError)
-              json(res, 400, { error: messageIn(deps.language, 'misc.restoreFailed', { message }) })
+              outcome = { ok: false, message }
+            } finally {
+              await releaseRestore?.()
+            }
+            if (outcome.ok) {
+              json(res, 200, { restored: outcome.result.restored, meta: outcome.result.archiveMeta })
+            } else {
+              json(res, 400, { error: messageIn(deps.language, 'misc.restoreFailed', { message: outcome.message }) })
             }
             return
           }

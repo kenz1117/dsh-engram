@@ -54,6 +54,7 @@ import { runConsolidation } from './consolidation/run.ts'
 import { changedSinceLastConsolidation } from './consolidation/schedule.ts'
 import { startAutoReflectWorker } from './jobs/host-reflect.ts'
 import type { HostedReflectWorker } from './jobs/host-reflect.ts'
+import { JOBS_DB_FILENAME } from './jobs/queue.ts'
 import type { IngestRequestEventData } from './ingest/hook.ts'
 import { isAbortError, parseJsonArray, routeFromEvents, streamText } from './llm/client.ts'
 import type { LlmRoute, SessionEventLike } from './llm/client.ts'
@@ -1163,10 +1164,23 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
     stores.clear()
   }
 
+  let disposed = false
   let stopReflectJobs: (() => Promise<void>) | undefined
   let reflectJobs: HostedReflectWorker | undefined
+  // 串行化 restore 生命周期（方案 C12）：避免并发 restore-backup 重叠停启 worker，或卸载时与重启竞态。
+  let restoreChain: Promise<void> = Promise.resolve()
+
+  const haltReflectJobs = async (): Promise<void> => {
+    const stop = stopReflectJobs
+    reflectJobs = undefined
+    stopReflectJobs = undefined
+    if (stop !== undefined) await stop()
+  }
+
   ctx.effect(() => async () => {
-    await stopReflectJobs?.()
+    disposed = true
+    await restoreChain
+    await haltReflectJobs()
     // issue #70：关库前等在飞摄取收尾。有界——超时就照旧关库，不把卸载拖死；
     // 预算取 INGEST_DRAIN_TIMEOUT_MS（3s < 宿主关停宽限 5s，#70 方案 B）——0.13.18 与
     // 宿主同秒到点互相等待，宿主强杀把整轮摄取腰斩；预算收窄后插件先收完，宿主干净退出。
@@ -1428,7 +1442,10 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
   const baseStates = async (): Promise<{ bases: readonly BaseView[], pendingBases: number }> => {
     const palaces = await projectPalaces()
     const titles = new Map(palaces.map(palace => [palace.dbName, palace.title]))
-    const files = readdirSync(resolved.dbDir).filter(name => name.endsWith('.db')).sort()
+    // 普查只看记忆宫殿库，排除独立持久作业队列 jobs.db（方案 C12）。
+    const files = readdirSync(resolved.dbDir)
+      .filter(name => name.endsWith('.db') && name !== JOBS_DB_FILENAME)
+      .sort()
     const bases: BaseView[] = []
     for (const file of files) {
       const census = await readBaseCensus({
@@ -1952,6 +1969,56 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
     }))
   }
 
+  const bootReflectJobs = async (): Promise<HostedReflectWorker> => {
+    const jobs = await startAutoReflectWorker({
+      dbDir: resolved.dbDir,
+      dbNameForCwd,
+      openStore,
+      openProjectStore: openStoreForProjectCwd,
+      embedder: () => embedderAttempt(),
+      call: (sessionId, params) => streamText(ctx, { ...params, sessionId }),
+    })
+    if (disposed) {
+      await jobs.stop()
+      return jobs
+    }
+    reflectJobs = jobs
+    stopReflectJobs = jobs.stop
+    return jobs
+  }
+
+  /**
+   * 恢复前停用 reflect worker（避免换库期间重开主库或持有旧句柄），恢复结束（无论成败）重启（方案 C12）。
+   */
+  const beforeRestore = async (): Promise<() => Promise<void>> => {
+    const previous = restoreChain
+    let releaseLock!: () => void
+    restoreChain = new Promise<void>(resolve => { releaseLock = resolve })
+    await previous
+    try {
+      await haltReflectJobs()
+    } catch (error) {
+      releaseLock()
+      throw error
+    }
+    let released = false
+    return async () => {
+      if (released) return
+      released = true
+      try {
+        if (!disposed && resolved.reflect === 'auto') {
+          try {
+            await bootReflectJobs()
+          } catch (error) {
+            console.warn(message('core.warnReflectFailed', { scope: 'restart' }), error)
+          }
+        }
+      } finally {
+        releaseLock()
+      }
+    }
+  }
+
   // 管理面板（可选）：webServer 就绪后注册管理页与 /api/engram/* 接口。
   // 注入子 fiber 在无 webServer 的组合（headless）下保持等待，不阻塞主装载，
   // 工具/画像注入/摄取/衰减等其余能力不受影响。
@@ -1961,6 +2028,7 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
     registerEngramRoutes(webCtx, {
       openStore,
       closeStores,
+      beforeRestore,
       projects: projectsDeps,
       exportDir: `${resolved.dbDir}/exports`,
       mirrorDir: `${resolved.dbDir}/palaces`,
@@ -2121,17 +2189,10 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
 
   if (resolved.reflect === 'auto') {
     // auto 改为持久作业：120s 执行预算 + 180s 租约，启动时接管崩溃/重启留下的作业。
-    const jobs = await startAutoReflectWorker({
-      dbDir: resolved.dbDir,
-      dbNameForCwd,
-      openStore,
-      openProjectStore: openStoreForProjectCwd,
-      embedder: () => embedderAttempt(),
-      call: (sessionId, params) => streamText(ctx, { ...params, sessionId }),
-    })
-    reflectJobs = jobs
-    stopReflectJobs = jobs.stop
+    await bootReflectJobs()
     ctx.on('session/disposed', (session) => {
+      const active = reflectJobs
+      if (active === undefined) return
       const events = session.snapshotEvents() as unknown as readonly SessionEventLike[]
       const route = resolved.routeOverride ?? routeFromEvents(events)
       if (route === undefined) return
@@ -2141,17 +2202,17 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
       ), 0)
       const sessionId = String(session.id)
       try {
-        jobs.enqueue({ sessionId, scope: 'user', route, eventSeq })
+        active.enqueue({ sessionId, scope: 'user', route, eventSeq })
         const cwd = sessionCwd(session)
         if (cwd !== undefined && existsSync(join(resolved.dbDir, dbNameForCwd(cwd)))) {
-          jobs.enqueue({ sessionId, scope: 'project', cwd, route, eventSeq })
+          active.enqueue({ sessionId, scope: 'project', cwd, route, eventSeq })
         }
       } catch (error) {
         // disposed 观察器不能让宿主 fail-loud；入队失败留下警告，下一 dispose 补做。
         console.warn(message('core.warnReflectFailed', { scope: 'enqueue' }), error)
         return
       }
-      void jobs.pump().catch((error: unknown) => {
+      void active.pump().catch((error: unknown) => {
         console.warn(message('core.warnReflectFailed', { scope: 'scheduler' }), error)
       })
     })

@@ -22,6 +22,17 @@ import { mkdir } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { EngramError } from '../types.ts'
 
+/** 持久作业队列独立库文件名（非记忆宫殿库：备份/恢复/普查须排除，见 C12）。 */
+export const JOBS_DB_FILENAME = 'jobs.db'
+
+/** 是否为作业队列库或其 SQLite 侧文件（-wal / -shm / -journal）。 */
+export function isJobsDbFile(name: string): boolean {
+  return name === JOBS_DB_FILENAME
+    || name === `${JOBS_DB_FILENAME}-wal`
+    || name === `${JOBS_DB_FILENAME}-shm`
+    || name === `${JOBS_DB_FILENAME}-journal`
+}
+
 /** 表名固定常量：所有语句写死引用它，绝不拼接调用方输入。 */
 const TABLE = 'jobs'
 /** 队列库自身结构版本（PRAGMA user_version）；结构性变更必须 +1。 */
