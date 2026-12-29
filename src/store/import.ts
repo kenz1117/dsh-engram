@@ -285,8 +285,8 @@ export async function embedImportedRecords(
         valid++
       }
       if (valid === 0) continue
-      // 已定维时只选库内维度；否则要求同一维度在有效向量中占绝对多数。
-      const dimension = store.embeddingDimension
+      // 已定维时以库为准，空库先看加载时的探针。两者都没有才按有效向量中的绝对多数判断。
+      const dimension = store.embeddingDimension ?? embedder.probedDimension
       const entries = dimension === undefined
         ? [...groups.values()].find(group => group.length > valid / 2)
         : groups.get(dimension)
@@ -296,13 +296,12 @@ export async function embedImportedRecords(
       // 单批嵌入失败：该批留空向量，可由后续导入或补嵌入路径覆盖。
     }
   }
-  if (undecided !== undefined && store.embeddingDimension !== undefined) {
-    const matching = undecided.get(store.embeddingDimension)
-    if (matching !== undefined) {
-      try {
-        embedded += await store.attachEmbeddings(matching)
-      } catch { /* 与正常批次相同，写入失败不影响其余批次。 */ }
-    }
+  if (undecided !== undefined) {
+    try {
+      const dimension = store.embeddingDimension
+      const matching = dimension === undefined ? undefined : undecided.get(dimension)
+      if (matching !== undefined) embedded += await store.attachEmbeddings(matching)
+    } catch { /* 与正常批次相同，失败不影响其余批次。 */ }
   }
   return embedded
 }

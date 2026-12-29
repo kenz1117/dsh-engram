@@ -444,8 +444,8 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
   const { DatabaseSync } = await import('node:sqlite')
   const db = new DatabaseSync(path)
   /** 手工事务：BEGIN/COMMIT/ROLLBACK（兼容 ^22.19 引擎范围）。 */
-  const withTransaction = (fn: () => void): void => {
-    db.exec('BEGIN')
+  const withTransaction = (fn: () => void, begin: 'BEGIN' | 'BEGIN IMMEDIATE' = 'BEGIN'): void => {
+    db.exec(begin)
     try {
       fn()
       db.exec('COMMIT')
@@ -457,7 +457,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
   /**
    * 库中已有向量的维度（按浮点数个数计，不按字节）。
    *
-   * 打开时读一次，且两张带向量的表一起读：记忆与信念彼此比较，任何一边对不上
+   * 打开时读取，回填时若有跨连接提交则刷新。两张带向量的表一起读：记忆与信念彼此比较，任何一边对不上
    * 都会让语义检索失真。库里还没有向量时维度未知——由第一次写入定下来，在那之前
    * 没有可拒绝的东西。
    *
@@ -479,6 +479,17 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
     return dims.length === 0 ? undefined : dims[0]!.dim
   }
   let storedDim: number | undefined
+  // 等待嵌入期间另一连接可能已换模或写入首条信念。data_version 只在别的连接提交时变化，
+  // 版本未变就不必为每批预筛再扫两张表。先取版本再算维度，避免漏掉计算期间的提交。
+  let dimensionVersion: number | undefined
+  const currentDimension = (): number | undefined => {
+    const version = Number(db.prepare('PRAGMA data_version').get()?.data_version)
+    if (version !== dimensionVersion) {
+      storedDim = computeStoredDim()
+      dimensionVersion = version
+    }
+    return storedDim
+  }
   try {
     // 审计 F15：全局 dbDir 被所有 DSH 进程共用，默认 rollback journal + 无 busy 等待时，
     // 并发写直接 SQLITE_BUSY（摄取/衰减/面板路由全可触发，24h 定时任务必然周期撞车）。
@@ -620,7 +631,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
         Date.now(), 'edge-selfloop-cleanup', 'AUX', JSON.stringify({ removed: removedSelfloops, type: 'contradicts' }),
       )
     }
-    storedDim = computeStoredDim()
+    currentDimension()
   } catch (error) {
     // 审计 N3：打开/迁移中途失败的句柄必须就地关掉——否则进程握着写锁直到退出，
     // 盘上修好了进程内也无法重试；Windows 上还会 EBUSY 砖死后续 restore。
@@ -1981,13 +1992,15 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
     },
 
     get embeddingDimension() {
-      return storedDim
+      return currentDimension()
     },
 
     async attachEmbeddings(entries: readonly { readonly id: MemoryId; readonly embedding: Float32Array }[]): Promise<number> {
       let attached = 0
       try {
         withTransaction(() => {
+          // 先取写锁再核对维度，既防止筛选后换维，也避免读事务升级时跳过 busy_timeout。
+          currentDimension()
           for (const entry of entries) {
             // import/backfill 与其余写路径同闸：维度一致 + 分量有限（审计 N9——此前这里
             // 绕过 guardDimension，换模型后写进混维度向量，检索从此静默降级纯关键词）。
@@ -1995,7 +2008,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
             const result = sqlImportAttachEmbedding.run(vecToBlob(entry.embedding), entry.id)
             attached += Number(result.changes)
           }
-        })
+        }, 'BEGIN IMMEDIATE')
       } catch (error) {
         // guard 在事务内推进了维度画像而事务回滚了写入：回滚后画像必须跟着回滚，
         // 否则空库上半批贴入失败会让内存里留下没人支撑的维度，后续写入全被拒。
@@ -2550,6 +2563,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
         sqlPurgeFacts.run()
         sqlPurgeObservations.run()
       })
+      storedDim = undefined
       // purge 清了 op_log：向量矩阵的 gen（MAX(seq)）会倒退，但为防旧 gen 撞新序号，显式失效。
       bumpVectorMatrix()
     },

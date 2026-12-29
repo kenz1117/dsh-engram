@@ -2,6 +2,7 @@ import { mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createRemoteEmbedder } from '../src/embedder/remote.ts'
 import { openEngramStore } from '../src/store/sqlite.ts'
 import { embedImportedRecords, parseImportData, parseMarkdownExport } from '../src/store/import.ts'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -269,6 +270,61 @@ describe('embedImportedRecords 导入后回填', () => {
     const ids = await imported(3)
     expect(await embedImportedRecords(store, embedder(async () => [other, b, other]), ids)).toBe(1)
     expect(await store.vectorsFor(ids)).toEqual(new Map([[ids[1], b]]))
+  })
+
+  it('空库先用远端已返回的探针维度，避免异常子批占多数时定错维', async () => {
+    const ids = await imported(3)
+    const request = vi.spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('unexpected extra call'))
+      .mockResolvedValueOnce(Response.json({ data: [{ embedding: [1, 0] }] }))
+      .mockResolvedValueOnce(Response.json({ data: [{ embedding: [1, 0, 0] }, { embedding: [0, 1, 0] }] }))
+      .mockResolvedValueOnce(Response.json({ data: [{ embedding: [0, 1] }] }))
+    try {
+      const remote = await createRemoteEmbedder({ baseUrl: 'https://example.invalid', model: 'fixture', batchSize: 2 })
+      expect(await embedImportedRecords(store, remote, ids)).toBe(1)
+      expect(await store.vectorsFor(ids)).toEqual(new Map([[ids[2], b]]))
+      expect(request).toHaveBeenCalledTimes(3)
+    } finally {
+      request.mockRestore()
+    }
+  })
+
+  it('清空后首批可重新定维，不沿用清空前的向量长度', async () => {
+    await store.write({ scope: 'user', kind: 'fact', content: '旧向量', embedding: a })
+    await store.purge()
+    const ids = await imported(1)
+    expect(await embedImportedRecords(store, embedder(async () => [other]), ids)).toBe(1)
+    expect(await store.vectorsFor(ids)).toEqual(new Map([[ids[0], other]]))
+  })
+
+  it('等待嵌入时另一连接换维，只保留与新维度匹配的条目', async () => {
+    const seed = await store.write({ scope: 'user', kind: 'fact', content: '旧向量', embedding: a })
+    const ids = await imported(3)
+    const second = await openEngramStore(join(dir, 'user.db'))
+    try {
+      const provider = embedder(async () => {
+        await second.rewriteVectors([{ table: 'nodes', vector: 'embedding', id: seed.id, embedding: other }])
+        return [other, b, other]
+      })
+      expect(await embedImportedRecords(store, provider, ids)).toBe(2)
+      expect(await store.vectorsFor(ids)).toEqual(new Map([[ids[0], other], [ids[2], other]]))
+    } finally {
+      await second.close()
+    }
+  })
+
+  it('分组后另一连接刚换维，写入事务仍须拒绝旧维度', async () => {
+    const seed = await store.write({ scope: 'user', kind: 'fact', content: '旧向量', embedding: a })
+    const [id] = await imported(1)
+    expect(store.embeddingDimension).toBe(a.length)
+    const second = await openEngramStore(join(dir, 'user.db'))
+    try {
+      await second.rewriteVectors([{ table: 'nodes', vector: 'embedding', id: seed.id, embedding: other }])
+      await expect(store.attachEmbeddings([{ id: id!, embedding: b }])).rejects.toMatchObject({ code: 'EMBEDDER_DIMENSION_MISMATCH' })
+      expect((await store.vectorsFor([id!])).size).toBe(0)
+    } finally {
+      await second.close()
+    }
   })
 
   it.each([1, 3])('两条文本返回 %i 个向量时无法按位置配对，整批留空', async count => {
