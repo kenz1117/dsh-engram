@@ -63,6 +63,28 @@ describe('JobQueue (durable jobs)', () => {
     other.close()
   })
 
+  it('无可认领作业时不争写锁，另一连接提交后下一次 claim 即可认领', async () => {
+    const { DatabaseSync } = await import('node:sqlite')
+    const writer = new DatabaseSync(join(dir, 'jobs.db'))
+    const input = { owner: 'w1', leaseMs: 60_000 }
+    const reflect = { ...input, kinds: ['reflect'] }
+    try {
+      writer.exec('BEGIN IMMEDIATE')
+      expect(queue.claim(input)).toEqual([])
+      writer.exec('COMMIT')
+
+      queue.enqueue({ id: 'other', kind: 'consolidate', payload: null })
+      queue.enqueue({ id: 'later', kind: 'reflect', payload: null, runAfter: clock + 1_000 })
+      writer.exec('BEGIN IMMEDIATE')
+      writer.prepare('UPDATE jobs SET run_after = ? WHERE id = ?').run(clock, 'later')
+      expect(queue.claim(reflect)).toEqual([]) // 未提交的到期时间不可见，其他 kind 也不应触发写事务
+      writer.exec('COMMIT')
+      expect(queue.claim(reflect).map(job => job.id)).toEqual(['later'])
+    } finally {
+      writer.close()
+    }
+  })
+
   it('claim 支持批量与稳定排序，空队列返回 []', () => {
     for (let i = 0; i < 3; i++) queue.enqueue({ id: `batch-${i}`, kind: 'reflect', payload: i })
     expect(queue.claim({ owner: 'w1', leaseMs: 60_000, limit: 2 }).map(job => job.id)).toEqual(['batch-0', 'batch-1'])
