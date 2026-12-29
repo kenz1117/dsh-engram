@@ -1074,7 +1074,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
     const stored = embedding === null
       ? null
       : embedding instanceof Float32Array ? vecToBlob(embedding) : embedding
-    // 初始排期：进入复习调度的条目 ease 从 SM-2 默认 2.5、间隔 0（等首次答题推进）起。
+    // 初始排期：进入复习调度的条目 ease 从 SM-2 默认 INITIAL_EASE、间隔 0（等首次答题推进）起。
     const initialReview = input.initialReviewAt ?? null
     const safeImportance = clampUnit(importance, 0.5)
     const safeConfidence = clampUnit(confidence, 0.5)
@@ -1621,7 +1621,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       const row = getRow(id)
       if (row === undefined) return undefined
       const now = Date.now()
-      // 未排期过的条目从 SM-2 初始态起步（ease 2.5 / 间隔 0 / reps 0）。
+      // 未排期过的条目从 SM-2 初始态起步（ease INITIAL_EASE / 间隔 0 / reps 0）。
       const current = rowToRecord(row).review ?? {
         nextReviewAt: null, easeFactor: INITIAL_EASE, intervalDays: 0, reps: row.review_reps ?? 0,
       }

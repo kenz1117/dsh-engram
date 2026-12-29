@@ -20,8 +20,8 @@ export const FIRST_INTERVAL_DAYS = 1
 export const SECOND_INTERVAL_DAYS = 6
 /** 间隔上限（天，≈100 年）：几何增长在此饱和；世纪级间隔等价「永久排期、永不到期」（issue #102）。 */
 export const MAX_INTERVAL_DAYS = 36_500
-/** 到期时间硬顶（epoch 毫秒）：MAX_SAFE_INTEGER 减 1，保证任何入参下 nextReviewAt 都是 SQLite 可绑定的安全整数（issue #102）。 */
-export const MAX_REVIEW_AT_MS = Number.MAX_SAFE_INTEGER - 1
+/** 到期时间硬顶（epoch 毫秒）：JS Date 上界 8.64e15（公元 275760 年）——≤ MAX_SAFE_INTEGER，保证任何入参下 nextReviewAt 同时是 SQLite 可绑定的安全整数与 Date 有效值（toISOString 不抛；审计 R6-F2 加固，issue #102）。 */
+export const MAX_REVIEW_AT_MS = 8_640_000_000_000_000
 const DAY_MS = 86_400_000
 
 /** 到期时间统一出口：now + days·DAY_MS，硬顶 MAX_REVIEW_AT_MS——三处出口共用，杜绝单分支漏钳。 */
