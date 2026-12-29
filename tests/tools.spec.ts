@@ -853,6 +853,8 @@ describe('engram_update 默认跨库查找（写工具与 review_queue 的 scope
     expect(result.id).not.toBe(id)
     const after = await stores.shared.get(result.id as never)
     expect(after?.content).toBe('修正后的内容')
+    // scope 语义 shared 侧护栏：updateMemory 收到的是命中库的 scope。
+    expect(after?.scope).toBe('shared')
   })
 
   it('update 不传 scope 能命中 project 库条目（缺省列表含 project 的直接护栏）', async () => {
@@ -1001,7 +1003,7 @@ describe('engram_report 默认跨库查找（写工具与 review_queue 的 scope
   it('report 不传 scope 能回报 user 库条目（id 全局唯一）', async () => {
     const { id } = await stores.user.write({ scope: 'user', kind: 'fact', content: 'user 库条目' })
     const before = await stores.user.get(id as never)
-    const result = await reportTools.get('engram_report')!.execute({ id, outcome: 'success' }, fakeExec) as { id: string; outcome: string; confidence: number }
+    const result = await reportTools.get('engram_report')!.execute({ id, outcome: 'success' }, fakeExec) as { id: string; outcome: string; confidence: number; nextReviewAt?: number }
     expect(result.id).toBe(id)
     expect(result.outcome).toBe('success')
     const after = await stores.user.get(id as never)
