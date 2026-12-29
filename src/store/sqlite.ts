@@ -715,14 +715,13 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
   // created_at DESC 给同 importance 的并列一个 recency 次序，id ASC 让 LIMIT 截断点落在并列区时结果确定。
   const sqlTopActive = db.prepare("SELECT * FROM nodes WHERE scope = ? AND status = 'active' ORDER BY importance DESC, created_at DESC, id ASC LIMIT ?")
   const sqlEdgeUpsert = db.prepare('INSERT OR IGNORE INTO edges (from_id, to_id, type, created_at) VALUES (?, ?, ?, ?)')
-  // json_each 的 key 是来源排名。同一目标有多条入边时，优先保留最高分来源。
-  const sqlNeighbors = db.prepare(`SELECT e.from_id, e.to_id, e.type
-    FROM json_each(?) seed JOIN edges e ON e.from_id = seed.value
+  // 按来源复用同一条语句，沿边表主键顺序读取，避免先把所有来源的出边排完序。
+  const sqlNeighbors = db.prepare(`SELECT e.to_id, e.type FROM edges e
     JOIN nodes n ON n.id = e.to_id AND n.status = 'active'
-    WHERE e.type IN ('supports','refines','related')
+    WHERE e.from_id = ? AND e.type IN ('supports','refines','related')
       AND n.scope IN (SELECT value FROM json_each(?))
       AND (? IS NULL OR n.slot_room IN (SELECT value FROM json_each(?)))
-    ORDER BY seed.key, e.to_id, e.type`)
+    ORDER BY e.to_id, e.type`)
   const sqlEdgesTouching = db.prepare('SELECT from_id, to_id, type FROM edges WHERE from_id = ? OR to_id = ?')
   const sqlContradictions = db.prepare(`SELECT e.from_id, e.to_id, e.created_at
     FROM edges e
@@ -1316,19 +1315,20 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       }
 
       // 关系一跳扩展：top 结果的 supports/refines/related 邻居，若 active 且未入结果则低权重引入。
-      const topIds = [...scores.entries()].sort((a, b) => b[1].score - a[1].score).slice(0, limit).map(([id]) => id)
+      const sources = [...scores.entries()].sort((a, b) => b[1].score - a[1].score).slice(0, limit)
       const viaEdgeOf = new Map<string, { from: MemoryId; type: MemoryEdge['type'] }>()
-      if (topIds.length > 0) {
+      if (sources.length > 0) {
+        const scopes = JSON.stringify(query.scopes)
         const rooms = query.rooms?.length ? JSON.stringify(query.rooms) : null
-        const edges = sqlNeighbors.iterate(JSON.stringify(topIds), JSON.stringify(query.scopes), rooms, rooms) as
-          Iterable<{ from_id: string; to_id: string; type: EngramEdgeType }>
-        for (const edge of edges) {
-          if (scores.has(edge.to_id)) continue
-          const source = scores.get(edge.from_id)
-          if (source === undefined) continue
-          scores.set(edge.to_id, { score: source.score * 0.5, via: source.via })
-          viaEdgeOf.set(edge.to_id, { from: asMemoryId(edge.from_id), type: edge.type })
-          // 只让新增的邻居消耗扩展名额，直接命中和重复边不计。
+        // 来源按得分从高到低。直接命中和重复目标不消耗名额，首次命中保留最高分来源。
+        for (const [from, source] of sources) {
+          const edges = sqlNeighbors.iterate(from, scopes, rooms, rooms) as Iterable<{ to_id: string; type: EngramEdgeType }>
+          for (const edge of edges) {
+            if (scores.has(edge.to_id)) continue
+            scores.set(edge.to_id, { score: source.score * 0.5, via: source.via })
+            viaEdgeOf.set(edge.to_id, { from: asMemoryId(from), type: edge.type })
+            if (viaEdgeOf.size >= EXPANSION_LIMIT) break
+          }
           if (viaEdgeOf.size >= EXPANSION_LIMIT) break
         }
       }
