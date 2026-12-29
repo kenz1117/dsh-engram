@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { openEngramStore } from '../src/store/sqlite.ts'
 import type { EngramStore } from '../src/store/interface.ts'
+import { EngramError } from '../src/types.ts'
 import { createEngramTools } from '../src/tools/create.ts'
 
 /** 工具执行的可调用视图：只保留 execute，exec 参数收窄为真实 ToolRunContext。 */
@@ -840,6 +841,8 @@ describe('engram_update 默认跨库查找（写工具与 review_queue 的 scope
     expect(result.id).not.toBe(id)
     const after = await stores.user.get(result.id as never)
     expect(after?.content).toBe('修正后的内容')
+    // scope 语义：updateMemory 收到的是命中库的 scope，新修订的 scope 列随之写对。
+    expect(after?.scope).toBe('user')
   })
 
   it('update 不传 scope 能修正 shared 库条目', async () => {
@@ -850,6 +853,15 @@ describe('engram_update 默认跨库查找（写工具与 review_queue 的 scope
     expect(result.id).not.toBe(id)
     const after = await stores.shared.get(result.id as never)
     expect(after?.content).toBe('修正后的内容')
+  })
+
+  it('update 不传 scope 能命中 project 库条目（缺省列表含 project 的直接护栏）', async () => {
+    const { id } = await stores.project.write({ scope: 'project', kind: 'fact', content: 'project 库条目' })
+    const result = await updateTools.get('engram_update')!.execute({ id, content: '修正后的内容' }, fakeExec) as { id: string; superseded: string }
+    expect(result.superseded).toBe(id)
+    const after = await stores.project.get(result.id as never)
+    expect(after?.content).toBe('修正后的内容')
+    expect(after?.scope).toBe('project')
   })
 
   it('update 显式传 scope 只查指定库（不跨库）', async () => {
@@ -916,6 +928,14 @@ describe('engram_forget 默认跨库查找（写工具与 review_queue 的 scope
     expect(rec?.status).toBe('forgotten')
   })
 
+  it('forget 不传 scope 能闭馆 project 库条目（缺省列表含 project 的直接护栏）', async () => {
+    const { id } = await stores.project.write({ scope: 'project', kind: 'fact', content: 'project 库条目' })
+    const result = await forgetTools.get('engram_forget')!.execute({ id, reason: '被取代', affects: '无', stillUseful: '可考古' }, fakeExec) as { id: string }
+    expect(result.id).toBe(id)
+    const rec = await stores.project.get(id as never)
+    expect(rec?.status).toBe('forgotten')
+  })
+
   it('forget 显式传 scope 只查指定库（不跨库）', async () => {
     const { id } = await stores.user.write({ scope: 'user', kind: 'fact', content: 'user 库条目' })
     // 显式 project：user 库 id 闭不了馆（保留「显式 scope 不跨库」语义）。
@@ -933,6 +953,18 @@ describe('engram_forget 默认跨库查找（写工具与 review_queue 的 scope
 
   it('forget 空 id 报未找到（不崩溃）', async () => {
     await expect(forgetTools.get('engram_forget')!.execute({ id: '', reason: '被取代', affects: '无', stillUseful: '可考古' }, fakeExec)).rejects.toThrow('不存在')
+  })
+
+  it('forget 遇非 NOT_FOUND 异常原样上抛（不吞错续查）', async () => {
+    const { id } = await stores.user.write({ scope: 'user', kind: 'fact', content: 'user 库条目' })
+    // 注入 SQLITE_BUSY（非 NOT_FOUND 的 EngramError）：实现只应续查 NOT_FOUND，
+    // 其余异常原样上抛。吞错实现会把真实错误转译成误导性「不存在」——本断言抓住。
+    const busyStore = stores.user as unknown as {
+      forgetWithTombstone: (id: never, tombstone: unknown) => Promise<never>
+    }
+    busyStore.forgetWithTombstone = async () => { throw new EngramError('SQLITE_BUSY', 'database is locked') }
+    await expect(forgetTools.get('engram_forget')!.execute({ id, reason: '被取代', affects: '无', stillUseful: '可考古' }, fakeExec))
+      .rejects.toThrow('database is locked')
   })
 })
 describe('engram_report 默认跨库查找（写工具与 review_queue 的 scope 口径对齐）', () => {
@@ -975,6 +1007,11 @@ describe('engram_report 默认跨库查找（写工具与 review_queue 的 scope
     const after = await stores.user.get(id as never)
     expect(before).toBeDefined()
     expect(after!.confidence).toBeGreaterThan(before!.confidence)
+    // 同库锁：排期与回报落在同一命中库。scheduleReview 若错打别库，未命中返回
+    // undefined，此字段即缺失——变异「恒打 project 库」会被本断言抓住。
+    expect(result.nextReviewAt).toBeDefined()
+    expect(await stores.project.get(id as never)).toBeUndefined()
+    expect(await stores.shared.get(id as never)).toBeUndefined()
   })
 
   it('report 不传 scope 能回报 shared 库条目', async () => {
@@ -984,6 +1021,17 @@ describe('engram_report 默认跨库查找（写工具与 review_queue 的 scope
     expect(result.id).toBe(id)
     expect(result.outcome).toBe('success')
     const after = await stores.shared.get(id as never)
+    expect(before).toBeDefined()
+    expect(after!.confidence).toBeGreaterThan(before!.confidence)
+  })
+
+  it('report 不传 scope 能回报 project 库条目（缺省列表含 project 的直接护栏）', async () => {
+    const { id } = await stores.project.write({ scope: 'project', kind: 'fact', content: 'project 库条目' })
+    const before = await stores.project.get(id as never)
+    const result = await reportTools.get('engram_report')!.execute({ id, outcome: 'success' }, fakeExec) as { id: string; outcome: string; confidence: number }
+    expect(result.id).toBe(id)
+    expect(result.outcome).toBe('success')
+    const after = await stores.project.get(id as never)
     expect(before).toBeDefined()
     expect(after!.confidence).toBeGreaterThan(before!.confidence)
   })
