@@ -2195,9 +2195,22 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
   if (resolved.reflect === 'auto') {
     // auto 改为持久作业：120s 执行预算 + 180s 租约，启动时接管崩溃/重启留下的作业。
     await bootReflectJobs()
-    ctx.on('session/disposed', (session) => {
+    const enqueueReflect = async (sessionId: string, route: LlmRoute, eventSeq: number, cwd: string | undefined): Promise<void> => {
+      // 换库暂停期间等本轮恢复收尾（含失败重启），再用新 worker 检查项目库并入队。
+      if (reflectJobs === undefined) await restoreChain
       const active = reflectJobs
-      if (active === undefined) return
+      if (disposed || active === undefined) return
+      active.enqueue({ sessionId, scope: 'user', route, eventSeq })
+      if (cwd !== undefined && existsSync(join(resolved.dbDir, dbNameForCwd(cwd)))) {
+        active.enqueue({ sessionId, scope: 'project', cwd, route, eventSeq })
+      }
+      void active.pump().catch((error: unknown) => {
+        console.warn(message('core.warnReflectFailed', { scope: 'scheduler' }), error)
+      })
+    }
+    ctx.on('session/disposed', (session) => {
+      if (disposed) return
+      // 宿主可在观察器返回后分离会话，等待恢复前同步提取投递所需的字段。
       const events = session.snapshotEvents() as unknown as readonly SessionEventLike[]
       const route = resolved.routeOverride ?? routeFromEvents(events)
       if (route === undefined) return
@@ -2205,20 +2218,9 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
       const eventSeq = events.reduce((max, event) => (
         typeof event.seq === 'number' && Number.isInteger(event.seq) && event.seq > max ? event.seq : max
       ), 0)
-      const sessionId = String(session.id)
-      try {
-        active.enqueue({ sessionId, scope: 'user', route, eventSeq })
-        const cwd = sessionCwd(session)
-        if (cwd !== undefined && existsSync(join(resolved.dbDir, dbNameForCwd(cwd)))) {
-          active.enqueue({ sessionId, scope: 'project', cwd, route, eventSeq })
-        }
-      } catch (error) {
+      void enqueueReflect(String(session.id), route, eventSeq, sessionCwd(session)).catch((error: unknown) => {
         // disposed 观察器不能让宿主 fail-loud；入队失败留下警告，下一 dispose 补做。
         console.warn(message('core.warnReflectFailed', { scope: 'enqueue' }), error)
-        return
-      }
-      void active.pump().catch((error: unknown) => {
-        console.warn(message('core.warnReflectFailed', { scope: 'scheduler' }), error)
       })
     })
   }

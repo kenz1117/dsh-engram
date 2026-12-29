@@ -15,6 +15,7 @@ import { basename, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { openJobQueue } from '../src/jobs/queue.ts'
+import { resolveProjectIdentity } from '../src/project/identity.ts'
 import { openEngramStore } from '../src/store/sqlite.ts'
 import * as Engram from '../src/index.ts'
 
@@ -139,7 +140,7 @@ async function mountHost(options: {
   return { port, dbDir, ctx: context }
 }
 
-function makeFakeSession(id: string): unknown {
+function makeFakeSession(id: string) {
   return {
     id,
     header: {},
@@ -149,23 +150,30 @@ function makeFakeSession(id: string): unknown {
   }
 }
 
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void
+  const promise = new Promise<void>(settle => { resolve = settle })
+  return { promise, resolve }
+}
+
+async function seedObservations(dir: string): Promise<void> {
+  // 至少 3 条 observation 才会触发真实的 reflect LLM 调用。
+  const store = await openEngramStore(join(dir, 'user.db'))
+  for (let index = 1; index <= 3; index += 1) {
+    await store.write({ scope: 'user', kind: 'episode', content: `待巩固观察 ${String(index)}`, importance: 0.7 })
+  }
+  await store.close()
+}
+
 describe('宿主备份/恢复与 jobs.db 协同（C12）', () => {
   it('registry 普查排除 jobs.db；换库前停在途 reflect worker，恢复后重启且可继续入队', async () => {
-    let reflectStarted!: () => void
-    const started = new Promise<void>(resolve => { reflectStarted = resolve })
+    const started = deferred()
     let abortedDuringRestore = false
 
     const { port, dbDir, ctx: hostCtx } = await mountHost({
-      prepare: async (dir) => {
-        // 预置一条待执行 reflect 作业 + 至少 3 条 observation（触发真实 LLM 调用，以便阻塞在途）。
-        const store = await openEngramStore(join(dir, 'user.db'))
-        for (let index = 1; index <= 3; index += 1) {
-          await store.write({ scope: 'user', kind: 'episode', content: `待巩固观察 ${String(index)}`, importance: 0.7 })
-        }
-        await store.close()
-      },
+      prepare: seedObservations,
       onLlmStream: async ({ signal }) => {
-        reflectStarted()
+        started.resolve()
         await new Promise<void>((_, reject) => {
           const onAbort = (): void => {
             abortedDuringRestore = true
@@ -200,7 +208,7 @@ describe('宿主备份/恢复与 jobs.db 协同（C12）', () => {
 
     // 4. 触发一次 reflect 作业并等到它进入 LLM 调用（此时 worker 正在运行并打开过 user.db）。
     ;(hostCtx as unknown as { emit: (event: string, ...args: unknown[]) => void }).emit('session/disposed', makeFakeSession('sess-inflight'))
-    await started
+    await started.promise
 
     // 5. 执行恢复：beforeRestore 必须先中止在途 worker，随后 closeStores + restoreBackup 成功。
     const restore = await call(port, 'POST', '/api/engram/restore-backup', { archivePath: archiveName })
@@ -220,6 +228,71 @@ describe('宿主备份/恢复与 jobs.db 协同（C12）', () => {
     expect(jobs.status).toBe(200)
     const ids = (jobs.json as { items: { id: string }[] }).items.map(job => job.id)
     expect(ids).toContain('reflect:sess-after-restore:user:1')
+  })
+
+  it.each([
+    { outcome: '恢复成功后补投', status: 200, unload: false },
+    { outcome: '恢复失败后补投', status: 400, unload: false },
+    { outcome: '恢复途中卸载则不再投递', status: 200, unload: true },
+  ])('worker 暂停时发生 session/disposed，$outcome', async ({ status, unload }) => {
+    const started = deferred()
+    const stopping = deferred()
+    const resume = deferred()
+    let first = true
+    const { port, dbDir, ctx: hostCtx } = await mountHost({
+      prepare: seedObservations,
+      onLlmStream: async ({ signal }) => {
+        if (!first || signal === undefined) return
+        first = false
+        started.resolve()
+        if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+        // stop 已摘下旧 worker，等待在途作业返回后才能换库。
+        stopping.resolve()
+        await resume.promise
+        throw signal.reason
+      },
+    })
+    const projectPath = join(dbDir, resolveProjectIdentity(dbDir).dbName)
+    await (await openEngramStore(projectPath)).close()
+    const backup = await call(port, 'POST', '/api/engram/backup', {})
+    expect(backup.status).toBe(200)
+    const archivePath = (backup.json as { archivePath: string }).archivePath
+    if (status === 400) await writeFile(archivePath, 'not-a-valid-gzip')
+    else await rm(projectPath) // 成功路径中，收到事件时项目库尚不存在，恢复后才有。
+
+    hostCtx.emit('session/disposed', makeFakeSession('inflight') as never)
+    await started.promise
+    const restore = call(port, 'POST', '/api/engram/restore-backup', { archivePath: basename(archivePath) })
+    await stopping.promise
+    let disposing: Promise<void> | undefined
+    try {
+      const session = { ...makeFakeSession('during-restore'), header: { cwd: dbDir } }
+      hostCtx.emit('session/disposed', session as never)
+      // 观察器同步返回后，宿主可立即分离事件源。
+      session.snapshotEvents = () => []
+      session.header.cwd = ''
+      if (unload) disposing = hostCtx.fiber?.dispose()
+    } finally {
+      resume.resolve()
+    }
+    expect((await restore).status).toBe(status)
+    await disposing
+    if (unload) ctx = undefined
+
+    const queue = await openJobQueue(join(dbDir, 'jobs.db'))
+    try {
+      const user = queue.get('reflect:during-restore:user:1')
+      const project = queue.get('reflect:during-restore:project:1')
+      if (unload) {
+        expect(user).toBeUndefined()
+        expect(project).toBeUndefined()
+      } else {
+        expect(user?.payload).toMatchObject({ route: { provider: 'deepseek', model: 'deepseek-v4' }, eventSeq: 1 })
+        expect(project?.payload).toMatchObject({ cwd: dbDir, eventSeq: 1 })
+      }
+    } finally {
+      queue.close()
+    }
   })
 
   it('restore-backup 失败后，finally 仍会重启 reflect worker', async () => {
