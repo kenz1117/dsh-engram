@@ -83,6 +83,9 @@ export interface ReviewView {
 /** 列表页大小（陈展分页与 Recall 结果共用同一档）。 */
 export const PAGE_SIZE = 20
 
+/** 「加载更多」单请求条数上限（与服务端 list 的 limit 上限同值）：一次拉全量前 N 条。 */
+export const LOAD_MORE_CAP = 500
+
 /** 数据层枚举 → 词典键映射（显示层本地化，存储值不变）。 */
 export const STATUS_KEY: Record<MemoryRow['status'], EngramKey> = {
   active: 'statusActive',

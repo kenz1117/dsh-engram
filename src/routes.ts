@@ -1038,7 +1038,9 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             const kind = url.searchParams.get('kind')
             const q = url.searchParams.get('q')
             const redacted = url.searchParams.get('redacted')
-            const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') ?? 20) || 20))
+            const due = url.searchParams.get('due')
+            // 上限 500：面板「加载更多」单次拉 limit = 20 × 已加载页数，页数深时不被旧上限 100 截断。
+            const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit') ?? 20) || 20))
             const offset = Math.max(0, Number(url.searchParams.get('offset') ?? 0) || 0)
             const filter: ListFilter = {
               scope,
@@ -1046,6 +1048,8 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
               ...(kind !== null && kind !== '' && kind !== 'all' ? { kind: kind as EngramKind } : {}),
               ...(q !== null && q !== '' ? { q } : {}),
               ...(redacted === 'true' || redacted === 'false' ? { redacted: redacted === 'true' } : {}),
+              // 复习队列到期筛选：due=1 或 due=true 时由 SQL 直接筛（口径同 dueReviews）。
+              ...(due === '1' || due === 'true' ? { due: true } : {}),
               // 巡游路线排序：面板「按巡游路线」开关；缺省 created_at 倒序。
               ...(url.searchParams.get('sort') === 'tour' ? { sort: 'tour' as const } : {}),
               limit,

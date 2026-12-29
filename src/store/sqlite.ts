@@ -1778,14 +1778,21 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       if (filter.redacted !== undefined) {
         conds.push(filter.redacted ? "content LIKE '%[REDACTED:%'" : "content NOT LIKE '%[REDACTED:%'")
       }
+      // 复习队列到期筛选：谓词与 sqlDueReviews 逐字一致，SQL 直接筛——
+      // 面板「加载更多」一次拉全量到期条目，不再被客户端前 50 条截断。
+      if (filter.due === true) {
+        conds.push("status = 'active' AND next_review_at IS NOT NULL AND next_review_at <= ?")
+        params.push(Date.now())
+      }
       const where = conds.join(' AND ')
       const total = (db.prepare(`SELECT COUNT(*) AS n FROM nodes WHERE ${where}`).get(...params) as unknown as { n: number }).n
       // sort=tour：LEFT JOIN 巡游路线，按桩位顺序排（未上路线者 IS NULL 置后，按创建时间收尾）。
+      // 缺省排序 created_at 倒序；到期筛选时改按 next_review_at ASC（最逾期的在前，同 sqlDueReviews）。
       const rows = filter.sort === 'tour'
         ? db.prepare(`SELECT nodes.* FROM nodes LEFT JOIN tour_routes ON tour_routes.node_id = nodes.id
             WHERE ${where} ORDER BY tour_routes.position IS NULL, tour_routes.position ASC, created_at DESC LIMIT ? OFFSET ?`)
           .all(...params, filter.limit, filter.offset) as unknown as NodeRow[]
-        : db.prepare(`SELECT * FROM nodes WHERE ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+        : db.prepare(`SELECT * FROM nodes WHERE ${where} ORDER BY ${filter.due === true ? 'next_review_at ASC' : 'created_at DESC'} LIMIT ? OFFSET ?`)
           .all(...params, filter.limit, filter.offset) as unknown as NodeRow[]
       return { records: rows.map(rowToRecord), total }
     },
