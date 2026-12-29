@@ -161,6 +161,17 @@ describe('SM-2 间隔上限钳制（issue #102 溢出修复）', () => {
     expect(s.intervalDays).toBe(MAX_INTERVAL_DAYS)
     expect(isDue(s, NOW + 364 * DAY)).toBe(false)
   })
+
+  it('U13 遗留守卫锚点：interval=0 ∧ reps≥2 遗留行 + 满分 → interval 钉 1 天不塌 0', () => {
+    // 可达路径（审计 R1-F3）：review_reps≥2 但 review 列缺失的行经 scheduleReview 回退态
+    // { intervalDays: 0, reps: row.review_reps }（sqlite.ts:1626）进入乘法分支；
+    // round(0×ease)=0 若无 Math.max(1,…) 守卫会塌 0 → nextReviewAt=now 立即到期。
+    const legacy = state({ intervalDays: 0, reps: 2, easeFactor: 2.5 })
+    const next = nextSchedule(5, legacy, NOW)
+    expect(next.reps).toBe(3)
+    expect(next.intervalDays).toBe(1)
+    expect(next.nextReviewAt).toBe(NOW + DAY)
+  })
 })
 
 describe('排桩（地点法）', () => {

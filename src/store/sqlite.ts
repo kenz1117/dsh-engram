@@ -11,7 +11,7 @@ import { mkdir, rm } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { EngramError, EPISODE_PROXIMITY_MS_DEFAULT, EPISODE_TIMELINE_LIMIT_DEFAULT, asEntityId, asFactId, asMemoryId, asObservationId, normalizeEntityName } from '../types.ts'
 import { assignSlot } from '../palace/slots.ts'
-import { nextSchedule } from '../review/sm2.ts'
+import { INITIAL_EASE, nextSchedule } from '../review/sm2.ts'
 import { scorePlacard } from '../imagery/score.ts'
 import { message } from '../i18n/messages.ts'
 // 余弦相似度：store 检索与巩固聚类共享 src/vec.ts 的单一实现（维度不匹配告警一次）。
@@ -1623,7 +1623,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       const now = Date.now()
       // 未排期过的条目从 SM-2 初始态起步（ease 2.5 / 间隔 0 / reps 0）。
       const current = rowToRecord(row).review ?? {
-        nextReviewAt: null, easeFactor: 2.5, intervalDays: 0, reps: row.review_reps ?? 0,
+        nextReviewAt: null, easeFactor: INITIAL_EASE, intervalDays: 0, reps: row.review_reps ?? 0,
       }
       const next = nextSchedule(grade, current, now)
       sqlScheduleReview.run(next.nextReviewAt, next.easeFactor, next.intervalDays, next.reps, now, id)
