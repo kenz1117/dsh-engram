@@ -56,11 +56,14 @@ const fail = message => {
   process.exit(1)
 }
 
-const withTimeout = (promise, tag) =>
-  Promise.race([
-    promise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`${tag} 超时（${PHASE_TIMEOUT_MS}ms）`)), PHASE_TIMEOUT_MS)),
-  ])
+const withTimeout = (promise, tag) => {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${tag} 超时（${PHASE_TIMEOUT_MS}ms）`)), PHASE_TIMEOUT_MS)
+  })
+  // Promise.race 不会取消落败的定时器。阶段结束就清理，否则输出 OK 后进程还会等满 10 分钟。
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
 
 const seconds = ms => `${(ms / 1000).toFixed(1)}s`
 const megabytes = bytes => `${(bytes / 1048576).toFixed(1)}MB`
