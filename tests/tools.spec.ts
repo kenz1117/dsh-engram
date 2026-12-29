@@ -735,3 +735,69 @@ describe('engram_save 写入四态回报', () => {
     expect(rendered[0]?.text).toContain('并入强化 1 条')
   })
 })
+
+describe('engram_review 默认跨库查找（修复与 review_queue 的 scope 口径不一致）', () => {
+  // review_queue 默认聚合全部三库（scopesOf），而 review 过去默认只查 project 库——
+  // 队列返回的 user/shared 库 id 会被报「未找到条目」。这里用三个独立 store 复现真实分库环境。
+  let dir: string
+  let stores: { user: EngramStore; project: EngramStore; shared: EngramStore }
+  let reviewTools: Map<string, ExecutableTool>
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'engram-review-scope-'))
+    stores = {
+      user: await openEngramStore(join(dir, 'user.db')),
+      project: await openEngramStore(join(dir, 'project.db')),
+      shared: await openEngramStore(join(dir, 'shared.db')),
+    }
+    reviewTools = new Map<string, ExecutableTool>(
+      createEngramTools({
+        language: 'zh',
+        openStore: async (scope) => stores[scope],
+        resolveProjectStore: async () => stores.project,
+        embedder: Promise.resolve(undefined),
+        call: undefined,
+        routeOverride: undefined,
+        queryRewrite: false,
+        exportDir: join(dir, 'exports'),
+      }).map(tool => [tool.name, tool]),
+    )
+  })
+  afterEach(async () => {
+    await Promise.all([stores.user.close(), stores.project.close(), stores.shared.close()])
+  })
+
+  it('review 不传 scope 能查到 user 库条目（id 全局唯一）', async () => {
+    const { id } = await stores.user.write({ scope: 'user', kind: 'fact', content: 'user 库条目' })
+    const result = await reviewTools.get('engram_review')!.execute({ id }, fakeExec) as { text: string }
+    expect(result.text).not.toContain('未找到条目')
+    expect(result.text).toContain('user 库条目')
+  })
+
+  it('review 不传 scope 能查到 shared 库条目', async () => {
+    const { id } = await stores.shared.write({ scope: 'shared', kind: 'fact', content: 'shared 库条目' })
+    const result = await reviewTools.get('engram_review')!.execute({ id }, fakeExec) as { text: string }
+    expect(result.text).not.toContain('未找到条目')
+    expect(result.text).toContain('shared 库条目')
+  })
+
+  it('review 显式传 scope 只查指定库（不跨库）', async () => {
+    const { id } = await stores.user.write({ scope: 'user', kind: 'fact', content: 'user 库条目' })
+    // 显式 project：user 库 id 查不到（保留「显式 scope 不跨库」语义）。
+    const miss = await reviewTools.get('engram_review')!.execute({ id, scope: 'project' }, fakeExec) as { text: string }
+    expect(miss.text).toContain('未找到条目')
+    // 显式 user：查到。
+    const hit = await reviewTools.get('engram_review')!.execute({ id, scope: 'user' }, fakeExec) as { text: string }
+    expect(hit.text).not.toContain('未找到条目')
+  })
+
+  it('review 不存在的 id 报未找到', async () => {
+    const result = await reviewTools.get('engram_review')!.execute({ id: 'mem-does-not-exist' }, fakeExec) as { text: string }
+    expect(result.text).toContain('未找到条目')
+  })
+
+  it('review 空 id 报未找到（不崩溃）', async () => {
+    const result = await reviewTools.get('engram_review')!.execute({ id: '' }, fakeExec) as { text: string }
+    expect(result.text).toContain('未找到条目')
+  })
+})

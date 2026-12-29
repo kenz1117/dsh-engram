@@ -403,6 +403,7 @@ engram_report: grade must be an integer from 0 to 5	engram_report: grade дол�
 engram_report: outcome (success/failure) or grade (0-5) is required	engram_report: нужен outcome (success/failure) или grade (0-5)
 engram_report: entry {id} does not exist (scope={scope})	engram_report: записи {id} не существует (scope={scope})
 Audit one memory: inspect its content, source (session/turn/event), supersede chain, contradictions and relations, and the recent operation log.	Провести аудит одного воспоминания: посмотреть содержимое, источник (сессия/ход/событие), цепочку замен, противоречия и связи, а также журнал последних операций.
+scope of the entry; when omitted, user, project and shared are searched in order and the first match is returned	область записи; при пропуске user, project и shared перебираются по очереди и возвращается первое совпадение
 Entry {id} not found (use engram_search to confirm id and scope)	Запись {id} не найдена (проверьте id и scope через engram_search)
 saved explicitly (no source session)	сохранено явно (без сессии-источника)
 session {sessionId}	сессия {sessionId}
