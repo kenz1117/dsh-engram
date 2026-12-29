@@ -270,7 +270,6 @@ entities mentioned in this entry	сущности, упомянутые в эт�
 scope, defaults to project	область, по умолчанию project
 scope, defaults to all	область, по умолчанию all
 scope, defaults to user	область, по умолчанию user
-scope of the entry, defaults to project	область записи, по умолчанию project
 placard (optional, single mode only): a 4-30 character marker. Palace discipline: unique · distinctive · with a date anchor (such as “2026-09 vector search choice”); it must not be confusable with an existing placard	табличка (необязательно, только одиночный режим): маркер из 4-30 символов. Дисциплина дворца: уникальность · различимость · якорь даты (например, «2026-09 выбор векторного поиска»); она не должна быть неотличима от уже существующей таблички
 engram_save: items and content/kind cannot be used together	engram_save: параметры items и content/kind нельзя передавать одновременно
 engram_save: items must be a non-empty array	engram_save: items должен быть непустым массивом
@@ -356,12 +355,12 @@ the episode timeline is empty	шкала эпизодов пуста
 Correct one memory: write a new entry and mark the old one as superseded (the chain is kept and auditable). The id comes from an engram_search result.	Исправить одно воспоминание: записать новую запись и пометить старую как заменённую (цепочка сохраняется и доступна для аудита). id берётся из результата engram_search.
 id of the old entry to correct	id исправляемой старой записи
 the corrected text	исправленный текст
-scope of the old entry, defaults to project	область старой записи, по умолчанию project
+scope of the entry; when omitted, user, project and shared are searched in order and the first match is processed	область записи; при пропуске user, project и shared перебираются по очереди и обрабатывается первое совпадение
 kind, inherited from the old entry by default	вид, по умолчанию наследуется от старой записи
 placard (optional): a 4-30 character marker replacing the old entry’s placard. Palace discipline: unique · distinctive · with a date anchor	табличка (необязательно): маркер из 4-30 символов, заменяющий табличку старой записи. Дисциплина дворца: уникальность · различимость · якорь даты
 Wrote corrected memory {id}; the old entry {superseded} is archived and a supersede chain is in place.	Исправленное воспоминание {id} записано; старая запись {superseded} отправлена в архив и выстроена цепочка замены.
 engram_update: content is empty after sanitising (the original held only protocol tags or secrets)	engram_update: после очистки содержимое пусто (в исходном были только протокольные теги или секреты)
-engram_update: entry {id} does not exist in the {scope} store (use engram_search to confirm id and scope)	engram_update: записи {id} нет в базе {scope} (проверьте id и scope через engram_search)
+engram_update: entry {id} does not exist in any searched store (scope={scope}; use engram_search to confirm id and scope)	engram_update: записи {id} не существует ни в одном из проверенных хранилищ (scope={scope}; проверьте id и scope через engram_search)
 Closing ceremony (soft delete, recoverable): before forgetting, you must leave the answers to the three questions “why close / whom it affects / is it still useful” as an epitaph, so it can be excavated later. The id and scope come from an engram_search result.	Церемония закрытия (мягкое удаление, восстановимо): перед забыванием обязательно оставьте ответы на три вопроса «почему закрываем / кого затрагивает / ещё полезно ли» как эпитафию — для будущих раскопок. id и scope берутся из результата engram_search.
 entry id	id записи
 reason for closing: superseded / expired / no longer true / privacy, and so on	причина закрытия: заменено / устарело / не соответствует действительности / приватность и т. п.

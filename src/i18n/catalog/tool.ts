@@ -109,7 +109,6 @@ export const zh = {
   'tool.scopeDescriptionProject': '作用域，默认 project',
   'tool.scopeDescriptionAll': '作用域，默认 all',
   'tool.scopeDescriptionUser': '作用域，默认 user',
-  'tool.entryScopeDescription': '条目作用域，默认 project',
   'tool.savePlacardDescription': '门牌（可选，仅单条模式）：4-30 字铭牌。宫殿纪律：唯一 · 差异化 · 带日期锚点（如「2026-09 向量检索选型」），禁止与既有门牌近似到无法区分',
   'tool.saveItemsConflict': 'engram_save: items 与 content/kind 参数不能同时使用',
   'tool.saveItemsMustBeNonEmpty': 'engram_save: items 必须是非空数组',
@@ -207,15 +206,16 @@ export const zh = {
   'tool.updateDescription': '修正一条记忆：写入新条目并把旧条目标记为被取代（链条保留，可审计）。id 来自 engram_search 结果。',
   'tool.updateIdDescription': '要修正的旧条目 id',
   'tool.updateContentDescription': '修正后的正文',
-  'tool.updateScopeDescription': '旧条目作用域，默认 project',
+  'tool.updateScopeDescription': '条目作用域；缺省时按 user→project→shared 顺序逐库查找，命中即处理',
   'tool.updateKindDescription': '种类，默认继承旧条目',
   'tool.updatePlacardDescription': '门牌（可选）：4-30 字铭牌，替换旧条目门牌。宫殿纪律：唯一 · 差异化 · 带日期锚点',
   'tool.updateRendered': '已写入修正记忆 {id}；旧条目 {superseded} 已归档并建立取代链。',
   'tool.updateContentEmptyAfterSanitize': 'engram_update: 清洗后内容为空（原文只含协议标签或密钥）',
-  'tool.updateNotFound': 'engram_update: 条目 {id} 不存在于 {scope} 库（用 engram_search 确认 id 与 scope）',
+  'tool.updateNotFound': 'engram_update: 条目 {id} 在任一已查库中不存在（scope={scope}；用 engram_search 确认 id 与 scope）',
 
   // ---- Схема и результат engram_forget ----
   'tool.forgetDescription': '闭馆仪式（软删，可恢复）：遗忘前必须留下「为什么关 / 影响谁 / 还有用吗」三问答案作为墓志铭，便于日后考古。id 与 scope 来自 engram_search 结果。',
+  'tool.forgetScopeDescription': '条目作用域；缺省时按 user→project→shared 顺序逐库查找，命中即处理',
   'tool.idDescription': '条目 id',
   'tool.forgetReasonDescription': '闭馆原因：被取代 / 过期 / 与现实不符 / 隐私 等',
   'tool.forgetAffectsDescription': '影响哪些条目/人/项目，空串表示不适用',
@@ -255,6 +255,7 @@ export const zh = {
 
   // ---- Схема и результат engram_report ----
   'tool.reportDescription': '回报一条记忆（尤其 skill 类）使用后的实际效果：success（有效，提权）或 failure（无效，降权）。id 与 scope 来自 engram_search 结果。也可作为复习自评入口：传 grade（0 完全遗忘 … 5 完美回忆）显式报告回忆质量。效果影响后续召回排序与复习排期，长期无效的记忆会被衰减归档。',
+  'tool.reportScopeDescription': '条目作用域；缺省时按 user→project→shared 顺序逐库查找，命中即处理',
   'tool.reportOutcomeDescription': '使用效果（与 grade 二选一；同传时 grade 优先）',
   'tool.reportGradeDescription': '回忆质量自评 0-5（复习答题用；0/1 完全遗忘，3 勉强，5 完美）',
   'tool.reportSuccess': '已记录：记忆 {id} 使用有效（confidence={confidence}）。该记忆后续召回排序将提升。',
@@ -498,7 +499,6 @@ export const en = {
   'tool.scopeDescriptionProject': 'scope, defaults to project',
   'tool.scopeDescriptionAll': 'scope, defaults to all',
   'tool.scopeDescriptionUser': 'scope, defaults to user',
-  'tool.entryScopeDescription': 'scope of the entry, defaults to project',
   'tool.savePlacardDescription': 'placard (optional, single mode only): a 4-30 character marker. Palace discipline: unique · distinctive · with a date anchor (such as “2026-09 vector search choice”); it must not be confusable with an existing placard',
   'tool.saveItemsConflict': 'engram_save: items and content/kind cannot be used together',
   'tool.saveItemsMustBeNonEmpty': 'engram_save: items must be a non-empty array',
@@ -596,15 +596,16 @@ export const en = {
   'tool.updateDescription': 'Correct one memory: write a new entry and mark the old one as superseded (the chain is kept and auditable). The id comes from an engram_search result.',
   'tool.updateIdDescription': 'id of the old entry to correct',
   'tool.updateContentDescription': 'the corrected text',
-  'tool.updateScopeDescription': 'scope of the old entry, defaults to project',
+  'tool.updateScopeDescription': 'scope of the entry; when omitted, user, project and shared are searched in order and the first match is processed',
   'tool.updateKindDescription': 'kind, inherited from the old entry by default',
   'tool.updatePlacardDescription': 'placard (optional): a 4-30 character marker replacing the old entry’s placard. Palace discipline: unique · distinctive · with a date anchor',
   'tool.updateRendered': 'Wrote corrected memory {id}; the old entry {superseded} is archived and a supersede chain is in place.',
   'tool.updateContentEmptyAfterSanitize': 'engram_update: content is empty after sanitising (the original held only protocol tags or secrets)',
-  'tool.updateNotFound': 'engram_update: entry {id} does not exist in the {scope} store (use engram_search to confirm id and scope)',
+  'tool.updateNotFound': 'engram_update: entry {id} does not exist in any searched store (scope={scope}; use engram_search to confirm id and scope)',
 
   // ---- engram_forget schema and result ----
   'tool.forgetDescription': 'Closing ceremony (soft delete, recoverable): before forgetting, you must leave the answers to the three questions “why close / whom it affects / is it still useful” as an epitaph, so it can be excavated later. The id and scope come from an engram_search result.',
+  'tool.forgetScopeDescription': 'scope of the entry; when omitted, user, project and shared are searched in order and the first match is processed',
   'tool.idDescription': 'entry id',
   'tool.forgetReasonDescription': 'reason for closing: superseded / expired / no longer true / privacy, and so on',
   'tool.forgetAffectsDescription': 'which entries/people/projects it affects; an empty string means not applicable',
@@ -644,6 +645,7 @@ export const en = {
 
   // ---- engram_report schema and result ----
   'tool.reportDescription': 'Report the actual effect of using a memory (especially a skill one): success (it worked, promote) or failure (it did not, demote). The id and scope come from an engram_search result. It also serves as a review self-assessment entry point: pass grade (0 complete failure to recall … 5 perfect recall) to report recall quality explicitly. The effect influences later recall ranking and the review schedule; persistently ineffective memories are decayed into the archive.',
+  'tool.reportScopeDescription': 'scope of the entry; when omitted, user, project and shared are searched in order and the first match is processed',
   'tool.reportOutcomeDescription': 'the observed effect (mutually exclusive with grade; grade wins if both are given)',
   'tool.reportGradeDescription': 'self-assessed recall quality 0-5 (for review answers; 0/1 total failure to recall, 3 barely, 5 perfect)',
   'tool.reportSuccess': 'Recorded: memory {id} proved effective (confidence={confidence}). It will rank higher in later recalls.',

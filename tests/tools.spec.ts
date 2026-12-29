@@ -801,3 +801,208 @@ describe('engram_review 默认跨库查找（修复与 review_queue 的 scope �
     expect(result.text).toContain('未找到条目')
   })
 })
+describe('engram_update 默认跨库查找（写工具与 review_queue 的 scope 口径对齐）', () => {
+  // review_queue 默认聚合全部三库（scopesOf），而 update 过去默认只查 project 库——
+  // 队列返回的 user/shared 库 id 会被报「不存在」。三个独立 store 复现真实分库环境。
+  let dir: string
+  let stores: { user: EngramStore; project: EngramStore; shared: EngramStore }
+  let updateTools: Map<string, ExecutableTool>
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'engram-update-scope-'))
+    stores = {
+      user: await openEngramStore(join(dir, 'user.db')),
+      project: await openEngramStore(join(dir, 'project.db')),
+      shared: await openEngramStore(join(dir, 'shared.db')),
+    }
+    updateTools = new Map<string, ExecutableTool>(
+      createEngramTools({
+        language: 'zh',
+        openStore: async (scope) => stores[scope],
+        resolveProjectStore: async () => stores.project,
+        embedder: Promise.resolve(undefined),
+        call: undefined,
+        routeOverride: undefined,
+        queryRewrite: false,
+        exportDir: join(dir, 'exports'),
+      }).map(tool => [tool.name, tool]),
+    )
+  })
+  afterEach(async () => {
+    await Promise.all([stores.user.close(), stores.project.close(), stores.shared.close()])
+  })
+
+  it('update 不传 scope 能修正 user 库条目（id 全局唯一）', async () => {
+    const { id } = await stores.user.write({ scope: 'user', kind: 'fact', content: 'user 库条目' })
+    const result = await updateTools.get('engram_update')!.execute({ id, content: '修正后的内容' }, fakeExec) as { id: string; superseded: string }
+    expect(result.superseded).toBe(id)
+    // update 写入新修订（新 id），旧 id 归档为 superseded——新内容在新修订上。
+    expect(result.id).not.toBe(id)
+    const after = await stores.user.get(result.id as never)
+    expect(after?.content).toBe('修正后的内容')
+  })
+
+  it('update 不传 scope 能修正 shared 库条目', async () => {
+    const { id } = await stores.shared.write({ scope: 'shared', kind: 'fact', content: 'shared 库条目' })
+    const result = await updateTools.get('engram_update')!.execute({ id, content: '修正后的内容' }, fakeExec) as { id: string; superseded: string }
+    expect(result.superseded).toBe(id)
+    // update 写入新修订（新 id），旧 id 归档为 superseded——新内容在新修订上。
+    expect(result.id).not.toBe(id)
+    const after = await stores.shared.get(result.id as never)
+    expect(after?.content).toBe('修正后的内容')
+  })
+
+  it('update 显式传 scope 只查指定库（不跨库）', async () => {
+    const { id } = await stores.user.write({ scope: 'user', kind: 'fact', content: 'user 库条目' })
+    // 显式 project：user 库 id 改不到（保留「显式 scope 不跨库」语义）。
+    await expect(updateTools.get('engram_update')!.execute({ id, content: 'x', scope: 'project' }, fakeExec)).rejects.toThrow('不存在')
+    // 显式 user：改得到。
+    const hit = await updateTools.get('engram_update')!.execute({ id, content: '修正后的内容', scope: 'user' }, fakeExec) as { superseded: string }
+    expect(hit.superseded).toBe(id)
+  })
+
+  it('update 不存在的 id 报未找到', async () => {
+    await expect(updateTools.get('engram_update')!.execute({ id: 'mem-does-not-exist', content: 'x' }, fakeExec)).rejects.toThrow('不存在')
+  })
+
+  it('update 空 id 报未找到（不崩溃）', async () => {
+    await expect(updateTools.get('engram_update')!.execute({ id: '', content: 'x' }, fakeExec)).rejects.toThrow('不存在')
+  })
+})
+describe('engram_forget 默认跨库查找（写工具与 review_queue 的 scope 口径对齐）', () => {
+  // review_queue 默认聚合全部三库（scopesOf），而该写工具过去默认只查 project 库——
+  // 队列返回的 user/shared 库 id 会被报「不存在」。三个独立 store 复现真实分库环境。
+  let dir: string
+  let stores: { user: EngramStore; project: EngramStore; shared: EngramStore }
+  let forgetTools: Map<string, ExecutableTool>
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'engram-forget-scope-'))
+    stores = {
+      user: await openEngramStore(join(dir, 'user.db')),
+      project: await openEngramStore(join(dir, 'project.db')),
+      shared: await openEngramStore(join(dir, 'shared.db')),
+    }
+    forgetTools = new Map<string, ExecutableTool>(
+      createEngramTools({
+        language: 'zh',
+        openStore: async (scope) => stores[scope],
+        resolveProjectStore: async () => stores.project,
+        embedder: Promise.resolve(undefined),
+        call: undefined,
+        routeOverride: undefined,
+        queryRewrite: false,
+        exportDir: join(dir, 'exports'),
+      }).map(tool => [tool.name, tool]),
+    )
+  })
+  afterEach(async () => {
+    await Promise.all([stores.user.close(), stores.project.close(), stores.shared.close()])
+  })
+
+  it('forget 不传 scope 能闭馆 user 库条目（id 全局唯一）', async () => {
+    const { id } = await stores.user.write({ scope: 'user', kind: 'fact', content: 'user 库条目' })
+    const result = await forgetTools.get('engram_forget')!.execute({ id, reason: '被取代', affects: '无', stillUseful: '可考古' }, fakeExec) as { id: string }
+    expect(result.id).toBe(id)
+    const rec = await stores.user.get(id as never)
+    expect(rec?.status).toBe('forgotten')
+  })
+
+  it('forget 不传 scope 能闭馆 shared 库条目', async () => {
+    const { id } = await stores.shared.write({ scope: 'shared', kind: 'fact', content: 'shared 库条目' })
+    const result = await forgetTools.get('engram_forget')!.execute({ id, reason: '被取代', affects: '无', stillUseful: '可考古' }, fakeExec) as { id: string }
+    expect(result.id).toBe(id)
+    const rec = await stores.shared.get(id as never)
+    expect(rec?.status).toBe('forgotten')
+  })
+
+  it('forget 显式传 scope 只查指定库（不跨库）', async () => {
+    const { id } = await stores.user.write({ scope: 'user', kind: 'fact', content: 'user 库条目' })
+    // 显式 project：user 库 id 闭不了馆（保留「显式 scope 不跨库」语义）。
+    await expect(forgetTools.get('engram_forget')!.execute({ id, reason: '被取代', affects: '无', stillUseful: '可考古', scope: 'project' }, fakeExec)).rejects.toThrow('不存在')
+    // 显式 user：闭得了馆。
+    const hit = await forgetTools.get('engram_forget')!.execute({ id, reason: '被取代', affects: '无', stillUseful: '可考古', scope: 'user' }, fakeExec) as { id: string }
+    expect(hit.id).toBe(id)
+    const rec = await stores.user.get(id as never)
+    expect(rec?.status).toBe('forgotten')
+  })
+
+  it('forget 不存在的 id 报未找到', async () => {
+    await expect(forgetTools.get('engram_forget')!.execute({ id: 'mem-does-not-exist', reason: '被取代', affects: '无', stillUseful: '可考古' }, fakeExec)).rejects.toThrow('不存在')
+  })
+
+  it('forget 空 id 报未找到（不崩溃）', async () => {
+    await expect(forgetTools.get('engram_forget')!.execute({ id: '', reason: '被取代', affects: '无', stillUseful: '可考古' }, fakeExec)).rejects.toThrow('不存在')
+  })
+})
+describe('engram_report 默认跨库查找（写工具与 review_queue 的 scope 口径对齐）', () => {
+  // review_queue 默认聚合全部三库（scopesOf），而该写工具过去默认只查 project 库——
+  // 队列返回的 user/shared 库 id 会被报「不存在」。三个独立 store 复现真实分库环境。
+  let dir: string
+  let stores: { user: EngramStore; project: EngramStore; shared: EngramStore }
+  let reportTools: Map<string, ExecutableTool>
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'engram-report-scope-'))
+    stores = {
+      user: await openEngramStore(join(dir, 'user.db')),
+      project: await openEngramStore(join(dir, 'project.db')),
+      shared: await openEngramStore(join(dir, 'shared.db')),
+    }
+    reportTools = new Map<string, ExecutableTool>(
+      createEngramTools({
+        language: 'zh',
+        openStore: async (scope) => stores[scope],
+        resolveProjectStore: async () => stores.project,
+        embedder: Promise.resolve(undefined),
+        call: undefined,
+        routeOverride: undefined,
+        queryRewrite: false,
+        exportDir: join(dir, 'exports'),
+      }).map(tool => [tool.name, tool]),
+    )
+  })
+  afterEach(async () => {
+    await Promise.all([stores.user.close(), stores.project.close(), stores.shared.close()])
+  })
+
+  it('report 不传 scope 能回报 user 库条目（id 全局唯一）', async () => {
+    const { id } = await stores.user.write({ scope: 'user', kind: 'fact', content: 'user 库条目' })
+    const before = await stores.user.get(id as never)
+    const result = await reportTools.get('engram_report')!.execute({ id, outcome: 'success' }, fakeExec) as { id: string; outcome: string; confidence: number }
+    expect(result.id).toBe(id)
+    expect(result.outcome).toBe('success')
+    const after = await stores.user.get(id as never)
+    expect(before).toBeDefined()
+    expect(after!.confidence).toBeGreaterThan(before!.confidence)
+  })
+
+  it('report 不传 scope 能回报 shared 库条目', async () => {
+    const { id } = await stores.shared.write({ scope: 'shared', kind: 'fact', content: 'shared 库条目' })
+    const before = await stores.shared.get(id as never)
+    const result = await reportTools.get('engram_report')!.execute({ id, outcome: 'success' }, fakeExec) as { id: string; outcome: string; confidence: number }
+    expect(result.id).toBe(id)
+    expect(result.outcome).toBe('success')
+    const after = await stores.shared.get(id as never)
+    expect(before).toBeDefined()
+    expect(after!.confidence).toBeGreaterThan(before!.confidence)
+  })
+
+  it('report 显式传 scope 只查指定库（不跨库）', async () => {
+    const { id } = await stores.user.write({ scope: 'user', kind: 'fact', content: 'user 库条目' })
+    // 显式 project：user 库 id 报不存在（保留「显式 scope 不跨库」语义）。
+    await expect(reportTools.get('engram_report')!.execute({ id, outcome: 'success', scope: 'project' }, fakeExec)).rejects.toThrow('不存在')
+    // 显式 user：报得了。
+    const hit = await reportTools.get('engram_report')!.execute({ id, outcome: 'success', scope: 'user' }, fakeExec) as { id: string; outcome: string }
+    expect(hit.id).toBe(id)
+    expect(hit.outcome).toBe('success')
+  })
+
+  it('report 不存在的 id 报未找到', async () => {
+    await expect(reportTools.get('engram_report')!.execute({ id: 'mem-does-not-exist', outcome: 'success' }, fakeExec)).rejects.toThrow('不存在')
+  })
+
+  it('report 空 id 报未找到（不崩溃）', async () => {
+    await expect(reportTools.get('engram_report')!.execute({ id: '', outcome: 'success' }, fakeExec)).rejects.toThrow('不存在')
+  })
+})

@@ -1192,17 +1192,21 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
     },
     async execute(args) {
       const input = args as { id: string; content: string; scope?: unknown; kind?: EngramKind; placard?: unknown }
-      const scope = scopeOf(input.scope, 'project')
-      const store = await deps.openStore(scope)
-      const record = await updateMemory({ store, embedder: deps.embedder }, {
-        id: input.id as never,
-        scope,
-        content: input.content,
-        ...(input.kind === undefined ? {} : { kind: input.kind }),
-        ...(typeof input.placard === 'string' ? { placard: input.placard } : {}),
-      })
-      if (record === undefined) throw new Error(message('tool.updateNotFound', { id: input.id, scope }))
-      return { id: record.id, superseded: input.id }
+      // 与 engram_review_queue 的默认聚合口径对齐：未传 scope 时按 user→project→shared 逐库查找
+      // （id 全局唯一），命中即处理；显式传 scope 时只查指定库。
+      const scopes = scopesOf(input.scope)
+      for (const scope of scopes) {
+        const store = await deps.openStore(scope)
+        const record = await updateMemory({ store, embedder: deps.embedder }, {
+          id: input.id as never,
+          scope,
+          content: input.content,
+          ...(input.kind === undefined ? {} : { kind: input.kind }),
+          ...(typeof input.placard === 'string' ? { placard: input.placard } : {}),
+        })
+        if (record !== undefined) return { id: record.id, superseded: input.id }
+      }
+      throw new Error(message('tool.updateNotFound', { id: input.id, scope: scopes.join('/') }))
     },
   })
 
@@ -1211,7 +1215,7 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
     description: message('tool.forgetDescription'),
     parameters: {
       id: { type: 'string', required: true, description: message('tool.idDescription') },
-      scope: { type: 'string', enum: ['user', 'project', 'shared'], description: message('tool.entryScopeDescription') },
+      scope: { type: 'string', enum: ['user', 'project', 'shared'], description: message('tool.forgetScopeDescription') },
       reason: { type: 'string', required: true, description: message('tool.forgetReasonDescription') },
       affects: { type: 'string', required: true, description: message('tool.forgetAffectsDescription') },
       stillUseful: { type: 'string', required: true, description: message('tool.forgetStillUsefulDescription') },
@@ -1222,16 +1226,31 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
     },
     async execute(args) {
       const input = args as { id: string; scope?: unknown; reason: unknown; affects: unknown; stillUseful: unknown }
-      const scope = scopeOf(input.scope, 'project')
       const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
       const affects = typeof input.affects === 'string' ? input.affects.trim() : ''
       const stillUseful = typeof input.stillUseful === 'string' ? input.stillUseful.trim() : ''
       if (reason === '' || affects === '' || stillUseful === '') {
         throw new Error(message('tool.forgetTombstoneRequired'))
       }
-      const store = await deps.openStore(scope)
-      const record = await store.forgetWithTombstone(input.id as never, { reason, affects, stillUseful })
-      return { id: record.id }
+      // 与 engram_review_queue 的默认聚合口径对齐：未传 scope 时按 user→project→shared 逐库查找
+      // （id 全局唯一），命中即立墓碑；显式传 scope 时只查指定库。
+      const scopes = scopesOf(input.scope)
+      let lastError: unknown
+      for (const scope of scopes) {
+        const store = await deps.openStore(scope)
+        try {
+          const record = await store.forgetWithTombstone(input.id as never, { reason, affects, stillUseful })
+          return { id: record.id }
+        } catch (error) {
+          // 该库无此条目（NOT_FOUND）才继续查下一库；其余异常原样上抛。
+          if (error instanceof EngramError && error.code === 'NOT_FOUND') {
+            lastError = error
+            continue
+          }
+          throw error
+        }
+      }
+      throw lastError
     },
   })
 
@@ -1384,7 +1403,7 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
       id: { type: 'string', required: true, description: message('tool.idDescription') },
       outcome: { type: 'string', enum: ['success', 'failure'], description: message('tool.reportOutcomeDescription') },
       grade: { type: 'integer', description: message('tool.reportGradeDescription') },
-      scope: { type: 'string', enum: ['user', 'project', 'shared'], description: message('tool.entryScopeDescription') },
+      scope: { type: 'string', enum: ['user', 'project', 'shared'], description: message('tool.reportScopeDescription') },
     },
     output: {
       schema: { type: 'object', additionalProperties: false, properties: {
@@ -1417,19 +1436,25 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
         ? input.outcome
         : (input.grade as number) >= 3 ? 'success' : 'failure'
       const grade = (hasGrade ? input.grade : outcome === 'success' ? 5 : 1) as 0 | 1 | 2 | 3 | 4 | 5
-      const scope = scopeOf(input.scope, 'project')
-      const store = await deps.openStore(scope)
-      const record = await store.reportOutcome(input.id as never, outcome)
-      if (record === undefined) throw new Error(message('tool.reportNotFound', { id: input.id, scope }))
-      const scheduled = await store.scheduleReview(input.id as never, grade)
-      return {
-        id: record.id,
-        outcome,
-        confidence: record.confidence,
-        ...(scheduled?.review?.nextReviewAt === null || scheduled?.review?.nextReviewAt === undefined
-          ? {}
-          : { nextReviewAt: scheduled.review.nextReviewAt }),
+      // 与 engram_review_queue 的默认聚合口径对齐：未传 scope 时按 user→project→shared 逐库查找
+      // （id 全局唯一）；显式传 scope 时只查指定库。reportOutcome 与 scheduleReview 两步必须
+      // 锁在同一个命中的 store 上——都写在循环体内，杜绝跨库错配。
+      const scopes = scopesOf(input.scope)
+      for (const scope of scopes) {
+        const store = await deps.openStore(scope)
+        const record = await store.reportOutcome(input.id as never, outcome)
+        if (record === undefined) continue
+        const scheduled = await store.scheduleReview(input.id as never, grade)
+        return {
+          id: record.id,
+          outcome,
+          confidence: record.confidence,
+          ...(scheduled?.review?.nextReviewAt === null || scheduled?.review?.nextReviewAt === undefined
+            ? {}
+            : { nextReviewAt: scheduled.review.nextReviewAt }),
+        }
       }
+      throw new Error(message('tool.reportNotFound', { id: input.id, scope: scopes.join('/') }))
     },
   })
 
