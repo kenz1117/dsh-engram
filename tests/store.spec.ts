@@ -161,6 +161,22 @@ describe('EngramStore (sqlite)', () => {
     expect(after.id).toBeTruthy()
   })
 
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])('换模遇到 %s 时整批回滚，仍可按新维度重试', async invalid => {
+    const original = new Float32Array([1, 0])
+    const node = await store.write({ scope: 'user', kind: 'fact', content: '转换前的记忆', embedding: original })
+    const observation = await store.createObservation({ scope: 'user', belief: '转换前的信念', sourceIds: [node.id], embedding: original })
+    const next = new Float32Array([0, 1, 0])
+    const first = { table: 'nodes', vector: 'embedding', id: node.id, embedding: next }
+    const second = { table: 'observations', vector: 'embedding', id: observation.id, embedding: next }
+
+    await expect(store.rewriteVectors([first, { ...second, embedding: new Float32Array([0, 1, invalid]) }]))
+      .rejects.toMatchObject({ code: 'EMBEDDER_INVALID_VECTOR' })
+    expect((await store.vectorsFor([node.id])).get(node.id)).toEqual(original)
+
+    await expect(store.rewriteVectors([first, second])).resolves.toBe(2)
+    expect((await store.vectorsFor([node.id])).get(node.id)).toEqual(next)
+  })
+
   it('update 建立 supersedes 链且旧条目退出检索', async () => {
     const old = await store.write({ scope: 'user', kind: 'fact', content: '端口是 3000' })
     const next = await store.update({ id: old.id, scope: 'user', kind: 'fact', content: '端口改为 4000' })

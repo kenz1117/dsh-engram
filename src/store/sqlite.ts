@@ -339,6 +339,15 @@ function factRowToRecord(row: FactRow): FactRecord {
   }
 }
 
+/** NaN 和无穷值会让余弦不可比。换模时可以改变维度，但仍需检查每个分量。 */
+function guardFiniteVector(vector: Float32Array): void {
+  for (let i = 0; i < vector.length; i += 1) {
+    if (!Number.isFinite(vector[i]!)) {
+      throw new EngramError('EMBEDDER_INVALID_VECTOR', message('store.embedderInvalidVector'))
+    }
+  }
+}
+
 function vecToBlob(vector: Float32Array): Uint8Array {
   return new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength)
 }
@@ -646,15 +655,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
     if (length !== expected || !Number.isInteger(length)) {
       throw new EngramError('EMBEDDER_DIMENSION_MISMATCH', message('store.embedderDimensionMismatch', { expected, found: length }))
     }
-    // 长度对了还不够：NaN/∞ 的分量过得了长度检查（distill 聚类平均、上游数值错误都
-    // 产得出），落库后余弦恒不可比——整条记忆从此从语义检索里静默消失。入库前拦下。
-    if (vector instanceof Float32Array) {
-      for (let i = 0; i < vector.length; i += 1) {
-        if (!Number.isFinite(vector[i]!)) {
-          throw new EngramError('EMBEDDER_INVALID_VECTOR', message('store.embedderInvalidVector'))
-        }
-      }
-    }
+    if (vector instanceof Float32Array) guardFiniteVector(vector)
     storedDim = length
   }
 
@@ -2027,6 +2028,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       let written = 0
       withTransaction(() => {
         for (const target of targets) {
+          guardFiniteVector(target.embedding)
           const result = statementForVector(target.table, target.vector).run(vecToBlob(target.embedding), target.id)
           written += Number(result.changes)
         }
