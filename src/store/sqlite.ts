@@ -715,8 +715,14 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
   // created_at DESC 给同 importance 的并列一个 recency 次序，id ASC 让 LIMIT 截断点落在并列区时结果确定。
   const sqlTopActive = db.prepare("SELECT * FROM nodes WHERE scope = ? AND status = 'active' ORDER BY importance DESC, created_at DESC, id ASC LIMIT ?")
   const sqlEdgeUpsert = db.prepare('INSERT OR IGNORE INTO edges (from_id, to_id, type, created_at) VALUES (?, ?, ?, ?)')
-  const sqlNeighbors = db.prepare(`SELECT * FROM edges WHERE from_id IN (SELECT value FROM json_each(?))
-    AND type IN ('supports','refines','related') LIMIT ?`)
+  // json_each 的 key 是来源排名。同一目标有多条入边时，优先保留最高分来源。
+  const sqlNeighbors = db.prepare(`SELECT e.from_id, e.to_id, e.type
+    FROM json_each(?) seed JOIN edges e ON e.from_id = seed.value
+    JOIN nodes n ON n.id = e.to_id AND n.status = 'active'
+    WHERE e.type IN ('supports','refines','related')
+      AND n.scope IN (SELECT value FROM json_each(?))
+      AND (? IS NULL OR n.slot_room IN (SELECT value FROM json_each(?)))
+    ORDER BY seed.key, e.to_id, e.type`)
   const sqlEdgesTouching = db.prepare('SELECT from_id, to_id, type FROM edges WHERE from_id = ? OR to_id = ?')
   const sqlContradictions = db.prepare(`SELECT e.from_id, e.to_id, e.created_at
     FROM edges e
@@ -788,7 +794,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
   const sqlRouteList = db.prepare('SELECT position, node_id FROM tour_routes ORDER BY position')
   const sqlRouteHas = db.prepare('SELECT 1 AS x FROM tour_routes WHERE node_id = ? LIMIT 1')
   const sqlSlotNeighbors = db.prepare(`SELECT id FROM nodes
-    WHERE slot_room = ? AND slot_index IN (?, ?) AND status = 'active' AND id != ?`)
+    WHERE slot_room = ? AND slot_index IN (?, ?) AND status = 'active' AND id != ? AND scope = ?`)
   const sqlListPlacards = db.prepare(`SELECT slot_room AS room, json_extract(imagery_json, '$.caption') AS caption
     FROM nodes WHERE imagery_json IS NOT NULL AND status = 'active'`)
   const sqlPurgeNodes = db.prepare('DELETE FROM nodes')
@@ -1313,15 +1319,17 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       const topIds = [...scores.entries()].sort((a, b) => b[1].score - a[1].score).slice(0, limit).map(([id]) => id)
       const viaEdgeOf = new Map<string, { from: MemoryId; type: MemoryEdge['type'] }>()
       if (topIds.length > 0) {
-        const edges = sqlNeighbors.all(JSON.stringify(topIds), EXPANSION_LIMIT) as unknown as MemoryEdge[]
+        const rooms = query.rooms?.length ? JSON.stringify(query.rooms) : null
+        const edges = sqlNeighbors.iterate(JSON.stringify(topIds), JSON.stringify(query.scopes), rooms, rooms) as
+          Iterable<{ from_id: string; to_id: string; type: EngramEdgeType }>
         for (const edge of edges) {
-          if (scores.has(edge.to) || !topIds.includes(edge.from)) continue
-          const row = getRow(edge.to)
-          if (row === undefined || row.status !== 'active' || !query.scopes.includes(row.scope as EngramScope)) continue
-          const baseScore = scores.get(edge.from)?.score
-          if (baseScore === undefined) continue
-          scores.set(edge.to, { score: baseScore * 0.5, via: 'fts' })
-          viaEdgeOf.set(edge.to, { from: asMemoryId(edge.from), type: edge.type })
+          if (scores.has(edge.to_id)) continue
+          const source = scores.get(edge.from_id)
+          if (source === undefined) continue
+          scores.set(edge.to_id, { score: source.score * 0.5, via: source.via })
+          viaEdgeOf.set(edge.to_id, { from: asMemoryId(edge.from_id), type: edge.type })
+          // 只让新增的邻居消耗扩展名额，直接命中和重复边不计。
+          if (viaEdgeOf.size >= EXPANSION_LIMIT) break
         }
       }
 
@@ -1336,7 +1344,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
         const viaEdge = viaEdgeOf.get(id)
         // 编码特异性线索（top5）：同房间相邻桩位——提取时重建编码情境（“它旁边挂着什么”）。
         const cueNeighbors = hits.length < 5 && row.slot_room !== null && row.slot_index !== null
-          ? (sqlSlotNeighbors.all(row.slot_room, row.slot_index - 1, row.slot_index + 1, id) as unknown as { id: string }[])
+          ? (sqlSlotNeighbors.all(row.slot_room, row.slot_index - 1, row.slot_index + 1, id, row.scope) as unknown as { id: string }[])
               .map(neighbor => asMemoryId(neighbor.id))
           : []
         // 实体标签（schema v10）：命中的记忆附上关联实体（id + 规范名），提取路径可沿实体展开。
