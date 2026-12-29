@@ -1017,12 +1017,16 @@ describe('engram_report 默认跨库查找（写工具与 review_queue 的 scope
   it('report 不传 scope 能回报 shared 库条目', async () => {
     const { id } = await stores.shared.write({ scope: 'shared', kind: 'fact', content: 'shared 库条目' })
     const before = await stores.shared.get(id as never)
-    const result = await reportTools.get('engram_report')!.execute({ id, outcome: 'success' }, fakeExec) as { id: string; outcome: string; confidence: number }
+    const result = await reportTools.get('engram_report')!.execute({ id, outcome: 'success' }, fakeExec) as { id: string; outcome: string; confidence: number; nextReviewAt?: number }
     expect(result.id).toBe(id)
     expect(result.outcome).toBe('success')
     const after = await stores.shared.get(id as never)
     expect(before).toBeDefined()
     expect(after!.confidence).toBeGreaterThan(before!.confidence)
+    // 同库锁 shared 侧护栏（复审2 P3-1）：排期落命中库，其余两库无此 id。
+    expect(result.nextReviewAt).toBeDefined()
+    expect(await stores.user.get(id as never)).toBeUndefined()
+    expect(await stores.project.get(id as never)).toBeUndefined()
   })
 
   it('report 不传 scope 能回报 project 库条目（缺省列表含 project 的直接护栏）', async () => {
