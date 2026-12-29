@@ -1980,6 +1980,10 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       }
     },
 
+    get embeddingDimension() {
+      return storedDim
+    },
+
     async attachEmbeddings(entries: readonly { readonly id: MemoryId; readonly embedding: Float32Array }[]): Promise<number> {
       let attached = 0
       try {

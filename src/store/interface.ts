@@ -182,6 +182,8 @@ export interface EngramStore {
    * 全程单事务，op_log 记一条 'import' BATCH。
    */
   importData(data: ExportData, options?: ImportOptions): Promise<ImportResult>
+  /** 已有向量的维度；空库或无法提供此信息的实现为 undefined。写入端仍须校验。 */
+  readonly embeddingDimension?: number | undefined
   /**
    * 批量回填既有条目的向量（导入后补嵌入、存量修复共用原语）。
    * 只更新已存在行；返回实际更新条数。
