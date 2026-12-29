@@ -855,18 +855,18 @@ describe('engram_update 默认跨库查找（写工具与 review_queue 的 scope
   it('update 显式传 scope 只查指定库（不跨库）', async () => {
     const { id } = await stores.user.write({ scope: 'user', kind: 'fact', content: 'user 库条目' })
     // 显式 project：user 库 id 改不到（保留「显式 scope 不跨库」语义）。
-    await expect(updateTools.get('engram_update')!.execute({ id, content: 'x', scope: 'project' }, fakeExec)).rejects.toThrow('不存在')
+    await expect(updateTools.get('engram_update')!.execute({ id, content: 'x', scope: 'project' }, fakeExec)).rejects.toThrow(/在任一已查库中不存在（scope=project/)
     // 显式 user：改得到。
     const hit = await updateTools.get('engram_update')!.execute({ id, content: '修正后的内容', scope: 'user' }, fakeExec) as { superseded: string }
     expect(hit.superseded).toBe(id)
   })
 
   it('update 不存在的 id 报未找到', async () => {
-    await expect(updateTools.get('engram_update')!.execute({ id: 'mem-does-not-exist', content: 'x' }, fakeExec)).rejects.toThrow('不存在')
+    await expect(updateTools.get('engram_update')!.execute({ id: 'mem-does-not-exist', content: 'x' }, fakeExec)).rejects.toThrow(/在任一已查库中不存在（scope=user\/project\/shared/)
   })
 
   it('update 空 id 报未找到（不崩溃）', async () => {
-    await expect(updateTools.get('engram_update')!.execute({ id: '', content: 'x' }, fakeExec)).rejects.toThrow('不存在')
+    await expect(updateTools.get('engram_update')!.execute({ id: '', content: 'x' }, fakeExec)).rejects.toThrow(/在任一已查库中不存在（scope=user\/project\/shared/)
   })
 })
 describe('engram_forget 默认跨库查找（写工具与 review_queue 的 scope 口径对齐）', () => {
@@ -928,7 +928,7 @@ describe('engram_forget 默认跨库查找（写工具与 review_queue 的 scope
   })
 
   it('forget 不存在的 id 报未找到', async () => {
-    await expect(forgetTools.get('engram_forget')!.execute({ id: 'mem-does-not-exist', reason: '被取代', affects: '无', stillUseful: '可考古' }, fakeExec)).rejects.toThrow('不存在')
+    await expect(forgetTools.get('engram_forget')!.execute({ id: 'mem-does-not-exist', reason: '被取代', affects: '无', stillUseful: '可考古' }, fakeExec)).rejects.toThrow('mem-does-not-exist')
   })
 
   it('forget 空 id 报未找到（不崩溃）', async () => {
@@ -991,7 +991,7 @@ describe('engram_report 默认跨库查找（写工具与 review_queue 的 scope
   it('report 显式传 scope 只查指定库（不跨库）', async () => {
     const { id } = await stores.user.write({ scope: 'user', kind: 'fact', content: 'user 库条目' })
     // 显式 project：user 库 id 报不存在（保留「显式 scope 不跨库」语义）。
-    await expect(reportTools.get('engram_report')!.execute({ id, outcome: 'success', scope: 'project' }, fakeExec)).rejects.toThrow('不存在')
+    await expect(reportTools.get('engram_report')!.execute({ id, outcome: 'success', scope: 'project' }, fakeExec)).rejects.toThrow('scope=project')
     // 显式 user：报得了。
     const hit = await reportTools.get('engram_report')!.execute({ id, outcome: 'success', scope: 'user' }, fakeExec) as { id: string; outcome: string }
     expect(hit.id).toBe(id)
@@ -999,10 +999,10 @@ describe('engram_report 默认跨库查找（写工具与 review_queue 的 scope
   })
 
   it('report 不存在的 id 报未找到', async () => {
-    await expect(reportTools.get('engram_report')!.execute({ id: 'mem-does-not-exist', outcome: 'success' }, fakeExec)).rejects.toThrow('不存在')
+    await expect(reportTools.get('engram_report')!.execute({ id: 'mem-does-not-exist', outcome: 'success' }, fakeExec)).rejects.toThrow('scope=user/project/shared')
   })
 
   it('report 空 id 报未找到（不崩溃）', async () => {
-    await expect(reportTools.get('engram_report')!.execute({ id: '', outcome: 'success' }, fakeExec)).rejects.toThrow('不存在')
+    await expect(reportTools.get('engram_report')!.execute({ id: '', outcome: 'success' }, fakeExec)).rejects.toThrow('scope=user/project/shared')
   })
 })
