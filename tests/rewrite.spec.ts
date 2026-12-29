@@ -6,11 +6,11 @@ import {
 import { asMemoryId } from '../src/types.ts'
 import type { MemoryRecord, SearchHit } from '../src/types.ts'
 
-/** 构造最小 MemoryRecord（融合只读 id）。 */
-const record = (id: string): MemoryRecord => ({
+/** 构造最小 MemoryRecord。 */
+const record = (id: string, scope: MemoryRecord['scope']): MemoryRecord => ({
   id: asMemoryId(id),
   memoryId: asMemoryId(id),
-  scope: 'user',
+  scope,
   kind: 'fact',
   content: `内容 ${id}`,
   importance: 0.5,
@@ -24,7 +24,8 @@ const record = (id: string): MemoryRecord => ({
   sourceSeq: null,
 })
 
-const hit = (id: string, score = 1): SearchHit => ({ record: record(id), score, via: 'fts' })
+const hit = (id: string, score = 1, scope: MemoryRecord['scope'] = 'user'): SearchHit =>
+  ({ record: record(id, scope), score, via: 'fts' })
 
 describe('normalizeRewriteQueries', () => {
   it('接受字符串数组并按小写去重', () => {
@@ -63,6 +64,24 @@ describe('mergeQueryResults', () => {
     )
     expect(merged[0]!.record.id).toBe('a')
     expect(merged).toHaveLength(3)
+  })
+
+  it('跨库同 id 各自排名，不因重复加分超过直接命中', () => {
+    const hits = [hit('first', 2), hit('copy'), hit('copy', 1, 'project')]
+    expect(mergeQueryResults([{ hits }], 3, RRF_CONSTANT, 0)).toEqual(hits)
+  })
+
+  it('跨库同 id 不共享保底名额，同库多次命中仍累分并保留最佳命中', () => {
+    const user = hit('copy')
+    const other = hit('other', 3)
+    const shared = hit('copy', 2, 'shared')
+    const queries = [
+      { hits: [user, hit('copy', 0.5, 'shared')] },
+      { hits: [other, shared] },
+    ]
+    // shared 两次排第二，融合分最高，但只有 user 和 other 各自在一条查询中排第一。
+    expect(mergeQueryResults(queries, 3, RRF_CONSTANT, 0)).toEqual([shared, user, other])
+    expect(mergeQueryResults(queries, 3, RRF_CONSTANT, 1)).toEqual([user, other, shared])
   })
 
   it('融合分相同时按首次名次、首次查询序号稳定排序', () => {

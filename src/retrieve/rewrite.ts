@@ -5,7 +5,7 @@
  * @module @kenz1117/dsh-engram/retrieve/rewrite
  */
 
-import type { SearchHit } from '../types.ts'
+import type { MemoryRecord, SearchHit } from '../types.ts'
 import { message } from '../i18n/messages.ts'
 
 /** 改写查询上限（协议内常量：更多查询线性放大检索与强化成本，收益递减）。 */
@@ -53,9 +53,14 @@ export function normalizeRewriteQueries(value: unknown, maxQueries: number): str
   return queries
 }
 
+/** 导入保留修订 id，跨库检索时须同时区分作用域。 */
+export function scopedMemoryKey({ scope, id }: Pick<MemoryRecord, 'scope' | 'id'>): string {
+  return `${scope}:${id}`
+}
+
 /**
- * 跨查询 RRF 融合：每个检索结果内按名次贡献 1/(rank+1+K) 分，同名次命中
- * 累加；按融合分、首次名次、首次查询序号稳定排序；每个查询的前
+ * 跨查询 RRF 融合将同一分库内同一修订的各次命中按名次累加 1/(rank+1+K) 分，
+ * 按融合分、最佳名次、首次查询序号稳定排序。每个查询的前
  * min(perQueryKeep, limit/查询数) 名保底排在最终结果前部。
  * @param retrievals - 各查询的检索结果（hits 已按各自分数排序）。
  * @param limit - 最终返回条数上限。
@@ -72,7 +77,7 @@ export function mergeQueryResults(
   const entries = new Map<string, { hit: SearchHit; score: number; firstRank: number; firstQueryIndex: number }>()
   for (const [queryIndex, retrieval] of retrievals.entries()) {
     for (const [rank, hit] of retrieval.hits.entries()) {
-      const key = hit.record.id
+      const key = scopedMemoryKey(hit.record)
       const add = 1 / (rank + 1 + rrfConstant)
       const existing = entries.get(key)
       if (existing === undefined) {
@@ -89,11 +94,10 @@ export function mergeQueryResults(
   const ranked = [...entries.values()].sort((a, b) =>
     b.score - a.score || a.firstRank - b.firstRank || a.firstQueryIndex - b.firstQueryIndex)
   const perQueryKeep = Math.min(minPerQuery, Math.max(1, Math.floor(Math.max(0, limit) / Math.max(1, retrievals.length))))
-  const reserved = new Set(retrievals.flatMap(retrieval =>
-    retrieval.hits.slice(0, perQueryKeep).map(hit => hit.record.id)))
+  // firstRank 是该分库中这条记录在各查询里的最佳名次，任一次进入前排即可保底。
   return [
-    ...ranked.filter(entry => reserved.has(entry.hit.record.id)),
-    ...ranked.filter(entry => !reserved.has(entry.hit.record.id)),
+    ...ranked.filter(entry => entry.firstRank < perQueryKeep),
+    ...ranked.filter(entry => entry.firstRank >= perQueryKeep),
   ]
     .slice(0, Math.max(0, limit))
     .map(entry => entry.hit)

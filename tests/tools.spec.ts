@@ -349,6 +349,42 @@ describe('engram tools', () => {
     expect(result.text).toContain('时点事实: ken 的服务跑在 4000 端口')
   })
 
+  it.each(['engram_search', 'engram_tour'])('%s 跨库同 id 分行显示，搜索的时点事实归各自的库', async name => {
+    const stores = { user: store, project: await openEngramStore(':memory:'), shared: await openEngramStore(':memory:') }
+    try {
+      const original = await store.write({ scope: 'user', kind: 'fact', content: '个人部署端口' })
+      await stores.project.importData({
+        exportedAt: 1, records: [{ ...original, scope: 'project', content: '项目部署端口' }], edges: [],
+      })
+      for (const [scope, port] of [['user', '4000'], ['project', '9000']] as const) {
+        const db = stores[scope]
+        const [entity] = await db.resolveEntities([{ name: 'server', kind: 'tool' }])
+        await db.linkNodeEntities(original.id, [entity!.id])
+        await db.writeFacts([{ entityId: entity!.id, content: `监听 ${port}`, validAt: 1 }])
+      }
+      const tool = createEngramTools({
+        language: 'zh', openStore: async scope => stores[scope], resolveProjectStore: async () => stores.project,
+        embedder: Promise.resolve(undefined), call: undefined, routeOverride: undefined, queryRewrite: false, exportDir: dir,
+      }).find(candidate => candidate.name === name)!
+      const args = { query: '端口', scope: 'all', ...(name === 'engram_search' ? { asOf: '2026-01-01' } : {}) }
+      const { text } = await tool.execute(args, fakeExec) as { text: string }
+      const lines = text.split('\n').filter(line => line.includes(`id=${original.id}`))
+      expect(lines).toHaveLength(2)
+      const personal = lines.find(line => line.includes('[user/fact]'))
+      const project = lines.find(line => line.includes('[project/fact]'))
+      expect(personal).toContain('个人部署端口')
+      expect(project).toContain('项目部署端口')
+      if (name === 'engram_search') {
+        expect(personal).toContain('时点事实: 监听 4000')
+        expect(personal).not.toContain('监听 9000')
+        expect(project).toContain('时点事实: 监听 9000')
+        expect(project).not.toContain('监听 4000')
+      }
+    } finally {
+      await Promise.all([stores.project.close(), stores.shared.close()])
+    }
+  })
+
   it('engram_update 走 supersedes 链', async () => {
     const saved = await store.write({ scope: 'user', kind: 'decision', content: '选 pnpm' })
     const result = await tools.get('engram_update')!.execute(
