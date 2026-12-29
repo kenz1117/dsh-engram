@@ -27,6 +27,10 @@ import { EpisodeTimelineView } from './views/memory/TimelinePanel.tsx'
 import { ConfirmButton } from './ui/ConfirmButton.tsx'
 import { FailureNotice } from './ui/FailureNotice.tsx'
 import { useDebouncedValue } from './ui/useDebouncedValue.ts'
+import { useDialogFocus } from './ui/useDialogFocus.ts'
+import { useReversibleOps } from './ui/useReversibleOps.ts'
+import { consolidateNotice, consolidateOutcome, type ConsolidateResponse } from './ui/consolidateModel.ts'
+import { dropTabStateByPrefix } from './ui/tabStateStore.ts'
 import { EmptyState, kindLabel, KINDS, Metric, PageHeader, roomClass, roomPillClass, SelectField, type T } from './ui/panel-kit.tsx'
 import {
   fmtTime,
@@ -767,6 +771,40 @@ const EMPTY_PREVIEWS: readonly { id: string; kind: string; content: string; impo
  *  - review / split：跳到对应记忆抽屉查看（无副作用）。
  *  - demote：调用面板 forget 路由，记忆转 forgotten（遗忘墓碑桶，进「闭馆考古」视图）。
  *  - merge：按候选种子触发当前 scope 的 consolidate，归档旧记忆并合并相似条目。 */
+/**
+ * 手动整理一次（#99）：人点按钮就是明确要求——直接跑（force），不看「有没有变更」；
+ * 进行中由后端的进程内锁拦下（与定时器、工具同一把），不并发跑两份。
+ * 独立于翻新清单的取数状态：清单加载失败/加载中，整理入口仍然在。
+ */
+function ConsolidateButton({ t, scope, onAfter, toast }: {
+  t: T
+  scope: 'user' | 'project' | 'shared'
+  onAfter: () => void
+  toast: ToastController
+}): React.ReactElement {
+  const [busy, setBusy] = useState(false)
+  const run = (): void => {
+    if (busy) return
+    setBusy(true)
+    api<ConsolidateResponse>('consolidate', {
+      method: 'POST',
+      body: JSON.stringify({ scope, force: true }),
+    })
+      .then((result) => {
+        const notice = consolidateNotice(result, t)
+        if (notice.level === 'success') onAfter()
+        toast.push(notice.level, notice.text)
+      })
+      .catch((error: Error) => { toast.push('error', t('refurbActionFailed', { msg: error.message })) })
+      .finally(() => { setBusy(false) })
+  }
+  return (
+    <button type="button" className={`${styles.button} ${styles.sectionAction ?? ''}`} disabled={busy} title={t('consolidateHint')} onClick={run}>
+      {busy ? t('consolidateRunning') : t('consolidateRun')}
+    </button>
+  )
+}
+
 function RefurbCard({ t, scope, project: _project, reloadTick, onSelect, onAfterAction, toast, lang }: {
   t: T
   scope: 'user' | 'project' | 'shared'
@@ -798,6 +836,8 @@ function RefurbCard({ t, scope, project: _project, reloadTick, onSelect, onAfter
   const query = useQuery<RefurbReport>(`refurb?scope=${scope}&lang=${lang}`, { rev: reloadTick })
   const report = query.data ?? null
   const [writeBusy, setWriteBusy] = useState(false)
+  // 「降级」= 忘记 + 墓志铭：走可逆操作，成功后弹带「撤销」的提示（撤销 = 恢复这条记忆）。
+  const reversible = useReversibleOps({ t, toast, onChanged: onAfterAction })
   const busy = writeBusy || query.refreshing
   const reload = useCallback((): void => { query.refetch() }, [query.refetch])
   const labelOf = (action: Suggestion['action']): string => {
@@ -817,22 +857,12 @@ function RefurbCard({ t, scope, project: _project, reloadTick, onSelect, onAfter
     if (suggestion.action === 'demote') {
       setWriteBusy(true)
       // 墓志铭三问走词典（审计 I3）：原先是硬编码中文字面量，EN/RU 用户的 op_log 里全是中文。
-      api<{ id: string }>('forget', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          id: suggestion.primaryId,
-          scope,
-          reason: t('refurbDemoteReasonText'),
-          affects: t('refurbDemoteAffects'),
-          stillUseful: t('refurbDemoteStillUseful'),
-        }),
-      })
-        .then(() => {
-          onAfterAction()
-          toast.push('success', t('refurbDemoteDone'))
-        })
-        .catch((error: Error) => { toast.push('error', t('refurbActionFailed', { msg: error.message })) })
+      // 失败计数与成功提示（含撤销）都由 reversible 负责；写操作完成即 onAfterAction 重扫清单。
+      void reversible.forget([{ id: suggestion.primaryId, scope }], {
+        reason: t('refurbDemoteReasonText'),
+        affects: t('refurbDemoteAffects'),
+        stillUseful: t('refurbDemoteStillUseful'),
+      }, t('refurbDemoteDone'))
         .finally(() => { setWriteBusy(false) })
       return
     }
@@ -845,12 +875,17 @@ function RefurbCard({ t, scope, project: _project, reloadTick, onSelect, onAfter
       setWriteBusy(true)
       // 透传 candidates：后端 runConsolidation 仅把这些 ids 当合并种子，其它条目仅在与种子相似时被并入。
       const candidates = [suggestion.primaryId, ...suggestion.candidates]
-      api<{ merged?: number; archived?: number; skipped?: number }>('consolidate', {
+      api<ConsolidateResponse>('consolidate', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ scope, candidates }),
       })
         .then((result) => {
+          // ran === false（#99）：另一轮整理进行中 / 没有变更——不是成功，别弹「已合并 — 组」。
+          if (consolidateOutcome(result) !== 'ran') {
+            toast.push('warning', consolidateNotice(result, t).text)
+            return
+          }
           onAfterAction()
           toast.push('success', t('refurbMergeDone', {
             merged: result.merged ?? '—', archived: result.archived ?? '—', skipped: result.skipped ?? '—',
@@ -859,7 +894,7 @@ function RefurbCard({ t, scope, project: _project, reloadTick, onSelect, onAfter
         .catch((error: Error) => { toast.push('error', t('refurbActionFailed', { msg: error.message })) })
         .finally(() => { setWriteBusy(false) })
     }
-  }, [onSelect, onAfterAction, toast.push, t, scope])
+  }, [onSelect, onAfterAction, toast.push, t, scope, reversible.forget])
   if (query.kind === 'error') return <FailureNotice t={t} failure={query.error} onRetry={reload} />
   if (report === null) return <div className={styles.expandLoading}>{t('loading')}</div>
   return (
@@ -1481,6 +1516,8 @@ function ImportButton({ t, scope, toast, onImported }: {
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set())
   const [keepDuplicates, setKeepDuplicates] = useState(false)
   const [busy, setBusy] = useState(false)
+  // 导入预览层是模态弹层（B3）：打开移焦、Tab 困在层内、Esc 关闭（提交中不关）、关闭后焦点还给触发按钮。
+  const previewRef = useDialogFocus(preview !== null, () => { if (!busy) setPreview(null) })
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const fileRef = useRef<HTMLInputElement | null>(null)
   useEffect(() => {
@@ -1599,9 +1636,11 @@ function ImportButton({ t, scope, toast, onImported }: {
           if (file !== undefined) void handleFile(file)
         }} />
       {preview !== null && (
-        <div className={styles.importLayer} role="dialog" aria-label={t('importTitle')}>
+        <div className={styles.importLayer}>
+          {/* biome-ignore lint/a11y/noStaticElementInteractions: 遮罩只接鼠标关闭；键盘关闭走 Esc（useDialogFocus） */}
+          {/* biome-ignore lint/a11y/useKeyWithClickEvents: 同上——Esc 已由弹层外壳统一处理 */}
           <div className={styles.importScrim} onClick={() => { if (!busy) setPreview(null) }} />
-          <div className={styles.drawer}>
+          <div className={styles.drawer} role="dialog" aria-modal="true" aria-label={t('importTitle')} ref={previewRef}>
             <header className={styles.drawerHead}>
               <div className={styles.drawerTitle}>
                 <h3>{t('importTitle')}</h3>
@@ -1852,6 +1891,9 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
   const [recordsRequest, setRecordsRequest] = useState<RecordsRequest>(null)
   /** 行内展开态：互斥的唯一展开条目（review 或 edit）。浮层由 .drawerLayer sticky 钉在滚动区可见顶部，无需滚动定位。 */
   const [expanded, setExpanded] = useState<{ kind: 'review' | 'edit'; record: MemoryRow } | null>(null)
+  // 详情抽屉是模态弹层（B3）：打开移焦、Tab 困在抽屉内、Esc 关闭、关闭后焦点还给「详情」按钮。
+  // 编辑形态下 Esc 不关——表单是显式保存，误按 Esc 会丢掉刚写的内容（关闭按钮与点遮罩照常可关）。
+  const drawerRef = useDialogFocus(expanded !== null, () => { setExpanded(null) }, { escapeEnabled: () => expanded?.kind !== 'edit' })
   const [reloadTick, setReloadTick] = useState(0)
   /** 0.13 工作面：today 总览 / recall 召回 / memory 记忆 / governance 治理 / replay 回放 / system 系统。 */
   const [activeWorkface, setActiveWorkface] = useState<Workface>('today')
@@ -1859,6 +1901,11 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
   const [memoryTab, setMemoryTab] = useState<'records' | 'timeline' | 'entities' | 'atlas'>('records')
   const [governanceTab, setGovernanceTab] = useState<'conflicts' | 'beliefs'>('conflicts')
   const [systemTab, setSystemTab] = useState<SystemSection>('runtime')
+  /** 面板主体（唯一滚动区）：切工作面 / 切页签时回顶用。 */
+  const panelBodyRef = useRef<HTMLDivElement | null>(null)
+  // 切换视图回到顶部（审计 I16）：主体是唯一滚动区，不回顶的话新视图从中段开始，像丢了内容。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 四个导航状态只作触发器——变化即回顶，函数体不读它们
+  useEffect(() => { panelBodyRef.current?.scrollTo({ top: 0 }) }, [activeWorkface, memoryTab, governanceTab, systemTab])
   /** 项目宫殿来源（持久化）：'follow' = 跟随当前会话；其它值 = 固定的 host 分库 dbName。 */
   const [projectMode, setProjectMode] = usePersistedString('library.project', 'follow')
   /** 宿主工作区条目与会话清单快照（useSyncExternalStore 订阅；解析在 follow.ts）。 */
@@ -1947,12 +1994,19 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
     if (projectMode === 'follow') healingRef.current = false
   }, [projectMode])
 
-  // 今日到期（Header 角标 + 陈展「今日到期」筛选共用同一次拉取）迁 useQuery（0.13.26）：
+  // 今日到期（Header 角标；记录页的复习队列筛选 0.13.27 起改由 list?due=1 服务端直出）迁 useQuery（0.13.26）：
   // scope=project 的键自动并入选择器（切工作区即换键重取）；清单解析中搁置、就绪后统一重试
   //（useQuery 的 deferred），不再需要 isProjectResolvingError 特判。失败归零不打断面板。
   const dueQ = useQuery<{ items: readonly { id: string }[] }>(`review-due?scope=${scope}&limit=50`, { rev: reloadTick })
   const dueCount = dueQ.data?.items.length ?? 0
-  const dueIds = useMemo(() => new Set(dueQ.data?.items.map(item => item.id) ?? []), [dueQ.data])
+  // 换库时清掉记录页的会话态（已加载页数 / 勾选）：记录页没挂着时它自己感知不到换库，
+  // 旧库的勾选会以「已选 N 条」的幽灵形态出现在新库的列表上。挂载首跑不算换库。
+  const recordsLibrary = useRef({ scope, projectSelector })
+  useEffect(() => {
+    if (recordsLibrary.current.scope === scope && recordsLibrary.current.projectSelector === projectSelector) return
+    recordsLibrary.current = { scope, projectSelector }
+    dropTabStateByPrefix('records.')
+  }, [scope, projectSelector])
 
   /** 角标点击：切到记忆工作面的条目列表并启用「今日到期」筛选（复习调度的消费者是 agent，面板只做观测）。 */
   const goToDue = (): void => {
@@ -2139,9 +2193,11 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
           钉在宿主滚动区可见顶部；放末尾则永远在视口下方、sticky 永不生效（已踩坑）。浮层随视野出现，页面零滚动。 */}
       {expanded !== null && (
         <>
+          {/* biome-ignore lint/a11y/noStaticElementInteractions: 遮罩只接鼠标关闭；键盘关闭走 Esc（useDialogFocus） */}
+          {/* biome-ignore lint/a11y/useKeyWithClickEvents: 同上——Esc 已由抽屉外壳统一处理 */}
           <div className={styles.drawerScrim} onClick={() => { setExpanded(null) }} />
           <div className={styles.drawerLayer}>
-            <aside className={styles.drawer} role="dialog" aria-label={t('drawerTitle')}>
+            <aside className={styles.drawer} role="dialog" aria-modal="true" aria-label={t('drawerTitle')} ref={drawerRef}>
               <header className={styles.drawerHead}>
                 <div className={styles.drawerTitle}>
                   <h3>{t('drawerTitle')}</h3>
@@ -2264,12 +2320,12 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
           )}
           {/* Тело вкладки: единственная прокручиваемая область панели. Меню выше в прокрутке
               не участвует, поэтому содержимое физически не может оказаться над ним. */}
-          <div className={styles.panelBody}>
+          <div className={styles.panelBody} ref={panelBodyRef}>
       <ViewErrorBoundary key={`${activeWorkface}:${memoryTab}:${governanceTab}:${systemTab}`} retryLabel={t('retry')} hintLabel={t('viewCrashed')}>
       {activeWorkface === 'memory' && memoryTab === 'records' && (
         <div className={styles.tabPanel}>
           <RecordsPanel t={t} scope={scope} project={projectSelector} reloadTick={reloadTick}
-            dueIds={dueIds} onToggle={toggleRecord} onChanged={reload} toast={toast}
+            onToggle={toggleRecord} onChanged={reload} toast={toast}
             request={recordsRequest} onRequestApplied={clearRecordsRequest} />
         </div>
       )}
@@ -2299,6 +2355,8 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
                 <div className={styles.sectionHead}>
                   <h4 className={styles.sectionTitle}>{t('refurbTitle')}</h4>
                   <span className={styles.sectionHint}>{t('refurbHint')}</span>
+                  {/* 整理入口（#99）：不受清单取数状态影响，加载失败也能点。 */}
+                  <ConsolidateButton t={t} scope={scope} onAfter={reload} toast={toast} />
                 </div>
                 <div className={styles.panelCard}>
                   <RefurbCard key={`${scope}-${reloadTick}`} t={t} scope={scope} project={projectSelector} reloadTick={reloadTick} onSelect={openReview} onAfterAction={reload} toast={toast} lang={lang} />
@@ -2369,7 +2427,7 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
       {activeWorkface === 'governance' && governanceTab === 'conflicts' && (
         <div className={styles.tabPanel}>
           <section className={styles.section}>
-            <GovernanceView t={t} scope={scope} project={projectSelector} reloadTick={reloadTick} onChanged={reload} />
+            <GovernanceView t={t} scope={scope} project={projectSelector} reloadTick={reloadTick} onChanged={reload} toast={toast} />
           </section>
         </div>
       )}

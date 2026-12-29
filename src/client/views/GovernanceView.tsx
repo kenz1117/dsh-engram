@@ -7,13 +7,14 @@
 
 import { useState } from 'react'
 import type { ReactElement } from 'react'
+import type { ToastController } from '../Toast.tsx'
 import styles from '../panel.module.css'
 import { api } from '../rpc.ts'
 import { useQuery } from '../query/useQuery.ts'
 import { EmptyState, kindLabel, roomPillClass, type T } from '../ui/panel-kit.tsx'
 import { FailureNotice } from '../ui/FailureNotice.tsx'
 import { IdentityBadge } from '../ui/IdentityBadge.tsx'
-import { ConfirmButton } from '../ui/ConfirmButton.tsx'
+import { useReversibleOps } from '../ui/useReversibleOps.ts'
 
 interface GovernanceSide {
   readonly id: string
@@ -51,6 +52,8 @@ interface JobsList {
 
 interface GovernanceViewProps {
   readonly t: T
+  /** 可逆操作的 toast 控制器：忘记单侧后弹带「撤销」按钮的提示。 */
+  readonly toast: ToastController
   readonly scope: 'user' | 'project' | 'shared'
   /** 项目宫殿选择器（宿主仍在传；scope=project 时由 useQuery 的缓存键自动并入，不进路径/依赖）。 */
   readonly project: string | null
@@ -65,7 +68,7 @@ interface GovernanceAction {
   readonly loserId?: string
 }
 
-export function GovernanceView({ t, scope, reloadTick, onChanged }: GovernanceViewProps): ReactElement {
+export function GovernanceView({ t, scope, toast, reloadTick, onChanged }: GovernanceViewProps): ReactElement {
   // 取数迁 useQuery（0.13.25）：去重/缓存/SWR/超时内建；reloadTick 走 rev 重载信号，
   // 路径里不再拼 tick（tick 不进缓存键）；project 选择器由缓存键自动并入，不进依赖。
   const gov = useQuery<GovernanceList>(`governance?scope=${scope}&limit=50`, {
@@ -74,6 +77,8 @@ export function GovernanceView({ t, scope, reloadTick, onChanged }: GovernanceVi
     keepPreviousData: true,
   })
   const jobs = useQuery<JobsList>('jobs?limit=20')
+  // 「忘记这条」走可逆操作：单击立即执行，撤销 = 对同一条调 restore（toast 里给入口）。
+  const ops = useReversibleOps({ t, toast, onChanged })
   const [busy, setBusy] = useState<string | null>(null)
   const [failedAction, setFailedAction] = useState<string | null>(null)
   const items = gov.data?.items ?? []
@@ -99,22 +104,18 @@ export function GovernanceView({ t, scope, reloadTick, onChanged }: GovernanceVi
    * 一侧记忆的卡片：正文、身份与「闭馆此条」。
    * 闭馆按钮长在它要闭的那条记忆上——两个同名按钮并排时，人无法知道点的是哪一侧。
    */
-  const side = (row: GovernanceSide, pair: GovernancePair, key: string): ReactElement => (
+  const side = (row: GovernanceSide): ReactElement => (
     <div className={styles.govSide}>
       <span className={roomPillClass(row.kind)}>{kindLabel(t, row.kind)}</span>
       <p>{row.content}</p>
       <IdentityBadge memoryId={row.memoryId} memoryLabel={t('governanceStableId')} />
-      <ConfirmButton className={styles.govSideAction ?? ''} disabled={busy !== null}
-        label={t('governanceForgetSide')} confirmLabel={t('governanceForgetConfirmShort')}
+      {/* 撤销代替确认：单击立即闭馆，误点后用 toast 里的「撤销」救回。
+          矛盾列表不用手动 refetch：ops 完成即 onChanged → 面板 rev 信号重取；再调一次会把在途的那条取消掉重发。 */}
+      <button type="button" className={styles.govSideAction ?? ''} disabled={ops.busy || busy !== null}
         title={t('governanceForgetConfirm')}
-        onConfirm={() => {
-          act({
-            action: 'forget-loser',
-            firstId: pair.first.id,
-            secondId: pair.second.id,
-            loserId: row.id,
-          }, key)
-        }} />
+        onClick={() => { void ops.forget([{ id: row.id, scope }]).then(() => { jobs.refetch() }) }}>
+        {t('governanceForgetSide')}
+      </button>
     </div>
   )
 
@@ -153,12 +154,12 @@ export function GovernanceView({ t, scope, reloadTick, onChanged }: GovernanceVi
               return (
                 <article key={pairKey} className={styles.govCard}>
                   <div className={styles.govSides}>
-                    {side(pair.first, pair, `${pairKey}:first`)}
-                    {side(pair.second, pair, `${pairKey}:second`)}
+                    {side(pair.first)}
+                    {side(pair.second)}
                   </div>
                   <div className={styles.govActions}>
                     <button type="button" className={styles.button}
-                      disabled={busy !== null}
+                      disabled={ops.busy || busy !== null}
                       onClick={() => { act({ action: 'dismiss', firstId: pair.first.id, secondId: pair.second.id }, `${pairKey}:dismiss`) }}>
                       {t('governanceDismiss')}
                     </button>

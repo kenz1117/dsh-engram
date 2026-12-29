@@ -1,5 +1,5 @@
 /**
- * 23 个 engram_ 工具的规范名字，与「白名单之外的工具对外不存在」的判定（#65）。
+ * 24 个 engram_ 工具的规范名字，与「白名单之外的工具对外不存在」的判定（#65）。
  *
  * 名单单独成模块的原因：`src/tools/create.ts` 依赖宿主的 `@deepseek-ai/dsh-tools`，
  * 而 `src/config.ts` 要在解析配置时就校验白名单里的名字——CI 的无 peer 门禁要读
@@ -11,13 +11,13 @@
  * @module @kenz1117/dsh-engram/tools/names
  */
 
-/** 全部工具名（23 个）。顺序与工具定义一致，便于人工核对。 */
+/** 全部工具名（24 个）。顺序与工具定义一致，便于人工核对。 */
 export const ENGRAM_TOOL_NAMES: readonly string[] = [
   'engram_save', 'engram_search', 'engram_facts', 'engram_assess', 'engram_timeline',
   'engram_episode_timeline', 'engram_update', 'engram_forget', 'engram_ingest_history',
   'engram_audit_forgotten', 'engram_review_queue', 'engram_report', 'engram_review', 'engram_stats',
   'engram_export', 'engram_import', 'engram_distill', 'engram_reflect', 'engram_examine',
-  'engram_neighbors', 'engram_tour', 'engram_profile_edit', 'engram_language_guide',
+  'engram_neighbors', 'engram_tour', 'engram_profile_edit', 'engram_language_guide', 'engram_consolidate',
 ]
 
 /** 名字集合（查存在性用）。 */
@@ -35,7 +35,7 @@ export function isEngramToolName(name: string): boolean {
 /**
  * 工具可用性：白名单之外的工具对外不存在（#65）。
  *
- * 工具的 schema 是**常驻成本**——注册了 23 个工具，每轮上下文都要背着它们的
+ * 工具的 schema 是**常驻成本**——注册了 24 个工具，每轮上下文都要背着它们的
  * description。画像那一侧有 `profileTopN` / `injectTokenBudget` 可调，工具这一侧
  * 此前没有闸门。用配置里的 `tools` 白名单裁剪注册面，是唯一能把这份常驻成本
  * 降下来的办法。

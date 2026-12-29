@@ -1,5 +1,5 @@
 /**
- * Словарь: 23 инструмента `engram_*` — описания схем, тексты результатов и ошибки.
+ * Словарь: 24 инструмента `engram_*` — описания схем, тексты результатов и ошибки.
  *
  * Ключи этой области начинаются с `tool.`. Оригинальный китайский текст автора
  * сохранён в `zh`; английский набор — образец полноты, русский может быть неполным
@@ -266,6 +266,7 @@ export const zh = {
 
   // ---- Схема и результат engram_review ----
   'tool.reviewDescription': '审计一条记忆：查看内容、来源（会话/轮次/事件）、取代链、矛盾与关联，以及最近操作日志。',
+  'tool.reviewScopeDescription': '条目作用域；缺省时按 user→project→shared 顺序逐库查找，命中即返回',
   'tool.reviewNotFound': '未找到条目 {id}（用 engram_search 确认 id 与 scope）',
   'tool.reviewSourceExplicit': '显式保存（无会话来源）',
   'tool.reviewSourceSession': '会话 {sessionId}',
@@ -394,6 +395,14 @@ export const zh = {
   'tool.profileEditVersionNotFound': 'engram_profile_edit: {scope} 库不存在版本 v{version}（用 action=view 查看版本历史）',
   'tool.profileEditNoBlockToRollback': 'engram_profile_edit: {scope} 库尚无 curated 画像 block，无从回滚',
   'tool.profileEditRolledBack': '已把 v{from} 的内容作为 v{to} 写入（{scope}；版本链只增不改，可继续回滚）。',
+
+  // ---- engram_consolidate 手动整理（#99） ----
+  'tool.consolidateDescription': '手动整理一个库：归档长期未访问且重要度低的条目、合并相似条目——与每日自动整理是同一套逻辑。只在用户明确要求时调用：整理要在宿主主线程做本地推理，会占用十几秒。',
+  'tool.consolidateScopeDescription': '要整理的库，默认 user。每日自动整理只覆盖 user 库；project / shared 只能在这里整理。',
+  'tool.consolidateForceDescription': '为 true 时即使自上轮整理以来没有内容变更也整理一次；默认没有变更就直接跳过。',
+  'tool.consolidateDone': '整理完成（{scope} 库）：归档 {archived} 条，合并 {merged} 条，跳过 {skipped} 条，耗时 {ms} ms。',
+  'tool.consolidateNoChange': '{scope} 库自上轮整理以来没有内容变更，这次没有整理。确实要再跑一遍可传 force: true。',
+  'tool.consolidateBusy': '{scope} 库正在整理中（已 {seconds} 秒），这次没有触发；等它结束再试。',
 } as const
 
 /** Английский набор — образец полноты. */
@@ -654,6 +663,7 @@ export const en = {
 
   // ---- engram_review schema and result ----
   'tool.reviewDescription': 'Audit one memory: inspect its content, source (session/turn/event), supersede chain, contradictions and relations, and the recent operation log.',
+  'tool.reviewScopeDescription': 'scope of the entry; when omitted, user, project and shared are searched in order and the first match is returned',
   'tool.reviewNotFound': 'Entry {id} not found (use engram_search to confirm id and scope)',
   'tool.reviewSourceExplicit': 'saved explicitly (no source session)',
   'tool.reviewSourceSession': 'session {sessionId}',
@@ -782,5 +792,13 @@ export const en = {
   'tool.profileEditVersionNotFound': 'engram_profile_edit: version v{version} does not exist in the {scope} store (see the version history with action=view)',
   'tool.profileEditNoBlockToRollback': 'engram_profile_edit: the {scope} store has no curated profile block, so there is nothing to roll back',
   'tool.profileEditRolledBack': 'Wrote the content of v{from} as v{to} ({scope}; the version chain only grows, so further rollbacks are possible).',
+
+  // ---- engram_consolidate: manual consolidation run (#99) ----
+  'tool.consolidateDescription': 'Run consolidation on one store now: archive entries that have not been visited for a long time and have low importance, and merge similar entries — the same pass the daily schedule runs. Call it only when the user explicitly asks: consolidation does local inference on the host main thread and can hold it for a dozen seconds or more.',
+  'tool.consolidateScopeDescription': 'store to consolidate, defaults to user. The daily schedule only covers the user store; project and shared can only be consolidated here.',
+  'tool.consolidateForceDescription': 'true = consolidate even when nothing changed since the last run; by default a store with no changes is skipped.',
+  'tool.consolidateDone': 'Consolidation done ({scope} store): {archived} archived, {merged} merged, {skipped} skipped in {ms} ms.',
+  'tool.consolidateNoChange': 'Nothing in the {scope} store changed since the last consolidation, so this run was skipped. Pass force: true if you really need another pass.',
+  'tool.consolidateBusy': 'A consolidation run on the {scope} store is already in progress ({seconds} s), so this request did not start one; try again after it finishes.',
 } as const
 

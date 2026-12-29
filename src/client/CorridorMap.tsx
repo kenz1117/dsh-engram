@@ -18,6 +18,7 @@ import type { ReactElement } from 'react'
 import styles from './panel.module.css'
 import { KIND_KEY, type EngramKey } from './locales/index.ts'
 import { STATUS_KEY } from './ui/model.ts'
+import { isActivationKey } from './ui/focus.ts'
 
 /** 走廊图使用的翻译函数（渲染器合成的窄签名）。 */
 type CorridorT = (key: EngramKey, params?: Record<string, unknown>) => string
@@ -59,13 +60,15 @@ export const KIND_COLOR: Readonly<Record<string, string>> = {
   skill: 'var(--room-skill)',
 }
 
-/** 边视觉语义。dash 显式允许 undefined：exactOptionalPropertyTypes 下字面量表无需逐项删键。 */
+/** 边视觉语义。dash 为 undefined 画实线；同色同宽的三种弱关系只靠线型区分：
+ *  related 实线 / refines 点线（'2 3'）/ supports 长划线（'7 4'）。dash 显式允许
+ *  undefined：exactOptionalPropertyTypes 下字面量表无需逐项删键。 */
 type EdgeStyle = { color: string; dash?: string | undefined; width: number }
 /** 边样式表（导出给宿主面板的图例用，保证图例与画布同一色源）。 */
 export const EDGE_STYLE: Readonly<Record<string, EdgeStyle>> = {
   related:   { color: 'rgba(120, 130, 150, 0.6)',  dash: undefined, width: 1 },
-  refines:   { color: 'rgba(120, 130, 150, 0.6)',  dash: undefined, width: 1 },
-  supports:  { color: 'rgba(120, 130, 150, 0.6)',  dash: undefined, width: 1 },
+  refines:   { color: 'rgba(120, 130, 150, 0.6)',  dash: '2 3',     width: 1 },
+  supports:  { color: 'rgba(120, 130, 150, 0.6)',  dash: '7 4',     width: 1 },
   supersedes:{ color: 'rgba(91, 141, 239, 0.85)', dash: undefined, width: 1.8 },
   contradicts:{ color: 'rgba(226, 107, 134, 0.9)', dash: '4 4',     width: 1.4 },
 }
@@ -214,20 +217,33 @@ export function FloorplanMap({ nodes, onOpenRoom, t }: {
   t: CorridorT
 }): ReactElement {
   const [hoverKind, setHoverKind] = useState<string | null>(null)
+  // 键盘焦点所在的房间：与 hover 各自独立（鼠标悬 A、键盘在 B 互不覆盖），焦点环只认它。
+  const [focusedKind, setFocusedKind] = useState<string | null>(null)
   const boxes = useMemo(() => roomBoxes(nodes), [nodes])
 
   const renderRoom = (box: RoomBox): ReactElement => {
     const color = KIND_COLOR[box.kind] ?? 'var(--dsw-alias-label-tertiary)'
-    const hovered = hoverKind === box.kind
+    const focused = focusedKind === box.kind
+    const hot = hoverKind === box.kind || focused
     const filled = Math.min(box.count, ROOM_CAPACITY)
     const pipSize = 12
     const pipGap = 5
     const overflow = box.count > ROOM_CAPACITY ? box.count - ROOM_CAPACITY : 0
     return (
-      <g key={box.kind} onMouseEnter={() => { setHoverKind(box.kind) }}
+      <g key={box.kind} role="button" tabIndex={0}
+        aria-label={`${t('roomAria', { room: roomLabel(t, box.kind), n: box.count })} · ${t('enterToOpen')}`}
+        onKeyDown={event => { if (isActivationKey(event.key)) { event.preventDefault(); onOpenRoom(box.kind) } }}
+        onFocus={() => { setFocusedKind(box.kind) }}
+        onBlur={() => { setFocusedKind(prev => prev === box.kind ? null : prev) }}
+        onMouseEnter={() => { setHoverKind(box.kind) }}
         onMouseLeave={() => { setHoverKind(prev => prev === box.kind ? null : prev) }}
         onClick={() => onOpenRoom(box.kind)} style={{ cursor: 'pointer' }}>
-        {roomShell(box, color, hovered)}
+        {roomShell(box, color, hot)}
+        {/* 焦点环：比外壳四周外扩 3px、圆角同步 +3 保持同心；只画在键盘焦点上，别与 hover 混淆 */}
+        {focused && (
+          <rect x={box.x - 3} y={box.y - 3} width={box.w + 6} height={box.h + 6} rx={13}
+            fill="none" stroke="var(--dsw-alias-brand-primary)" strokeWidth={2} pointerEvents="none" />
+        )}
         {roomPlate(box, color, t)}
         {/* 桩位点阵：9 格，填充数 = 驻留数 */}
         {Array.from({ length: ROOM_CAPACITY }, (_, i) => (
@@ -249,8 +265,9 @@ export function FloorplanMap({ nodes, onOpenRoom, t }: {
 
   return (
     <div className={styles.mapWrap}>
+      {/* 房间在本图必可进（onOpenRoom 必传）→ svg 用 role="group"：img 会把子元素对读屏藏掉 */}
       <svg viewBox={`0 0 ${String(PLAN_W)} ${String(PLAN_H)}`} className={`${styles.map} ${styles.mapFloorplan}`}
-        preserveAspectRatio="xMidYMid meet" role="img" aria-label={t('corridorAria')} key={boxes.map(b => b.kind).join('-')}>
+        preserveAspectRatio="xMidYMid meet" role="group" aria-label={t('corridorAria')} key={boxes.map(b => b.kind).join('-')}>
         {/* 外墙 */}
         <rect x={6} y={6} width={PLAN_W - 12} height={PLAN_H - 12} rx={14}
           fill="var(--dsw-alias-bg-base)" stroke="var(--dsw-alias-border-l2)" strokeWidth={1.5} />
@@ -260,6 +277,7 @@ export function FloorplanMap({ nodes, onOpenRoom, t }: {
         {boxes.map(renderRoom)}
         {hallLabel(t)}
       </svg>
+      <p className={styles.visibleHint}>{t('corridorKeyboardHint')}</p>
     </div>
   )
 }
@@ -390,6 +408,9 @@ export function CorridorMap(props: CorridorMapProps): ReactElement {
   const { scope, nodes, edges, onSelect, selectedId, t, onOpenRoom } = props
   const [hoverId, setHoverId] = useState<string | null>(null)
   const [hoverRoom, setHoverRoom] = useState<string | null>(null)
+  // 键盘焦点（与 hover 独立，互不覆盖）：房间焦点环看 focusedRoom，记忆点加粗描边看 focusedId。
+  const [focusedRoom, setFocusedRoom] = useState<string | null>(null)
+  const [focusedId, setFocusedId] = useState<string | null>(null)
   const boxes = useMemo(() => roomBoxes(nodes), [nodes])
   const positions = useMemo(() => layoutGraph(nodes, boxes), [nodes, boxes])
   const posMap = useMemo(() => new Map(positions.map(p => [p.id, p])), [positions])
@@ -411,6 +432,8 @@ export function CorridorMap(props: CorridorMapProps): ReactElement {
   }, [hoverId, neighborMap])
   const isFaded = (nId: string): boolean => hoverId !== null && nId !== hoverId && !(hoverNeighbors?.has(nId) ?? false)
   const isEdgeHighlighted = (e: CorridorEdge): boolean => hoverId !== null && (e.from === hoverId || e.to === hoverId)
+  // 图里有没有可键盘操作的元素：决定 svg 根的 role（group 保留子元素对读屏可见）与键盘提示是否输出。
+  const keyboardable = onOpenRoom !== undefined || onSelect !== undefined
 
   if (nodes.length === 0) {
     return <div className={styles.empty}>{t('corridorEmpty')}</div>
@@ -418,8 +441,9 @@ export function CorridorMap(props: CorridorMapProps): ReactElement {
 
   return (
     <div className={styles.mapWrap}>
+      {/* svg 根随可操作性切 role：有房间/记忆点可点时用 group（img 会把子元素对读屏藏掉） */}
       <svg viewBox={`0 0 ${String(PLAN_W)} ${String(PLAN_H)}`} className={`${styles.map} ${styles.mapFloorplan}`}
-        preserveAspectRatio="xMidYMid meet" role="img" aria-label={t('corridorAria')} key={scope}>
+        preserveAspectRatio="xMidYMid meet" role={keyboardable ? 'group' : 'img'} aria-label={t('corridorAria')} key={scope}>
         {/* 外墙 */}
         <rect x={6} y={6} width={PLAN_W - 12} height={PLAN_H - 12} rx={14}
           fill="var(--dsw-alias-bg-base)" stroke="var(--dsw-alias-border-l2)" strokeWidth={1.5} />
@@ -428,13 +452,27 @@ export function CorridorMap(props: CorridorMapProps): ReactElement {
         {/* 房间外壳 + 门牌（与平面图同款） */}
         {boxes.map(box => {
           const color = KIND_COLOR[box.kind] ?? 'var(--dsw-alias-label-tertiary)'
-          const hovered = hoverRoom === box.kind
+          const openable = onOpenRoom !== undefined
+          const focused = openable && focusedRoom === box.kind
+          const hot = hoverRoom === box.kind || focused
           return (
-            <g key={box.kind} onMouseEnter={() => { setHoverRoom(box.kind) }}
+            <g key={box.kind}
+              role={openable ? 'button' : undefined}
+              tabIndex={openable ? 0 : undefined}
+              aria-label={openable ? `${t('roomAria', { room: roomLabel(t, box.kind), n: box.count })} · ${t('enterToOpen')}` : undefined}
+              onKeyDown={openable ? (event => { if (isActivationKey(event.key)) { event.preventDefault(); onOpenRoom?.(box.kind) } }) : undefined}
+              onFocus={openable ? () => { setFocusedRoom(box.kind) } : undefined}
+              onBlur={openable ? () => { setFocusedRoom(prev => prev === box.kind ? null : prev) } : undefined}
+              onMouseEnter={() => { setHoverRoom(box.kind) }}
               onMouseLeave={() => { setHoverRoom(prev => prev === box.kind ? null : prev) }}
               onClick={() => onOpenRoom?.(box.kind)}
-              style={{ cursor: onOpenRoom === undefined ? 'default' : 'pointer' }}>
-              {roomShell(box, color, hovered)}
+              style={{ cursor: openable ? 'pointer' : 'default' }}>
+              {roomShell(box, color, hot)}
+              {/* 焦点环与平面图同款：外壳四周外扩 3px、圆角同步 +3 保持同心；pointerEvents 让它不截鼠标 */}
+              {openable && focused && (
+                <rect x={box.x - 3} y={box.y - 3} width={box.w + 6} height={box.h + 6} rx={13}
+                  fill="none" stroke="var(--dsw-alias-brand-primary)" strokeWidth={2} pointerEvents="none" />
+              )}
               {roomPlate(box, color, t)}
             </g>
           )
@@ -473,19 +511,28 @@ export function CorridorMap(props: CorridorMapProps): ReactElement {
           const color = KIND_COLOR[n.kind] ?? 'var(--dsw-alias-label-tertiary)'
           const isSelected = selectedId === n.id
           const isHovered = hoverId === n.id
+          const selectable = onSelect !== undefined
+          const isFocused = focusedId === n.id
           const faded = isFaded(n.id)
           return (
             <g key={n.id} data-node-id={n.id} className={styles.node} transform={`translate(${String(n.x)} ${String(n.y)})`}
               style={{ opacity: faded ? 0.2 : 1, transition: 'opacity 200ms ease', animationDelay: `${String(Math.min(index, 24) * 24)}ms` }}
+              role={selectable ? 'button' : undefined}
+              tabIndex={selectable ? 0 : undefined}
+              aria-label={selectable ? `${n.title}（${roomLabel(t, n.kind)} / ${statusLabel(t, n.status)}） · ${t('enterToView')}` : undefined}
+              onKeyDown={selectable ? (event => { if (isActivationKey(event.key)) { event.preventDefault(); onSelect?.(n.id) } }) : undefined}
+              onFocus={selectable ? () => { setFocusedId(n.id) } : undefined}
+              onBlur={selectable ? () => { setFocusedId(prev => prev === n.id ? null : prev) } : undefined}
               onMouseEnter={() => { setHoverId(n.id) }}
               onMouseLeave={() => { setHoverId(prev => prev === n.id ? null : prev) }}
               onClick={() => onSelect?.(n.id)}>
-              {(isHovered || isSelected) && (
+              {(isHovered || isSelected || isFocused) && (
                 <circle r={String(n.r + 5)} fill={color} fillOpacity={0.22} />
               )}
+              {/* 焦点与选中同用品牌色描边，焦点更粗（2.5）以区别于单纯 hover（1.5 / 本色） */}
               <circle r={String(n.r)} fill={color} fillOpacity={n.status === 'active' ? 0.9 : 0.45}
-                stroke={isSelected ? 'var(--dsw-alias-brand-primary)' : isHovered ? color : 'rgba(255,255,255,0.9)'}
-                strokeWidth={isSelected ? 2 : isHovered ? 1.5 : 1}
+                stroke={isSelected || isFocused ? 'var(--dsw-alias-brand-primary)' : isHovered ? color : 'rgba(255,255,255,0.9)'}
+                strokeWidth={isFocused ? 2.5 : isSelected ? 2 : isHovered ? 1.5 : 1}
                 style={{ transition: 'stroke 160ms ease, stroke-width 160ms ease' }}>
                 <title>{`${n.title}（${roomLabel(t, n.kind)} / ${statusLabel(t, n.status)}）`}</title>
               </circle>
@@ -520,6 +567,7 @@ export function CorridorMap(props: CorridorMapProps): ReactElement {
           </text>
         )}
       </svg>
+      {keyboardable && <p className={styles.visibleHint}>{t('corridorKeyboardHint')}</p>}
     </div>
   )
 }

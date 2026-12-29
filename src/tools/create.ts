@@ -1,5 +1,5 @@
 /**
- * 23 个 engram_ 工具的定义与执行器。工具 schema 保持窄参数；
+ * 24 个 engram_ 工具的定义与执行器。工具 schema 保持窄参数；
  * scope 决定读写哪个分库；嵌入缺失时检索结果显式标记降级。
  * @module @kenz1117/dsh-engram/tools/create
  */
@@ -12,6 +12,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { updateMemory } from '../application/memory-commands.ts'
 import { distillMemories } from '../flywheel/distill.ts'
 import { reflectObservations } from '../consolidation/reflect.ts'
+import { consolidateOnce } from '../consolidation/runner.ts'
 import { writeMirror } from '../mirror/markdown.ts'
 import type { EmbedderHandle } from '../embedder/interface.ts'
 import { parseJsonArray, routeFromEvents } from '../llm/client.ts'
@@ -19,7 +20,7 @@ import type { LlmRoute } from '../llm/client.ts'
 import type { EngramStore } from '../store/interface.ts'
 import { embedImportedRecords, parseImportData, parseMarkdownExport } from '../store/import.ts'
 import { parseEntityMentions } from '../ingest/hook.ts'
-import type { EngramKind, EngramScope, EntityId, EntityMention, ExportData, FactRecord, FactWriteInput, ImageryLabel, MemoryId } from '../types.ts'
+import type { EngramKind, EngramScope, EntityId, EntityMention, ExportData, FactRecord, FactWriteInput, ImageryLabel, MemoryId, ReviewView } from '../types.ts'
 import type { MemoryRecord, SearchHit } from '../types.ts'
 import { EPISODE_PROXIMITY_MS_DEFAULT, EPISODE_TIMELINE_LIMIT_DEFAULT, EngramError, asEntityId, asFactId, asMemoryId, normalizeEntityName } from '../types.ts'
 import { packageRoot } from '../registry/root.ts'
@@ -69,6 +70,13 @@ export interface ToolDeps {
   readonly queryRewrite: boolean
   /** 导出文件目录（engram_export 写入）。 */
   readonly exportDir: string
+  /**
+   * 整理的衰减判准，与定时器同源（#99）：engram_consolidate 用它们跑手动整理，
+   * 用户改过 decayAfterDays / decayImportanceBelow 时与每日自动整理才是一套口径。
+   * 缺省 = runConsolidation 的内置判准（30 天 / 0.3）。
+   */
+  readonly decayAfterDays?: number
+  readonly decayImportanceBelow?: number
   /**
    * Язык текстов, которые формирует плагин (имена комнат, сообщения инструментов).
    * Приходит из разобранной конфигурации: «auto» там уже развёрнут в язык системы.
@@ -293,8 +301,8 @@ async function rewriteQueries(deps: ToolDeps, exec: ToolRunContext, query: strin
 }
 
 /**
- * 构造 23 个工具定义（engram_save/search/facts/assess/timeline/episode_timeline/update/forget/report/review/review_queue/
- * stats/export/import/distill/reflect/examine/neighbors/tour/audit_forgotten/ingest_history/profile_edit/language_guide）。
+ * 构造 24 个工具定义（engram_save/search/facts/assess/timeline/episode_timeline/update/forget/report/review/review_queue/
+ * stats/export/import/distill/reflect/examine/neighbors/tour/audit_forgotten/ingest_history/profile_edit/language_guide/consolidate）。
  * @param baseDeps - 分库打开器、嵌入器、辅助 LLM、导出目录。
  * @returns 可直接 register 的工具定义数组（execute 已绑定会话 cwd 的项目宫殿路由）。
  */
@@ -1438,7 +1446,7 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
     description: message('tool.reviewDescription'),
     parameters: {
       id: { type: 'string', required: true, description: message('tool.idDescription') },
-      scope: { type: 'string', enum: ['user', 'project', 'shared'], description: message('tool.entryScopeDescription') },
+      scope: { type: 'string', enum: ['user', 'project', 'shared'], description: message('tool.reviewScopeDescription') },
     },
     output: {
       schema: { type: 'object', additionalProperties: false, properties: { text: { type: 'string', required: true } } },
@@ -1446,8 +1454,14 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
     },
     async execute(args) {
       const input = args as { id: string; scope?: unknown }
-      const store = await deps.openStore(scopeOf(input.scope, 'project'))
-      const view = await store.review(input.id as never)
+      // 与 engram_review_queue 的默认聚合口径对齐：未传 scope 时按 id 逐库查找（id 全局唯一）；
+      // 显式传 scope 时只查指定库。
+      let view: ReviewView | undefined
+      for (const scope of scopesOf(input.scope)) {
+        const store = await deps.openStore(scope)
+        view = await store.review(input.id as never)
+        if (view !== undefined) break
+      }
       if (view === undefined) return { text: message('tool.reviewNotFound', { id: input.id }) }
       const record = view.record
       const source = record.sourceSessionId === null
@@ -2128,7 +2142,39 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
     },
   })
 
-  const tools = [save, search, factsTool, assess, timeline, episodeTimeline, update, forget, report, reviewQueue, review, stats, exportTool, importTool, distill, reflect, examine, neighborsTool, tour, auditForgotten, ingestHistory, profileEdit, languageGuide]
+  // 手动整理（#99）：与定时器、面板共用 consolidateOnce——同一把进程内锁、同一套
+  // 「无变更就跳过」与衰减判准。缺省不 force：模型不该在会话中间无缘无故让宿主
+  // 主线程被占十几秒（#64），描述里写明只在用户明确要求时调用。
+  const consolidate = defineTool({
+    name: 'engram_consolidate',
+    description: message('tool.consolidateDescription'),
+    parameters: {
+      scope: { type: 'string', enum: ['user', 'project', 'shared'], description: message('tool.consolidateScopeDescription') },
+      force: { type: 'boolean', description: message('tool.consolidateForceDescription') },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: { text: { type: 'string', required: true } } },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args) {
+      const input = args as { scope?: unknown; force?: unknown }
+      const outcome = await consolidateOnce(
+        { openStore: deps.openStore, embedder: deps.embedder, decayAfterDays: deps.decayAfterDays, decayImportanceBelow: deps.decayImportanceBelow },
+        { scope: scopeOf(input.scope, 'user'), force: input.force === true },
+      )
+      if (outcome.ran) {
+        return { text: message('tool.consolidateDone', {
+          scope: outcome.scope, archived: outcome.report.archived, merged: outcome.report.merged, skipped: outcome.report.skipped, ms: outcome.report.tookMs,
+        }) }
+      }
+      if (outcome.reason === 'busy') {
+        return { text: message('tool.consolidateBusy', { scope: outcome.busyScope, seconds: Math.max(1, Math.round(outcome.busyForMs / 1000)) }) }
+      }
+      return { text: message('tool.consolidateNoChange', { scope: outcome.scope }) }
+    },
+  })
+
+  const tools = [save, search, factsTool, assess, timeline, episodeTimeline, update, forget, report, reviewQueue, review, stats, exportTool, importTool, distill, reflect, examine, neighborsTool, tour, auditForgotten, ingestHistory, profileEdit, languageGuide, consolidate]
   // 执行前把该会话的 cwd 放进 ALS 上下文：project scope 的分库解析据此归属（并发会话互不串味）。
   return tools.map(tool => ({
     ...tool,

@@ -116,7 +116,7 @@ const llmDouble = {
 }
 
 const EXPECTED_TOOLS = [
-  'engram_assess', 'engram_audit_forgotten', 'engram_distill', 'engram_episode_timeline', 'engram_examine',
+  'engram_assess', 'engram_audit_forgotten', 'engram_consolidate', 'engram_distill', 'engram_episode_timeline', 'engram_examine',
   'engram_export', 'engram_facts', 'engram_forget', 'engram_import', 'engram_ingest_history', 'engram_language_guide',
   'engram_neighbors', 'engram_profile_edit',
   'engram_reflect', 'engram_report', 'engram_review', 'engram_review_queue', 'engram_save', 'engram_search', 'engram_stats',
@@ -258,7 +258,7 @@ async function rawPost(port: number, path: string, raw: string): Promise<{ statu
 }
 
 describe('dsh-engram real Loader composition', () => {
-  it('装载后 23 个工具可见，engram 行卸载后消失', { timeout: 60_000 }, async () => {
+  it('装载后 24 个工具可见，engram 行卸载后消失', { timeout: 60_000 }, async () => {
     const loaded = await loadComposition()
     const names = () => loaded.tools.schemas().map(schema => schema.name)
     for (const expected of EXPECTED_TOOLS) {
@@ -266,7 +266,7 @@ describe('dsh-engram real Loader composition', () => {
     }
     expect(names().filter(name => name.startsWith('engram_'))).toHaveLength(EXPECTED_TOOLS.length)
 
-    // HMR 安全：卸载 engram 行后 23 个工具全部释放（tools 服务仍在，其余工具不受影响）。
+    // HMR 安全：卸载 engram 行后 24 个工具全部释放（tools 服务仍在，其余工具不受影响）。
     const entry = [...loaded.loader.entries()]
       .find(candidate => candidate.options.name === '@kenz1117/dsh-engram')
     expect(entry).toBeDefined()
@@ -294,7 +294,7 @@ describe('dsh-engram real Loader composition', () => {
     expect(names).toHaveLength(0)
   })
 
-  it('tools 未写：仍是全部 23 个工具（默认向后兼容，#65）', { timeout: 60_000 }, async () => {
+  it('tools 未写：仍是全部 24 个工具（默认向后兼容，#65）', { timeout: 60_000 }, async () => {
     const loaded = await loadComposition()
     const names = loaded.tools.schemas().map(schema => schema.name).filter(name => name.startsWith('engram_'))
     expect(names).toHaveLength(EXPECTED_TOOLS.length)
