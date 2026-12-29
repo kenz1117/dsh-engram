@@ -24,7 +24,7 @@ import { mkdir } from 'node:fs/promises'
 import { loadEngineModule, resolveEngine } from './engine.ts'
 import type { EngineEnv } from './engine.ts'
 import { createFsModelCache } from './engine-cache.ts'
-import { recordEmbedAttempt } from './stats.ts'
+import { trackEmbedAttempt } from './stats.ts'
 import { message } from '../i18n/messages.ts'
 import { EngramError } from '../types.ts'
 import type { EngramEmbedder } from './interface.ts'
@@ -136,24 +136,16 @@ export async function createLocalEmbedder(
       async embed(texts) {
         if (texts.length === 0) return []
         // 计数与推理收在同一个队列任务里：排队中的调用还没发生，不算尝试。
-        return runSerial(chain, async () => {
-          recordEmbedAttempt(false)
+        return runSerial(chain, () => trackEmbedAttempt(async () => {
+          const output = await extractor([...texts], { pooling: spec.pooling, normalize: true })
           try {
-            const output = await extractor([...texts], { pooling: spec.pooling, normalize: true })
-            try {
-              const lists = output.tolist()
-              return lists.map(list => new Float32Array(list))
-            } finally {
-              // wasm 内存不会自动回收：输出必须显式 dispose，长跑回填才不会一路涨。
-              output.dispose?.()
-            }
-          } catch (error) {
-            // 失败可见性（issue #60）：队列吞掉的是链上的异常镜像，这里先把
-            // 真实错误记进计数器，再原样抛给调用方。
-            recordEmbedAttempt(true, error)
-            throw error
+            const lists = output.tolist()
+            return lists.map(list => new Float32Array(list))
+          } finally {
+            // wasm 内存不会自动回收：输出必须显式 dispose，长跑回填才不会一路涨。
+            output.dispose?.()
           }
-        })
+        }))
       },
       // 管线由模块级 cached 持有；close 仅解除本实例引用，不销毁共享权重。
       close: async () => {
