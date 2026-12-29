@@ -1,20 +1,25 @@
 /**
- * Memory 工作面 · Records：陈展列表（筛选 / 分页 / 批量遗忘与恢复 / 行内展开入口）。
+ * Memory 工作面 · Records：陈展列表（筛选 / 加载更多 / 可撤销的批量遗忘与恢复 / 行内展开入口）。
+ * 到期筛选由服务端 list 的 due=1 直出（口径同 review-due），不再页内过滤到期 id；
+ * 分页是「加载更多」——一次请求拉全量前 N 条（limit = 20 × 已加载页数，上限 500）；
+ * 页数与勾选放会话仓（useTabState），切页签回来还在。
  * 本面板自己拥有查询状态与列表请求——数据只在 Memory·Records 打开时才拉，
  * 其它工作面不再为一份看不见的列表付请求代价。
  * @module @kenz1117/dsh-engram/client/views/memory/RecordsPanel
  */
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef } from 'react'
 import type { ReactElement } from 'react'
 import styles from '../../panel.module.css'
-import { api } from '../../rpc.ts'
 import { useQuery } from '../../query/useQuery.ts'
 import { useDebouncedValue } from '../../ui/useDebouncedValue.ts'
+import { listLimit, loadMoreView } from '../../ui/loadMore.ts'
+import { useReversibleOps } from '../../ui/useReversibleOps.ts'
+import { useTabState } from '../../ui/useTabState.ts'
 import { usePersistedState, usePersistedString } from '../../UiStorage.ts'
 import { EmptyState, kindLabel, KINDS, roomPillClass, type T } from '../../ui/panel-kit.tsx'
 import { FailureNotice } from '../../ui/FailureNotice.tsx'
-import { fmtTime, type ListResult, type MemoryRow, PAGE_SIZE, relTime, SCOPE_KEY, sourceLabel, STATUS_HINT_KEY, STATUS_KEY } from '../../ui/model.ts'
+import { fmtTime, type ListResult, type MemoryRow, LOAD_MORE_CAP, PAGE_SIZE, relTime, SCOPE_KEY, sourceLabel, STATUS_HINT_KEY, STATUS_KEY } from '../../ui/model.ts'
 import type { ToastController } from '../../Toast.tsx'
 
 /** 外部对列表过滤的请求（角标「今日到期」、Atlas 房间跳转）。 */
@@ -30,8 +35,6 @@ export interface RecordsPanelProps {
   readonly project: string | null
   /** 面板级重载信号：任何写操作后 +1，列表重新拉取。 */
   readonly reloadTick: number
-  /** 今日到期的条目 id 集合（复习调度今天到期；页内过滤用）。 */
-  readonly dueIds: ReadonlySet<string>
   /** 打开行内展开（review / edit）。 */
   readonly onToggle: (record: MemoryRow, kind: 'review' | 'edit') => void
   /** 写操作完成后的回调：让总览遥测等跟着重取。 */
@@ -44,7 +47,7 @@ export interface RecordsPanelProps {
 }
 
 export function RecordsPanel({
-  t, scope, project, reloadTick, dueIds, onToggle, onChanged, toast, request, onRequestApplied,
+  t, scope, project, reloadTick, onToggle, onChanged, toast, request, onRequestApplied,
 }: RecordsPanelProps): ReactElement {
   /** 库顶 status / kind / q 过滤器（持久化）。 */
   const [status, setStatus] = usePersistedState<string>('library.status', 'all', ['all', 'active', 'archived', 'forgotten'])
@@ -52,89 +55,78 @@ export function RecordsPanel({
   const [q, setQ] = usePersistedString('library.q', '')
   /** 排序：time = 开馆时间倒序；tour = 固定巡游路线桩位顺序。 */
   const [sort, setSort] = usePersistedState<'time' | 'tour'>('library.sort', 'time', ['time', 'tour'])
-  /** 今日到期筛选：只显示复习调度今天到期的条目。 */
-  const [dueOnly, setDueOnly] = useState(false)
-  const [offset, setOffset] = useState(0)
+  /** 今日到期筛选（持久化）：布尔经 'true' / 'false' 字符串进 localStorage，与 status/kind 同法。 */
+  const [dueRaw, setDueRaw] = usePersistedState<'false' | 'true'>('library.due', 'false', ['false', 'true'])
+  const dueOnly = dueRaw === 'true'
+  /**
+   * 已加载页数（会话仓，切页签回来还在）：limit = 20 × 页数、一次拉全量前 N 条，不做
+   * offset 追加——追加在两次请求之间有新记忆写入时会重复或漏条，写操作后的整块重载
+   * 也会把已加载的页折叠回去；单请求方案天然免疫这两类错位。
+   */
+  const [pages, setPages] = useTabState('records.pages', () => 1)
   /** U10：搜索词防抖 250ms——查询路径依赖防抖值，输入框仍由原文受控。 */
   const debouncedQ = useDebouncedValue(q, 250)
-  // 列表查询迁 useQuery（0.13.25）：scope/status/kind/防抖 q/sort/offset 全在路径里，
+  // 列表查询迁 useQuery（0.13.25）：scope/status/kind/防抖 q/sort 全在路径里，due=1 由
+  // 服务端直接筛到期（口径同 review-due，排序最逾期在前；旧方案只过滤前 50 个 id，多则漏），
   // reloadTick 走 rev 重载信号（写操作后父级 bump），total 为 0 判空态；
   // project 选择器由缓存键自动并入（不进路径/依赖），路径里不再拼 tick。
   // q 保留原文（输入法/词组中间空格），只在请求边界 trim——trim 过早会让含空格查询永远打不出来。
+  const limit = listLimit(pages, PAGE_SIZE, LOAD_MORE_CAP)
   const listParams = new URLSearchParams({
-    scope, status, kind, redacted: 'all', limit: String(PAGE_SIZE), offset: String(offset),
+    scope, status, kind, redacted: 'all', limit: String(limit), offset: '0',
   })
+  if (dueOnly) listParams.set('due', '1')
   if (debouncedQ.trim() !== '') listParams.set('q', debouncedQ.trim())
   if (sort === 'tour') listParams.set('sort', 'tour')
   const listQ = useQuery<ListResult>(`list?${listParams.toString()}`, {
     rev: reloadTick,
     isEmpty: data => data.total === 0,
-    // 翻页 / 换筛选时先显示上一页，不闪骨架屏（与迁移前行为一致）。
+    // 加载更多 / 换筛选时先显示上一份数据，不闪骨架屏（与迁移前行为一致）。
     keepPreviousData: true,
   })
   const list = listQ.data ?? null
-  /** U7：批量/单条操作进行中（`${mode}`），期间禁用动作按钮、忽略重复点击。 */
-  const [mutationBusy, setMutationBusy] = useState(false)
-  /** U9：列表滚动容器（.panelBody），翻页后回顶。 */
-  const bodyRef = useRef<HTMLDivElement | null>(null)
-  /** 批量选择：条目 id 集合（scope/过滤/翻页/搜索变更时清空）。 */
-  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set())
-  /** 批量遗忘的两段式确认。 */
-  const [confirmForget, setConfirmForget] = useState(false)
+  // 忘记 / 恢复走可逆操作（B3）：成功后 hook 自己弹带「撤销」的 toast（8 秒）并通知刷新，
+  // 部分失败的计数 toast 也在 hook 里——本面板只管喂 targets 与禁用按钮。
+  const ops = useReversibleOps({ t, toast, onChanged })
+  /** 批量选择：条目 id 集合（会话仓：切页签回来还在；scope/过滤/搜索变更时清空）。 */
+  const [selected, setSelected] = useTabState<ReadonlySet<string>>('records.selected', () => new Set<string>())
 
   /** 切换 scope 或项目分库时回到第 1 页并清掉跨库无意义的选择态。 */
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scope/project 是分库边界——换库必须回到第 1 页并清空跨库选择
+  // 挂载首跑不算换库：pages / selected 是会话仓状态，首跑清空会把「切页签回来还在」
+  // 洗掉。上次的库记进 ref，与当前不同才重置；换库发生在面板外（切工作区后再进本页）
+  // 由宿主 dropTabStateByPrefix('records.') 兜底。
+  const lastLibrary = useRef({ scope, project })
   useEffect(() => {
-    setOffset(0)
+    const held = lastLibrary.current
+    if (held.scope === scope && held.project === project) return
+    lastLibrary.current = { scope, project }
+    setPages(1)
     setSelected(new Set())
-    setConfirmForget(false)
-  }, [scope, project])
+  }, [scope, project, setPages, setSelected])
 
   /** 外部请求（角标 / 房间跳转）落地到过滤条件。 */
   useEffect(() => {
     if (request === null) return
-    if (request.kind === 'due') setDueOnly(true)
-    else setKind(request.value)
-    setOffset(0)
+    if (request.kind === 'due') {
+      setDueRaw('true')
+      // 到期口径只含启用中的记忆：状态筛停在 archived / forgotten 会出现误导人的「队列是空的」。
+      if (status === 'archived' || status === 'forgotten') setStatus('all')
+    } else {
+      setKind(request.value)
+    }
+    setPages(1)
     setSelected(new Set())
     onRequestApplied()
-  }, [request, onRequestApplied, setKind])
+  }, [request, onRequestApplied, setKind, setDueRaw, setStatus, setPages, setSelected, status])
 
-  // U9：total 缩水（如批量遗忘后）时 offset 可能指到最后一页之外——夹回最后一个有效页首，
-  // 消灭「第 2 / 1 页 + 暂无记忆」的鬼页。
-  useEffect(() => {
-    if (list === null) return
-    const lastPageStart = Math.max(0, (Math.ceil(Math.max(list.total, 1) / PAGE_SIZE) - 1) * PAGE_SIZE)
-    if (offset > lastPageStart) setOffset(lastPageStart)
-  }, [list, offset])
+  // U9 的鬼页夹回与「翻页回顶」随 offset 分页一起退役：加载更多永远从第 0 条拉全量前
+  // N 条，total 缩水只会让下一次请求少拿，不存在「页首越界」的鬼页；内容追加也不需要回顶。
 
-  // U9：翻页后回到列表顶部（只在容器可达时做，不引入全局 DOM 查询）。
-  // biome-ignore lint/correctness/useExhaustiveDependencies: offset 只作触发器——页码变化时滚回顶部，函数体不需要读它
-  useEffect(() => {
-    bodyRef.current?.closest(`.${styles.panelBody}`)?.scrollTo({ top: 0 })
-  }, [offset])
-
-  /** 单条遗忘/恢复（U7：进行中忽略重复点击）。 */
-  const act = (route: string, record: MemoryRow): void => {
-    if (mutationBusy) return
-    setMutationBusy(true)
-    api(route, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: record.id, scope: record.scope }),
-    })
-      .then(onChanged)
-      .catch((actError: Error) => { toast.push('error', actError.message) })
-      .finally(() => { setMutationBusy(false) })
-  }
-
-  const allRecords = list?.records ?? []
-  // 「今日到期」筛选是页内视图过滤（复习调度今天到期的 id 白名单）；分页仍按库内全量计算。
-  const pageRecords = dueOnly ? allRecords.filter(record => dueIds.has(record.id)) : allRecords
-  const selectedRecords = pageRecords.filter(record => selected.has(record.id))
+  const records = list?.records ?? []
+  const selectedRecords = records.filter(record => selected.has(record.id))
   const forgetable = selectedRecords.filter(record => record.status === 'active').length
   const restorable = selectedRecords.length - forgetable
-  const allSelected = pageRecords.length > 0 && pageRecords.every(record => selected.has(record.id))
+  const allSelected = records.length > 0 && records.every(record => selected.has(record.id))
 
   const toggleSelect = (id: string): void => {
     setSelected(current => {
@@ -145,57 +137,43 @@ export function RecordsPanel({
     })
   }
 
-  const clearSelection = (): void => { setSelected(new Set()); setConfirmForget(false) }
+  const clearSelection = (): void => { setSelected(new Set()) }
 
   const toggleAllPage = (): void => {
     setSelected(current => {
       const next = new Set(current)
-      if (allSelected) for (const record of pageRecords) next.delete(record.id)
-      else for (const record of pageRecords) next.add(record.id)
+      if (allSelected) for (const record of records) next.delete(record.id)
+      else for (const record of records) next.add(record.id)
       return next
     })
   }
 
   /**
-   * 批量执行：逐条调单条 API（回环毫秒级），单条失败不阻塞其余；完成即刷新并清空选择。
-   * U7：allSettled 的失败结果不再吞掉——数一数拒绝条数，弹一条失败计数 toast。
+   * 批量执行可逆操作（B3）：forget 只喂启用中的、restore 只喂非启用中的；点按钮立即执行，
+   * 误操作靠 toast 里的 8 秒「撤销」兜底，不再走两段式确认。成功 / 失败的 toast 与
+   * onChanged 都在 ops 里，这里只负责收尾清空选择。
    */
   const runBatch = (mode: 'forget' | 'restore'): void => {
-    if (mutationBusy) return
-    const targets = mode === 'forget'
+    const targets = (mode === 'forget'
       ? selectedRecords.filter(record => record.status === 'active')
       : selectedRecords.filter(record => record.status !== 'active')
+    ).map(record => ({ id: record.id, scope: record.scope }))
     if (targets.length === 0) return
-    setMutationBusy(true)
-    void Promise.allSettled(targets.map(target => api(mode, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: target.id, scope: target.scope }),
-    }))).then(results => {
-      const failed = results.filter(result => result.status === 'rejected').length
-      if (failed > 0) toast.push('error', t('batchFailedSome', { failed, total: targets.length }))
-      clearSelection()
-      onChanged()
-    }).finally(() => { setMutationBusy(false) })
+    const run = mode === 'forget' ? ops.forget : ops.restore
+    void run(targets).then(() => { clearSelection() })
   }
 
-  const armBatchForget = (): void => {
-    // 确认态保持到用户点击确认执行或清空选择，不做自动复位（3 秒窗口曾导致执行落空）。
-    if (confirmForget) { runBatch('forget'); return }
-    setConfirmForget(true)
-  }
-
-  const page = Math.floor(offset / PAGE_SIZE) + 1
-  const pages = list === null ? 1 : Math.max(1, Math.ceil(list.total / PAGE_SIZE))
+  /** 底部提示区三态：全部已显示 / 还能加载 / 已到单请求上限。 */
+  const view = loadMoreView(records.length, list?.total ?? 0, limit, LOAD_MORE_CAP)
 
   return (
-    <div ref={bodyRef}>
+    <div>
       {/* v0.8.9 工具行收进工具条卡;房间 chips 仍单独一行。 */}
       <div className={styles.toolbarCard}>
         <span className={styles.searchBox}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="M16.5 16.5 L21 21" /></svg>
           <input className={`${styles.input} ${styles.search}`} placeholder={t('searchPlaceholder')} value={q}
-            onChange={event => { setQ(event.target.value); setOffset(0); clearSelection() }} />
+            onChange={event => { setQ(event.target.value); setPages(1); clearSelection() }} />
         </span>
         <div className={styles.segGroup}>
           {([
@@ -209,19 +187,27 @@ export function RecordsPanel({
               className={status === value ? `${styles.segItem} ${styles.on}` : styles.segItem}
               aria-pressed={status === value}
               aria-label={label} title={hint}
-              onClick={() => { setStatus(value); setOffset(0); clearSelection() }}>
+              onClick={() => { setStatus(value); setPages(1); clearSelection() }}>
               {label}
             </button>
           ))}
         </div>
         {/* 复习调度今天到期的条目（消费者是 agent，这里只做观测筛选）。
-            单独一个按钮不嵌 .segGroup（没有玻璃指示器可滑动）；用 .chip/.chipOn 的视觉语言
-            让激活态有清晰品牌色提示，跟其他激活态一致。悬浮说明写明「agent 自动处理、
-            你无需操作」——旧措辞「今日到期」看着像待办，制造焦虑（#61）。 */}
+            服务端 due=1 直出到期集合（口径同 review-due）；单独一个按钮不嵌 .segGroup
+            （没有玻璃指示器可滑动）；用 .chip/.chipOn 的视觉语言让激活态有清晰品牌色
+            提示。悬浮说明写明「agent 自动处理、你无需操作」——旧措辞「今日到期」看着
+            像待办，制造焦虑（#61）。 */}
         <button type="button" aria-pressed={dueOnly}
           className={dueOnly ? `${styles.chip} ${styles.chipOn}` : styles.chip}
           title={t('hintDue')} aria-label={t('hintDue')}
-          onClick={() => { setDueOnly(!dueOnly); setOffset(0); clearSelection() }}>
+          onClick={() => {
+            const next = !dueOnly
+            setDueRaw(next ? 'true' : 'false')
+            // 到期口径只含启用中的记忆：状态筛停在 archived / forgotten 时打开队列，会落到误导人的空态。
+            if (next && (status === 'archived' || status === 'forgotten')) setStatus('all')
+            setPages(1)
+            clearSelection()
+          }}>
           {t('filterDueToday')}
         </button>
         <div className={styles.segGroup}>
@@ -230,7 +216,7 @@ export function RecordsPanel({
               className={sort === value ? `${styles.segItem} ${styles.on}` : styles.segItem}
               aria-pressed={sort === value}
               aria-label={label} title={hint}
-              onClick={() => { setSort(value); setOffset(0); clearSelection() }}>
+              onClick={() => { setSort(value); setPages(1); clearSelection() }}>
               {label}
             </button>
           ))}
@@ -245,7 +231,7 @@ export function RecordsPanel({
         ] as const).map(([value, label]) => (
           <button key={value} type="button" aria-pressed={kind === value}
             className={kind === value ? `${styles.chip} ${styles.chipOn}` : styles.chip}
-            onClick={() => { setKind(value); setOffset(0); clearSelection() }}>
+            onClick={() => { setKind(value); setPages(1); clearSelection() }}>
             {label}
           </button>
         ))}
@@ -262,13 +248,13 @@ export function RecordsPanel({
           <button type="button" className={styles.button} onClick={toggleAllPage}>
             {allSelected ? t('deselectAll') : t('selectAll')}
           </button>
-          <button type="button" className={styles.button} disabled={restorable === 0 || mutationBusy}
+          <button type="button" className={styles.button} disabled={restorable === 0 || ops.busy}
             onClick={() => runBatch('restore')}>{t('batchRestore', { n: restorable })}</button>
-          <button type="button"
-            className={confirmForget ? `${styles.button} ${styles.danger}` : styles.button}
-            disabled={forgetable === 0 || mutationBusy}
-            onClick={armBatchForget}>
-            {confirmForget ? t('batchForgetConfirm', { n: forgetable }) : t('batchForget', { n: forgetable })}
+          {/* 不再两段式确认：立即执行，误点靠 toast 里的 8 秒「撤销」救回（B3 方案既定）。 */}
+          <button type="button" className={styles.button}
+            disabled={forgetable === 0 || ops.busy}
+            onClick={() => runBatch('forget')}>
+            {t('batchForget', { n: forgetable })}
           </button>
           <button type="button" className={styles.button} onClick={clearSelection}>{t('clearSelection')}</button>
         </div>
@@ -283,13 +269,15 @@ export function RecordsPanel({
           ))}
         </div>
       )}
-      {listQ.data !== undefined && pageRecords.length === 0 && (
-        <EmptyState title={t('empty')} hint={t('emptyHint')} />
+      {listQ.data !== undefined && records.length === 0 && (
+        dueOnly
+          ? <EmptyState title={t('dueEmptyTitle')} hint={t('dueEmptyHint')} />
+          : <EmptyState title={t('empty')} hint={t('emptyHint')} />
       )}
 
-      {pageRecords.length > 0 && (
+      {records.length > 0 && (
         <div className={styles.itemList}>
-          {pageRecords.map((record, index) => (
+          {records.map((record, index) => (
             <div key={record.id}
               className={selected.has(record.id) ? `${styles.item} ${styles.selected}` : styles.item}
               style={{ animationDelay: `${String(Math.min(index, 12) * 36)}ms` }}>
@@ -330,25 +318,36 @@ export function RecordsPanel({
                   onClick={() => { onToggle(record, 'edit') }}>{t('edit')}</button>
                 {record.status === 'active'
                   ? <button type="button" className={styles.button} title={t('hintForget')}
-                      disabled={mutationBusy}
-                      onClick={() => { act('forget', record) }}>{t('forget')}</button>
+                      disabled={ops.busy}
+                      onClick={() => { void ops.forget([{ id: record.id, scope: record.scope }]) }}>{t('forget')}</button>
                   : <button type="button" className={styles.button}
-                      disabled={mutationBusy}
-                      onClick={() => { act('restore', record) }}>{t('restore')}</button>}
+                      disabled={ops.busy}
+                      onClick={() => { void ops.restore([{ id: record.id, scope: record.scope }]) }}>{t('restore')}</button>}
               </div>
             </div>
           ))}
         </div>
       )}
 
+      {/* 底部提示区（加载更多）：三态由 loadMoreView 决定——全部已显示 / 还能加载 /
+          已到单请求上限（提示缩小范围）。按钮在新一页请求在途时禁用，防止重复点击把
+          pages 加两次。 */}
+      {/* 首次加载与硬失败时不渲染（没有可计数的列表，旧分页器会闪一下「显示 0 / 共 0 条」）。 */}
+      {list !== null && (
       <div className={styles.pager}>
-        <button type="button" className={styles.button} disabled={offset === 0} aria-label={t('prevPage')}
-          onClick={() => { setOffset(Math.max(0, offset - PAGE_SIZE)); clearSelection() }}>‹</button>
-        <span>{t('pagerInfo', { page, pages, total: list?.total ?? 0 })}</span>
-        <button type="button" className={styles.button} disabled={list === null || offset + PAGE_SIZE >= list.total}
-          aria-label={t('nextPage')}
-          onClick={() => { setOffset(offset + PAGE_SIZE); clearSelection() }}>›</button>
+        <span>{t('shownOfTotal', { shown: records.length, total: list.total })}</span>
+        {view.kind === 'more' && (
+          <button type="button" className={styles.button}
+            disabled={listQ.isPlaceholderData || listQ.refreshing}
+            onClick={() => { setPages(pages + 1) }}>
+            {t('loadMoreCount', { n: view.remaining })}
+          </button>
+        )}
+        {view.kind === 'cap' && (
+          <span className={styles.sectionHint}>{t('loadMoreCapHint', { cap: LOAD_MORE_CAP })}</span>
+        )}
       </div>
+      )}
     </div>
   )
 }

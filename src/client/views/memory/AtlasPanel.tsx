@@ -137,13 +137,16 @@ function RoomIndexAside({ t, nodes, rooms, onOpenRoom, edges }: {
       ))}
       {edges !== null && edges.length > 0 && (
         <div className={styles.edgeLegend}>
+          {/* 同色弱关系三型靠线型区分：other(related)=实线 / refines=点线 / supports=长划线 */}
           {([
             ['other', t('edgeOther'), EDGE_STYLE.related!],
+            ['refines', t('relRefines'), EDGE_STYLE.refines!],
+            ['supports', t('relSupports'), EDGE_STYLE.supports!],
             ['supersedes', t('edgeSupersedes'), EDGE_STYLE.supersedes!],
             ['contradicts', t('edgeContradicts'), EDGE_STYLE.contradicts!],
           ] as const).map(([type, label, style]) => {
             const present = type === 'other'
-              ? edges.some(e => e.type !== 'supersedes' && e.type !== 'contradicts')
+              ? edges.some(e => e.type !== 'refines' && e.type !== 'supports' && e.type !== 'supersedes' && e.type !== 'contradicts')
               : edges.some(e => e.type === type)
             if (!present) return null
             return (

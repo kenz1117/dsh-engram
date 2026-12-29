@@ -647,6 +647,8 @@ export interface ListFilter {
   readonly redacted?: boolean
   /** 排序：缺省 created_at 倒序；'tour' = 按固定巡游路线桩位顺序（未上路线者按创建时间排末尾）。 */
   readonly sort?: 'tour'
+  /** 复习队列到期筛选：true 只看已到期的条目（active + 已排期 + next_review_at ≤ now，与 dueReviews 同口径）；缺省不过滤。 */
+  readonly due?: boolean
   readonly limit: number
   readonly offset: number
 }

@@ -407,3 +407,58 @@ describe('copy pass locale parity（B2 0.13.26 文案落地 WP5b）', () => {
     expect(zh.spiralStatRadius).toBe('半径 = log(1 + 天数差)')
   })
 })
+
+describe('B3 0.13.27 locale parity（撤销 / 加载更多 / 键盘导航）', () => {
+  // 本批新增的 15 个文案键：撤销条、加载更多与计数、复习队列空态、SVG 键盘操作的无障碍名。
+  const B3_KEYS = [
+    'undo', 'toastForgotOne', 'toastForgotMany', 'toastRestoredOne', 'toastRestoredMany', 'toastUndoFailed',
+    'loadMoreCount', 'shownOfTotal', 'loadMoreCapHint', 'dueEmptyTitle', 'dueEmptyHint',
+    'enterToOpen', 'enterToView', 'roomAria', 'corridorKeyboardHint',
+  ] as const
+
+  it('15 个新键在 zh/en/ru 三语齐备且非空', () => {
+    for (const key of B3_KEYS) {
+      expect(zh[key], `zh:${key}`).toBeTruthy()
+      expect(en[key], `en:${key}`).toBeTruthy()
+      expect(ru[key], `ru:${key}`).toBeTruthy()
+    }
+  })
+
+  it('带 {n} 的键在 zh 里都留了插值位；ru 的计数键按三段复数写', () => {
+    for (const key of ['toastForgotMany', 'toastRestoredMany', 'loadMoreCount', 'roomAria'] as const) {
+      expect(zh[key]).toContain('{n}')
+      expect(ru[key]).toContain('{n}')
+    }
+    expect(ru.roomAria.split('|')).toHaveLength(3)
+    expect(ru.toastForgotMany.split('|')).toHaveLength(3)
+    expect(ru.toastRestoredMany.split('|')).toHaveLength(3)
+  })
+})
+
+describe('manual consolidate locale parity（#99 手动整理入口）', () => {
+  // 按钮标签 / 进行中 / 悬停说明 + 三种结局提示，全部三语齐备且非空。
+  const CONSOLIDATE_KEYS = [
+    'consolidateRun',
+    'consolidateRunning',
+    'consolidateHint',
+    'consolidateDone',
+    'consolidateNoChange',
+    'consolidateBusy',
+  ] as const
+
+  it('手动整理的 6 个新增文案键在 zh/en/ru 三语齐备且非空', () => {
+    for (const key of CONSOLIDATE_KEYS) {
+      expect(zh[key], `zh:${key}`).toBeTruthy()
+      expect(en[key], `en:${key}`).toBeTruthy()
+      expect(ru[key], `ru:${key}`).toBeTruthy()
+    }
+  })
+
+  it('consolidateDone 的四个插值位三语都留全了', () => {
+    for (const dict of [zh, en, ru]) {
+      for (const slot of ['{merged}', '{archived}', '{skipped}', '{ms}']) {
+        expect(dict.consolidateDone).toContain(slot)
+      }
+    }
+  })
+})

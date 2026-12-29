@@ -21,6 +21,9 @@ import { EmptyState, Metric, SelectField, type T } from '../../ui/panel-kit.tsx'
 import { FailureNotice } from '../../ui/FailureNotice.tsx'
 import { AboutView } from './AboutView.tsx'
 import { useDebouncedValue } from '../../ui/useDebouncedValue.ts'
+import { useDialogFocus } from '../../ui/useDialogFocus.ts'
+import { useTabState } from '../../ui/useTabState.ts'
+import { readTabState, writeTabState } from '../../ui/tabStateStore.ts'
 import {
   activityDetail,
   type ActivityRow,
@@ -53,7 +56,8 @@ export function LogPanel({ t, telemetry, project: _project, onCleared }: {
   /** 清理成功后回调：让总览遥测（瓦片计数）跟着重取，否则它显示的是清理前的旧值。 */
   onCleared?: (() => void) | undefined
 }): React.ReactElement {
-  const [filter, setFilter] = useState<LogFilter>('all')
+  // 日志筛选进页签级会话仓（0.13.27 B3）：切走日志页签再回来，筛选条还在原位。
+  const [filter, setFilter] = useTabState<LogFilter>('system.logs.filter', () => 'all')
   // 活动日志与日志库信息迁 useQuery（0.13.26）：两路都跟随项目选择器——路径带 scope=project
   //（走 isProjectScopedPath 进缓存键），切换工作区即换键重取，不再错显上一个分库的日志；
   // ProjectResolving 搁置与请求代数由核心托管。清理成功后 refetch 取代本地 reloadTick。
@@ -305,6 +309,10 @@ export function PalaceLanguageAsk({ t, overlayHost, dryRun, toast, onClose }: {
     })
       .catch(() => { /* окно не открылось — запись будет отклонена, и это правильно */ })
   }, [dryRun])
+  // 询问层是否真的画出来：palace 就绪、没关、且不是 auto（auto 只有一行提示，没有弹层）。
+  // hook 必须无条件调用（React 规则），放在上面的早退之前；close 在下方声明，闭包只在按键时才执行。
+  const layerOpen = palace !== null && !closed && palace.state !== 'auto'
+  const surfaceRef = useDialogFocus(layerOpen, () => { if (!pending) close() })
   if (palace === null || closed) return null
   /**
    * Закрыть окно.
@@ -369,9 +377,11 @@ export function PalaceLanguageAsk({ t, overlayHost, dryRun, toast, onClose }: {
   const shownFailed = failed ?? readFailed
   const choices: readonly PalaceAskChoice[] = [...languages.map(row => row.code), 'other']
   const screen = (
-    <div className={styles.importLayer} role="dialog" aria-modal="true" aria-label={title}>
+    <div className={styles.importLayer}>
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: 遮罩只接鼠标关闭；键盘关闭走 Esc（useDialogFocus） */}
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: 同上——Esc 已由弹层外壳统一处理 */}
       <div className={styles.importScrim} onClick={() => { if (!pending) close() }} />
-      <div className={styles.drawer}>
+      <div className={styles.drawer} role="dialog" aria-modal="true" aria-label={title} ref={surfaceRef}>
         <header className={styles.drawerHead}>
           <div className={styles.drawerTitle}>
             <h3>{title}</h3>
@@ -857,12 +867,14 @@ function JevConfigCard({ t, toast }: { t: T; toast: ToastController }): React.Re
   // 播种一次——保存成功后的 refetch 会换新对象，不得把人正在编辑的字段冲回服务端值（U5）。
   const configQ = useQuery<JevPanelView>('jev-config')
   const view = configQ.data ?? null
-  const [enabled, setEnabled] = useState(false)
-  const [provider, setProvider] = useState('')
-  const [protocol, setProtocol] = useState<JevProtocol>('systemone')
-  const [endpoint, setEndpoint] = useState('')
-  const [model, setModel] = useState('')
-  const [timeoutMs, setTimeoutMs] = useState('3000')
+  // 表单草稿进页签级会话仓（0.13.27 B3）：改了一半切走再切回，字段不被重置——
+  // 配合下方的会话级播种标记，重挂载后也不会被服务端旧配置覆盖。
+  const [enabled, setEnabled] = useTabState('system.jev.enabled', () => false)
+  const [provider, setProvider] = useTabState('system.jev.provider', () => '')
+  const [protocol, setProtocol] = useTabState<JevProtocol>('system.jev.protocol', () => 'systemone')
+  const [endpoint, setEndpoint] = useTabState('system.jev.endpoint', () => '')
+  const [model, setModel] = useTabState('system.jev.model', () => '')
+  const [timeoutMs, setTimeoutMs] = useTabState('system.jev.timeoutMs', () => '3000')
   const [busy, setBusy] = useState(false)
   const [testing, setTesting] = useState(false)
   const [loadingModels, setLoadingModels] = useState(false)
@@ -876,19 +888,22 @@ function JevConfigCard({ t, toast }: { t: T; toast: ToastController }): React.Re
   const [lastRaw, setLastRaw] = usePersistedString('jevCheck', '')
   const last = useMemo(() => readJevCheck(lastRaw), [lastRaw])
 
-  // Initial load: form starts from the saved override; providers come from DSH via the same response.
-  const seededRef = useRef(false)
+  // 首次装载从服务端配置播种表单。0.13.27 B3：播种标记从挂载级 ref 换成会话仓键
+  // 'system.jev.seeded'——ref 随卸载消失，切页签回来会把服务端旧配置冲进改了一半的
+  // 表单；会话仓让本会话只播一次种。保存成功后表单值就是已保存值，标记无需重置。
   useEffect(() => {
     const data = configQ.data
-    if (data === undefined || seededRef.current) return
-    seededRef.current = true
+    if (data === undefined) return
+    if (readTabState('system.jev.seeded', () => false)) return
+    writeTabState('system.jev.seeded', true)
     setEnabled(data.enabled)
     setProvider(data.provider ?? '')
     setProtocol(data.protocol ?? 'systemone')
     setEndpoint(data.endpoint ?? '')
     setModel(data.model ?? '')
     setTimeoutMs(String(data.timeoutMs))
-  }, [configQ.data])
+    // 各 setter 来自 useTabState（useCallback 产物，key 常量故引用稳定），按规则列入依赖。
+  }, [configQ.data, setEnabled, setProvider, setProtocol, setEndpoint, setModel, setTimeoutMs])
 
   // 初载失败弹一次 toast（每次不同的失败对象只报一次，软失败不打扰）——失败本身留在
   // 卡片上（带重试），别只飘一个 toast（U3）。依赖 toast.push（稳定引用，审计 N19）。
@@ -2901,15 +2916,17 @@ function DictionaryEditor({ tt, host, toast, onClose, language }: {
    */
   readonly language: string
 }): React.ReactElement {
-  const [set, setSet] = useState<DictionarySetName>('panel')
-  const [query, setQuery] = useState('')
+  // 词典集与搜索词进页签级会话仓（0.13.27 B3，审计 I16）：切走页签再回来，
+  // 正在看哪个词典集、搜的什么词都还在。
+  const [set, setSet] = useTabState<DictionarySetName>('system.dictionary.set', () => 'panel')
+  const [query, setQuery] = useTabState('system.dictionary.query', () => '')
   /**
    * Что показать из сверки: все строки, ключи без перевода или строки без ключа.
    *
    * Группа — это фильтр таблицы, а не отдельный экран: человек видит находку и тут же
    * правит клетку, не теряя из виду остальной словарь.
    */
-  const [group, setGroup] = useState<'all' | 'missing' | 'unkeyed'>('all')
+  const [group, setGroup] = useTabState<'all' | 'missing' | 'unkeyed'>('system.dictionary.group', () => 'all')
   /** Черновик правок: английская строка → значение клетки ('' — снять правку). */
   const [draft, setDraft] = useState<ReadonlyMap<string, string>>(() => dictionaryDraftCache.get(`panel:${language}`) ?? new Map())
   /** Что сейчас занято: сохранение и заполнение не ходят одновременно. */
@@ -2961,13 +2978,19 @@ function DictionaryEditor({ tt, host, toast, onClose, language }: {
 
   // Заодно останавливается заполнение: партии другого набора в этот черновик не годятся.
   // 0.13.24: черновик при переключении не теряется — читается из кэша ремount'ов.
+  const scopeRef = useRef(`${set}:${language}`)
   useEffect(() => {
+    const scope = `${set}:${language}`
+    const switched = scopeRef.current !== scope
+    scopeRef.current = scope
     stopFill.current = true
     setFill(null)
     setBusy(null)
-    setDraft(dictionaryDraftCache.get(`${set}:${language}`) ?? new Map())
-    setGroup('all')
-  }, [set, language])
+    setDraft(dictionaryDraftCache.get(scope) ?? new Map())
+    // group 现在是会话值（0.13.27）：挂载（切页签回来）时保留会话里的筛选，
+    // 只有 set/language 真的被切过才回 'all'——否则挂载即清零，切页签白存。
+    if (switched) setGroup('all')
+  }, [set, language, setGroup])
 
   // 0.13.24: черновик живёт в кэше ремount'ов, пока есть правки; пустой — стирается
   // (так же уходит из кэша сохранённое и отменённое: чисто = пустой черновик).
