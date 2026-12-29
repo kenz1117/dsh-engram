@@ -91,6 +91,29 @@ describe('createRemoteEmbedder', () => {
     expect(second![1]).toBeCloseTo(1, 5)
   })
 
+  it.each([
+    [1, 1],
+    [0, 2],
+    [-1, 0],
+    [0, 0.5],
+    [1, undefined],
+    [undefined, 0],
+    ['0', '1'],
+    [null, null],
+  ])('отклоняет неверные индексы [%j, %j] даже при верном числе векторов', async (first, second) => {
+    stubFetch((_call, index) => index === 0 ? probe() : Response.json({ data: [
+      { index: first, embedding: [1, 0] },
+      { index: second, embedding: [0, 1] },
+    ] }))
+    const embedder = await createRemoteEmbedder(OPTIONS)
+    await expect(embedder.embed(['a', 'b'])).rejects.toMatchObject({ code: 'EMBEDDER_REMOTE_FAILED' })
+  })
+
+  it('null вместо строки ответа даёт ошибку эмбеддера', async () => {
+    stubFetch(() => Response.json({ data: [null] }))
+    await expect(createRemoteEmbedder(OPTIONS)).rejects.toMatchObject({ code: 'EMBEDDER_REMOTE_FAILED' })
+  })
+
   it('режет запрос по batchSize, а не отправляет всё одним телом', async () => {
     const calls = stubFetch((call, index) => index === 0 ? probe() : perText(call))
     const embedder = await createRemoteEmbedder({ ...OPTIONS, batchSize: 2 })
