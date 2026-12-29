@@ -163,9 +163,11 @@ describe('SM-2 间隔上限钳制（issue #102 溢出修复）', () => {
   })
 
   it('U13 遗留守卫锚点：interval=0 ∧ reps≥2 遗留行 + 满分 → interval 钉 1 天不塌 0', () => {
-    // 可达路径（审计 R1-F3）：review_reps≥2 但 review 列缺失的行经 scheduleReview 回退态
-    // { intervalDays: 0, reps: row.review_reps }（sqlite.ts:1626）进入乘法分支；
-    // round(0×ease)=0 若无 Math.max(1,…) 守卫会塌 0 → nextReviewAt=now 立即到期。
+    // 守卫锚点（审计 R1'-F7 修正可达性声称）：真实可达变体 = import 携带
+    // review={intervalDays: 0, reps: 3}（isNum(0) 放行，import.ts:59-60）→ 乘法分支
+    // round(0×ease)=0；无 Math.max(1,…) 守卫会塌 0 → nextReviewAt=now 立即到期。
+    // （review_reps≥2 ∧ review 列缺失的回退态 sqlite.ts:1626 仅应用外直接 DB 操作可产出，
+    // 守卫对其同样防御有效。）
     const legacy = state({ intervalDays: 0, reps: 2, easeFactor: 2.5 })
     const next = nextSchedule(5, legacy, NOW)
     expect(next.reps).toBe(3)

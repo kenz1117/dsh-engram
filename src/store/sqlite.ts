@@ -263,7 +263,7 @@ function rowToRecord(row: NodeRow): MemoryRecord {
     ...(hasReviewState ? {
       review: {
         nextReviewAt: row.next_review_at,
-        easeFactor: row.ease_factor ?? 2.5,
+        easeFactor: row.ease_factor ?? INITIAL_EASE,
         intervalDays: row.interval_days ?? 0,
         reps: row.review_reps ?? 0,
       },
@@ -1083,7 +1083,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       sourceSessionId, input.sourceRound ?? null, input.sourceSeq ?? null, stored,
       imageryToJson(imagery),
       input.slot?.room ?? null, input.slot?.index ?? null, input.imageryScore ?? null,
-      initialReview, initialReview === null ? null : 2.5, initialReview === null ? null : 0,
+      initialReview, initialReview === null ? null : INITIAL_EASE, initialReview === null ? null : 0,
     )
     sqlFtsInsert.run(id, tokenizeForFts(content))
     sqlLog.run(at, op, id, JSON.stringify({ kind: input.kind, scope: input.scope }))
