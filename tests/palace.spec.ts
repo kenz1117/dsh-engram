@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
-  FIRST_INTERVAL_DAYS, INITIAL_EASE, MIN_EASE, SECOND_INTERVAL_DAYS, initialSchedule, isDue, nextSchedule,
+  FIRST_INTERVAL_DAYS, INITIAL_EASE, MAX_EASE_FACTOR, MAX_INTERVAL_DAYS, MAX_REVIEW_AT_MS, MIN_EASE,
+  SECOND_INTERVAL_DAYS, initialSchedule, isDue, nextSchedule,
 } from '../src/review/sm2.ts'
 import { KIND_ROOM_IDS, ROOM_CAPACITY, assignSlot, type RoomOccupancy } from '../src/palace/slots.ts'
 import { PLACARD_LOW_THRESHOLD, placardImprovementHint, scorePlacard } from '../src/imagery/score.ts'
@@ -60,6 +61,105 @@ describe('SM-2 间隔重复调度', () => {
     expect(isDue(state({ nextReviewAt: null }), NOW)).toBe(false)
     expect(isDue(state({ nextReviewAt: NOW }), NOW)).toBe(true)
     expect(isDue(state({ nextReviewAt: NOW + 1 }), NOW)).toBe(false)
+  })
+})
+
+describe('SM-2 间隔上限钳制（issue #102 溢出修复）', () => {
+  it('U1 issue 复现：连续 30 次完美回报不再溢出，每步满足钳制不变量', () => {
+    let s = initialSchedule(NOW)
+    for (let i = 0; i < 30; i++) {
+      s = nextSchedule(5, s, NOW)
+      expect(Number.isSafeInteger(s.nextReviewAt!)).toBe(true)
+      expect(s.nextReviewAt!).toBeLessThanOrEqual(MAX_REVIEW_AT_MS)
+      expect(s.intervalDays).toBeLessThanOrEqual(MAX_INTERVAL_DAYS)
+      expect(s.easeFactor).toBeLessThanOrEqual(MAX_EASE_FACTOR)
+    }
+  })
+
+  it('U2 钳制边界：30-pass 后 intervalDays 恰为 MAX_INTERVAL_DAYS 且保持', () => {
+    let s = initialSchedule(NOW)
+    for (let i = 0; i < 30; i++) s = nextSchedule(5, s, NOW)
+    expect(s.intervalDays).toBe(MAX_INTERVAL_DAYS)
+    expect(nextSchedule(5, s, NOW).intervalDays).toBe(MAX_INTERVAL_DAYS)
+  })
+
+  it('U3 golden 序列对照：钳制线以下逐位不变（间隔 1→6→16→45，ease 2.7→2.8→2.9）', () => {
+    const p1 = nextSchedule(5, state(), NOW)
+    const p2 = nextSchedule(5, p1, NOW)
+    const p3 = nextSchedule(5, p2, NOW)
+    const p4 = nextSchedule(5, p3, NOW)
+    // 间隔 = round(上一间隔 × 上一轮 ease)：round(6×2.7)=16、round(16×2.8)=45。
+    expect([p1.intervalDays, p2.intervalDays, p3.intervalDays, p4.intervalDays]).toEqual([1, 6, 16, 45])
+    expect([p2.easeFactor, p3.easeFactor, p4.easeFactor]).toEqual([2.7, 2.8, 2.9])
+  })
+
+  it('U4 ease 上限：2.9+完美→恰 3.0；3.0 保持；50 轮收敛 3.0 不越', () => {
+    expect(nextSchedule(5, state({ easeFactor: 2.9 }), NOW).easeFactor).toBe(MAX_EASE_FACTOR)
+    expect(nextSchedule(5, state({ easeFactor: 3.0 }), NOW).easeFactor).toBe(MAX_EASE_FACTOR)
+    let s = state()
+    for (let i = 0; i < 50; i++) s = nextSchedule(5, s, NOW)
+    expect(s.easeFactor).toBe(MAX_EASE_FACTOR)
+  })
+
+  it('U5 ease 常态区不受影响：2.5→2.6（对照既有公式）', () => {
+    expect(nextSchedule(5, state({ easeFactor: 2.5 }), NOW).easeFactor).toBe(2.6)
+  })
+
+  it('U6 grade<3 重置语义不变；遗留巨大态+失败→now+1 天不抛错', () => {
+    const mature = state({ intervalDays: 30, reps: 5, easeFactor: MIN_EASE })
+    const reset = nextSchedule(1, mature, NOW)
+    expect(reset.intervalDays).toBe(FIRST_INTERVAL_DAYS)
+    expect(reset.reps).toBe(0)
+    expect(reset.nextReviewAt).toBe(NOW + DAY)
+    // 遗留 ease 12 超上限：罚 0.8 后 11.2 被夹回上限带（有界化的唯一落点），不再随无界 ease 漂移。
+    const legacy = state({ intervalDays: 104_000_000, easeFactor: 12, reps: 999 })
+    const failed = nextSchedule(0, legacy, NOW)
+    expect(failed.nextReviewAt).toBe(NOW + DAY)
+    expect(failed.easeFactor).toBe(MAX_EASE_FACTOR)
+  })
+
+  it('U7 病理 now（grade≥3 分支）：不抛错且 ≤ 硬顶', () => {
+    const s = nextSchedule(5, initialSchedule(Number.MAX_SAFE_INTEGER), Number.MAX_SAFE_INTEGER)
+    expect(Number.isSafeInteger(s.nextReviewAt!)).toBe(true)
+    expect(s.nextReviewAt!).toBeLessThanOrEqual(MAX_REVIEW_AT_MS)
+  })
+
+  it('U8 病理 now（grade<3 分支）：第二出口同样钳制（漏钳分支哨兵）', () => {
+    const s = nextSchedule(1, state({ easeFactor: 2.5 }), Number.MAX_SAFE_INTEGER)
+    expect(s.nextReviewAt!).toBeLessThanOrEqual(MAX_REVIEW_AT_MS)
+  })
+
+  it('U9 initialSchedule 病理 now ≤ 硬顶', () => {
+    expect(initialSchedule(Number.MAX_SAFE_INTEGER).nextReviewAt!).toBeLessThanOrEqual(MAX_REVIEW_AT_MS)
+  })
+
+  it('U10 存量巨大态自愈：grade5 把间隔与 ease 钳回上限', () => {
+    const s = nextSchedule(5, state({ intervalDays: 104_000_000, easeFactor: 12, reps: 999 }), NOW)
+    expect(s.intervalDays).toBe(MAX_INTERVAL_DAYS)
+    expect(s.easeFactor).toBe(MAX_EASE_FACTOR)
+    expect(s.nextReviewAt).toBe(NOW + MAX_INTERVAL_DAYS * DAY)
+  })
+
+  it('U11 不变量性质跑：200 步 grade 循环，每步全字段有界有限整数', () => {
+    const grades = [0, 1, 2, 3, 4, 5] as const
+    let s = initialSchedule(NOW)
+    for (let i = 0; i < 200; i++) {
+      s = nextSchedule(grades[i % 6]!, s, NOW + i * 7919)
+      expect(Number.isFinite(s.nextReviewAt!)).toBe(true)
+      expect(Number.isSafeInteger(s.nextReviewAt!)).toBe(true)
+      expect(s.nextReviewAt!).toBeLessThanOrEqual(MAX_REVIEW_AT_MS)
+      expect(s.intervalDays).toBeGreaterThanOrEqual(0)
+      expect(s.intervalDays).toBeLessThanOrEqual(MAX_INTERVAL_DAYS)
+      expect(s.easeFactor).toBeGreaterThanOrEqual(MIN_EASE)
+      expect(s.easeFactor).toBeLessThanOrEqual(MAX_EASE_FACTOR)
+    }
+  })
+
+  it('U12 饱和条目 isDue=false（真实 now）：永久排期、永不到期', () => {
+    let s = initialSchedule(NOW)
+    for (let i = 0; i < 30; i++) s = nextSchedule(5, s, NOW)
+    expect(s.intervalDays).toBe(MAX_INTERVAL_DAYS)
+    expect(isDue(s, NOW + 364 * DAY)).toBe(false)
   })
 })
 
