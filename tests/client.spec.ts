@@ -434,3 +434,31 @@ describe('B3 0.13.27 locale parity（撤销 / 加载更多 / 键盘导航）', (
     expect(ru.toastRestoredMany.split('|')).toHaveLength(3)
   })
 })
+
+describe('manual consolidate locale parity（#99 手动整理入口）', () => {
+  // 按钮标签 / 进行中 / 悬停说明 + 三种结局提示，全部三语齐备且非空。
+  const CONSOLIDATE_KEYS = [
+    'consolidateRun',
+    'consolidateRunning',
+    'consolidateHint',
+    'consolidateDone',
+    'consolidateNoChange',
+    'consolidateBusy',
+  ] as const
+
+  it('手动整理的 6 个新增文案键在 zh/en/ru 三语齐备且非空', () => {
+    for (const key of CONSOLIDATE_KEYS) {
+      expect(zh[key], `zh:${key}`).toBeTruthy()
+      expect(en[key], `en:${key}`).toBeTruthy()
+      expect(ru[key], `ru:${key}`).toBeTruthy()
+    }
+  })
+
+  it('consolidateDone 的四个插值位三语都留全了', () => {
+    for (const dict of [zh, en, ru]) {
+      for (const slot of ['{merged}', '{archived}', '{skipped}', '{ms}']) {
+        expect(dict.consolidateDone).toContain(slot)
+      }
+    }
+  })
+})

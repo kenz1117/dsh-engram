@@ -1,7 +1,7 @@
 /**
  * 工具白名单的名单与判定（#65）。
  *
- * `src/tools/names.ts` 里的 23 个名字是配置校验与白名单过滤的依据——名单一旦与
+ * `src/tools/names.ts` 里的 24 个名字是配置校验与白名单过滤的依据——名单一旦与
  * 工具定义漂移，配置里的名字就会被判成「未知工具」，或者某个工具永远注册不上。
  * 这道测试把名单钉在工具定义上。
  */
@@ -28,7 +28,7 @@ describe('工具名单（#65）', () => {
   it('名单与工具定义逐名相等（防止清单漂移）', () => {
     const actual = toolNamesAndDescriptions().map(tool => tool.name).sort()
     expect(actual).toEqual([...ENGRAM_TOOL_NAMES].sort())
-    expect(actual).toHaveLength(23)
+    expect(actual).toHaveLength(24)
   })
 
   it('isEngramToolName 只认名单里的名字', () => {

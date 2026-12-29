@@ -673,6 +673,8 @@ select.input { padding-right: 28px; appearance: none; }
 .sectionHead { position: relative; display: flex; align-items: baseline; gap: var(--space-3); margin-bottom: var(--space-3); }
 .sectionTitle { margin: 0; font-size: var(--fs-ctrl); font-weight: 600; color: var(--dsw-alias-label-primary); }
 .sectionHint { font-size: var(--fs-micro); color: var(--dsw-alias-label-tertiary); line-height: 1.4; }
+/* 节头右侧的操作按钮（#99「整理一次」）：推到行尾并垂直居中，不跟 baseline 的标题/说明挤。 */
+.sectionAction { margin-left: auto; align-self: center; height: 24px; padding: 0 var(--space-2); font-size: var(--fs-micro); flex-shrink: 0; }
 
 /* ---------- 今日速览（v0.8.5 比例收敛：主指标 32px + 健康环 64px，与宿主面板同级） ---------- */
 .hero { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-5); align-items: center; padding: var(--space-1) 0; }

@@ -826,4 +826,10 @@ export const en: Record<EngramKey, string> = {
   tourFocusLabel: 'Tour focus',
   relRefines: 'refines',
   relSupports: 'supports',
+  consolidateRun: 'Consolidate now',
+  consolidateRunning: 'Consolidating…',
+  consolidateHint: 'Consolidate this store now: archive old low-importance memories that have not been visited for a long time, and merge similar entries. Consolidation can take a dozen seconds — click when idle.',
+  consolidateDone: 'Consolidation done: {merged} merged, {archived} archived, {skipped} skipped ({ms} ms).',
+  consolidateNoChange: 'Nothing changed since the last consolidation, so this run was skipped.',
+  consolidateBusy: 'The {scope} store is being consolidated right now, so this request did not start one; try again after it finishes.',
 }

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { openEngramStore } from '../src/store/sqlite.ts'
 import type { EngramStore } from '../src/store/interface.ts'
+import { consolidationInProgress, consolidateOnce } from '../src/consolidation/runner.ts'
 import { createEngramTools } from '../src/tools/create.ts'
 
 /** 工具执行的可调用视图：只保留 execute，exec 参数收窄为真实 ToolRunContext。 */
@@ -522,9 +523,9 @@ describe('engram tools', () => {
     expect(result.text).toContain('记忆甲内容')
   })
 
-  it('工具集恰为 23 个且名字正确', () => {
+  it('工具集恰为 24 个且名字正确', () => {
     expect([...tools.keys()].sort()).toEqual([
-      'engram_assess', 'engram_audit_forgotten', 'engram_distill', 'engram_episode_timeline', 'engram_examine',
+      'engram_assess', 'engram_audit_forgotten', 'engram_consolidate', 'engram_distill', 'engram_episode_timeline', 'engram_examine',
       'engram_export', 'engram_facts', 'engram_forget', 'engram_import', 'engram_ingest_history', 'engram_language_guide', 'engram_neighbors',
       'engram_profile_edit', 'engram_reflect', 'engram_report', 'engram_review', 'engram_review_queue', 'engram_save',
       'engram_search', 'engram_stats', 'engram_timeline', 'engram_tour', 'engram_update',
@@ -799,5 +800,82 @@ describe('engram_review 默认跨库查找（修复与 review_queue 的 scope �
   it('review 空 id 报未找到（不崩溃）', async () => {
     const result = await reviewTools.get('engram_review')!.execute({ id: '' }, fakeExec) as { text: string }
     expect(result.text).toContain('未找到条目')
+  })
+})
+
+describe('engram_consolidate 手动整理（#99）', () => {
+  /** 工具默认不带衰减判准：跑的是 runConsolidation 的内置缺省（30 天 / 0.3）。 */
+  function consolidateTool(): ExecutableTool {
+    return new Map<string, ExecutableTool>(
+      createEngramTools({
+        language: 'zh',
+        openStore: async () => store,
+        resolveProjectStore: async () => store,
+        embedder: Promise.resolve(undefined),
+        call: undefined,
+        routeOverride: undefined,
+        queryRewrite: false,
+        exportDir: join(dir, 'exports'),
+      }).map(tool => [tool.name, tool]),
+    ).get('engram_consolidate')!
+  }
+
+  async function run(args: unknown): Promise<string> {
+    const result = await consolidateTool().execute(args, fakeExec) as { text: string }
+    return result.text
+  }
+
+  afterEach(() => {
+    expect(consolidationInProgress()).toBeUndefined()
+  })
+
+  it('描述写明只在用户明确要求时调用（整理会占宿主主线程十几秒）', () => {
+    const description = String(createEngramTools({
+      language: 'zh',
+      openStore: async () => store,
+      resolveProjectStore: async () => store,
+      embedder: Promise.resolve(undefined),
+      call: undefined,
+      routeOverride: undefined,
+      queryRewrite: false,
+      exportDir: join(dir, 'exports'),
+    }).find(tool => tool.name === 'engram_consolidate')?.description ?? '')
+    expect(description).toContain('只在用户明确要求时调用')
+  })
+
+  it('第一次：真跑并报出归档 / 合并 / 跳过与耗时', async () => {
+    await store.write({ scope: 'user', kind: 'fact', content: '一条记忆', importance: 0.5, confidence: 0.5 })
+    const text = await run({})
+    expect(text).toContain('整理完成（user 库）')
+    expect(text).toMatch(/归档 \d+ 条，合并 \d+ 条，跳过 \d+ 条，耗时 \d+ ms/)
+    expect(await store.latestAuditSeq('consolidation')).toBeDefined()
+  })
+
+  it('无变更：不 force 就说明跳过并提示 force: true；force 照跑', async () => {
+    await run({})
+    const skipped = await run({})
+    expect(skipped).toContain('没有整理')
+    expect(skipped).toContain('force: true')
+    expect(await run({ force: true })).toContain('整理完成')
+  })
+
+  it('scope 缺省 user，显式 shared 落到 shared 库', async () => {
+    expect(await run({ scope: 'shared', force: true })).toContain('整理完成（shared 库）')
+  })
+
+  it('另一轮进行中：回「正在整理」并说明哪个库、已几秒，不并发跑', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const held = consolidateOnce({ openStore: async () => { await gate; return store }, embedder: Promise.resolve(undefined), decayAfterDays: undefined, decayImportanceBelow: undefined }, { scope: 'project', force: true })
+    let text: string
+    try {
+      text = await run({ force: true })
+    } finally {
+      release()
+    }
+    expect(text).toContain('project 库正在整理中')
+    expect(text).toMatch(/已 \d+ 秒/)
+    expect((await held).ran).toBe(true)
+    expect(await run({ force: true })).toContain('整理完成')
   })
 })

@@ -817,6 +817,13 @@ export type EngramKey =
   // B2 0.13.26 文案落地（WP5b）：翻新清单区块头说明、记录页状态筛选说明、Toast
   // 无障碍名、巡游焦点 tablist 名与关系图两条关系类型标签（relRefines / relSupports）。
   | 'refurbHint'
+  // 手动整理一次（#99）：按钮、进行中、悬停说明与三种结局提示。
+  | 'consolidateRun'
+  | 'consolidateRunning'
+  | 'consolidateHint'
+  | 'consolidateDone'
+  | 'consolidateNoChange'
+  | 'consolidateBusy'
   | 'statusFilterHint'
   | 'toastLabel'
   | 'toastDismiss'

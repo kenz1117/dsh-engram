@@ -38,7 +38,7 @@ import type { DictionarySetView } from './i18n/dictionary-edit.ts'
 import { isDictionarySet } from './i18n/dictionary-terms.ts'
 import type { DictionarySet } from './i18n/dictionary-terms.ts'
 import { createBackup, restoreBackup, BACKUP_SCHEMA_VERSION } from './backup/tar.ts'
-import { runConsolidation } from './consolidation/run.ts'
+import { consolidateOnce } from './consolidation/runner.ts'
 import { aggregateTelemetry, StoreAbsentError, type TelemetrySnapshot } from './telemetry/aggregate.ts'
 import { buildTourProposal } from './tour-proposal.ts'
 import { gatherRefurbSuggestions, DEFAULT_REFURB_OPTIONS } from './refurb.ts'
@@ -656,6 +656,13 @@ export interface RouteDeps {
    * Host/Origin 那一层，peer socket 校验不受影响。
    */
   readonly trustedHosts: ReadonlySet<string>
+  /**
+   * 闭馆归档的衰减判准，与定时器同源（#99）：POST consolidate 的手动整理用它们跑，
+   * 用户改过 decayAfterDays / decayImportanceBelow 时手动与每日自动才是一套口径。
+   * 缺省 = runConsolidation 的内置判准（30 天 / 0.3）。
+   */
+  readonly decayAfterDays?: number
+  readonly decayImportanceBelow?: number
   /**
    * Обслуживание: выбранная модель и прочитанные словари.
    *
@@ -2057,22 +2064,27 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             return
           }
           if (req.method === 'POST' && route === 'consolidate') {
-            // 闭馆整理手动触发：面板「管家整理」按钮；嵌入不可用时仅归档 + 启发式去重。
-            // 可选 candidates：仅把指定 ids 当作合并阶段种子（其它条目仅在与种子相似时被并入）。
+            // 整理手动触发（#99）：面板「整理一次」按钮与翻新清单的合并建议，脚本也能调。
+            // 缺省自上轮整理以来没有内容变更就跳过，force: true 直接跑；candidates 是用户
+            // 点名要并的种子，一定跑。整理进行中回 ran:false reason:'busy'——锁与定时器、
+            // engram_consolidate 工具共用，不并发跑两份（嵌入不可用时仅归档 + 启发式去重）。
             if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             if (body === null) return
             adoptBodySelector(body)
             const rawScope = typeof body.scope === 'string' ? body.scope : 'user'
-            const scope: 'user' | 'project' | 'shared' = rawScope === 'project' ? 'project' : rawScope === 'shared' ? 'shared' : 'user'
-            const candidates = Array.isArray(body.candidates)
+            const scope: EngramScope = rawScope === 'project' ? 'project' : rawScope === 'shared' ? 'shared' : 'user'
+            const listed = Array.isArray(body.candidates)
               ? body.candidates.filter((value: unknown): value is string => typeof value === 'string')
               : undefined
-            const store = await storeFor(scope)
-            const report = await runConsolidation(store, deps.embedder, candidates === undefined
-              ? { scope }
-              : { scope, mergeCandidateIds: candidates })
-            json(res, 200, report)
+            const outcome = await consolidateOnce(
+              { openStore: storeFor, embedder: deps.embedder, decayAfterDays: deps.decayAfterDays, decayImportanceBelow: deps.decayImportanceBelow },
+              // 空种子视同没传（整库整理）：exactOptionalPropertyTypes 下可选属性不能塞 undefined，所以按需展开。
+              { scope, force: body.force === true, ...(listed === undefined || listed.length === 0 ? {} : { candidates: listed }) },
+            )
+            // 跑了：数字平铺（archived / merged / skipped / tookMs，兼容旧形状）并带 ran 与 scope；
+            // 没跑：ran:false 加 reason（no-change | busy），进行中时附 busyScope / busyForMs。
+            json(res, 200, outcome.ran ? { ran: true, scope, ...outcome.report } : outcome)
             return
           }
           if (req.method === 'POST' && route === 'backup') {

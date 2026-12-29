@@ -29,6 +29,7 @@ import { FailureNotice } from './ui/FailureNotice.tsx'
 import { useDebouncedValue } from './ui/useDebouncedValue.ts'
 import { useDialogFocus } from './ui/useDialogFocus.ts'
 import { useReversibleOps } from './ui/useReversibleOps.ts'
+import { consolidateNotice, consolidateOutcome, type ConsolidateResponse } from './ui/consolidateModel.ts'
 import { dropTabStateByPrefix } from './ui/tabStateStore.ts'
 import { EmptyState, kindLabel, KINDS, Metric, PageHeader, roomClass, roomPillClass, SelectField, type T } from './ui/panel-kit.tsx'
 import {
@@ -770,6 +771,40 @@ const EMPTY_PREVIEWS: readonly { id: string; kind: string; content: string; impo
  *  - review / split：跳到对应记忆抽屉查看（无副作用）。
  *  - demote：调用面板 forget 路由，记忆转 forgotten（遗忘墓碑桶，进「闭馆考古」视图）。
  *  - merge：按候选种子触发当前 scope 的 consolidate，归档旧记忆并合并相似条目。 */
+/**
+ * 手动整理一次（#99）：人点按钮就是明确要求——直接跑（force），不看「有没有变更」；
+ * 进行中由后端的进程内锁拦下（与定时器、工具同一把），不并发跑两份。
+ * 独立于翻新清单的取数状态：清单加载失败/加载中，整理入口仍然在。
+ */
+function ConsolidateButton({ t, scope, onAfter, toast }: {
+  t: T
+  scope: 'user' | 'project' | 'shared'
+  onAfter: () => void
+  toast: ToastController
+}): React.ReactElement {
+  const [busy, setBusy] = useState(false)
+  const run = (): void => {
+    if (busy) return
+    setBusy(true)
+    api<ConsolidateResponse>('consolidate', {
+      method: 'POST',
+      body: JSON.stringify({ scope, force: true }),
+    })
+      .then((result) => {
+        const notice = consolidateNotice(result, t)
+        if (notice.level === 'success') onAfter()
+        toast.push(notice.level, notice.text)
+      })
+      .catch((error: Error) => { toast.push('error', t('refurbActionFailed', { msg: error.message })) })
+      .finally(() => { setBusy(false) })
+  }
+  return (
+    <button type="button" className={`${styles.button} ${styles.sectionAction ?? ''}`} disabled={busy} title={t('consolidateHint')} onClick={run}>
+      {busy ? t('consolidateRunning') : t('consolidateRun')}
+    </button>
+  )
+}
+
 function RefurbCard({ t, scope, project: _project, reloadTick, onSelect, onAfterAction, toast, lang }: {
   t: T
   scope: 'user' | 'project' | 'shared'
@@ -840,12 +875,17 @@ function RefurbCard({ t, scope, project: _project, reloadTick, onSelect, onAfter
       setWriteBusy(true)
       // 透传 candidates：后端 runConsolidation 仅把这些 ids 当合并种子，其它条目仅在与种子相似时被并入。
       const candidates = [suggestion.primaryId, ...suggestion.candidates]
-      api<{ merged?: number; archived?: number; skipped?: number }>('consolidate', {
+      api<ConsolidateResponse>('consolidate', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ scope, candidates }),
       })
         .then((result) => {
+          // ran === false（#99）：另一轮整理进行中 / 没有变更——不是成功，别弹「已合并 — 组」。
+          if (consolidateOutcome(result) !== 'ran') {
+            toast.push('warning', consolidateNotice(result, t).text)
+            return
+          }
           onAfterAction()
           toast.push('success', t('refurbMergeDone', {
             merged: result.merged ?? '—', archived: result.archived ?? '—', skipped: result.skipped ?? '—',
@@ -2315,6 +2355,8 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
                 <div className={styles.sectionHead}>
                   <h4 className={styles.sectionTitle}>{t('refurbTitle')}</h4>
                   <span className={styles.sectionHint}>{t('refurbHint')}</span>
+                  {/* 整理入口（#99）：不受清单取数状态影响，加载失败也能点。 */}
+                  <ConsolidateButton t={t} scope={scope} onAfter={reload} toast={toast} />
                 </div>
                 <div className={styles.panelCard}>
                   <RefurbCard key={`${scope}-${reloadTick}`} t={t} scope={scope} project={projectSelector} reloadTick={reloadTick} onSelect={openReview} onAfterAction={reload} toast={toast} lang={lang} />

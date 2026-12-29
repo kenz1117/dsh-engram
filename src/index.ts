@@ -1,6 +1,6 @@
 /**
  * dsh-engram：DeepSeek Harness 跨会话长期记忆插件（host 半）。
- * 注册 23 个 engram_ 工具、会话开始注入画像（curated block 优先于派生画像）、
+ * 注册 24 个 engram_ 工具、会话开始注入画像（curated block 优先于派生画像）、
  * 自动摄取上一轮对话、蒸馏/衰减飞轮与审计能力。
  * @module @kenz1117/dsh-engram
  */
@@ -50,8 +50,7 @@ import type {
   HistoryBackfillDeps, HistoryBackfillRules, HistoryEstimate, HistoryLogSource, HistoryRunProgress, HistoryRunResult,
   HistorySessionHeader,
 } from './ingest/history.ts'
-import { runConsolidation } from './consolidation/run.ts'
-import { changedSinceLastConsolidation } from './consolidation/schedule.ts'
+import { consolidateOnce } from './consolidation/runner.ts'
 import { startAutoReflectWorker } from './jobs/host-reflect.ts'
 import type { HostedReflectWorker } from './jobs/host-reflect.ts'
 import type { IngestRequestEventData } from './ingest/hook.ts'
@@ -808,7 +807,7 @@ function persistPalaceLanguage(ctx: Context, language: EngramLanguage): void {
 }
 
 /**
- * 插件体：预热分库与嵌入器，注册 23 个工具、画像注入、自动摄取与衰减调度。
+ * 插件体：预热分库与嵌入器，注册 24 个工具、画像注入、自动摄取与衰减调度。
  * @param ctx - host 上下文。
  * @param config - cordis.yml 传入的可选配置；非法值在加载时 loud 失败。
  */
@@ -1917,7 +1916,7 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
   // 工具注册（历史回填的估算/执行由 historyApi 提供；project scope 按会话 cwd 归属解析）。
   //
   // 白名单（#65）：没注册的工具不会进工具表——它的 schema 也就不会进每轮上下文。
-  // 工具 schema 是常驻成本（23 个窄参数工具 ≈ 4–6k token/轮），而画像那一侧的
+  // 工具 schema 是常驻成本（24 个窄参数工具 ≈ 4–6k token/轮），而画像那一侧的
   // `profileTopN` / `injectTokenBudget` 只管画像，管不到这里。
   const toolDefinitions = createEngramTools({
     openStore,
@@ -1932,6 +1931,9 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
     ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => preStepState.route?.provider),
     queryRewrite: resolved.queryRewrite,
     exportDir: `${resolved.dbDir}/exports`,
+    // 整理的衰减判准与定时器同源（#99）：engram_consolidate 与每日自动整理一套口径。
+    decayAfterDays: resolved.decayAfterDays,
+    decayImportanceBelow: resolved.decayImportanceBelow,
     language: resolved.language,
     historyBackfill: { estimate: historyApi.estimate, run: historyApi.run },
     // 工具结果文本里也会点到别的工具（engram_search 的结果叫你去判证据，
@@ -1969,6 +1971,9 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
       ingest: resolved.ingest,
       reflect: resolved.reflect,
       pluginVersion: VERSION,
+      // 面板「整理一次」与翻新清单的合并建议走 POST consolidate：衰减判准与定时器同源（#99）。
+      decayAfterDays: resolved.decayAfterDays,
+      decayImportanceBelow: resolved.decayImportanceBelow,
       language: resolved.language,
       panelAccess: resolved.panelAccess,
       trustedHosts: resolved.trustedHosts,
@@ -2205,7 +2210,8 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
   )
 
   // 闭馆整理调度：启动后延后跑一次 + 每日一次；嵌入不可用时仅归档 + 启发式去重，
-  // 整理结果写 op_log 'consolidation'。
+  // 整理结果写 op_log 'consolidation'。两轮都走 consolidateOnce——与面板「整理一次」
+  // 和 engram_consolidate 工具共用一把进程内锁、同一套「无变更就跳过」与衰减判准（#99）。
   //
   // 启动轮为什么延后（#64）：整理要在宿主主线程上做本地推理（一次 ONNX WASM 前向
   // 2s+），挂在开机那一刻等于让 DSH ready 之后的主线程再被占十几秒——会话列表与首个
@@ -2213,15 +2219,16 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
   // 延后只是挪时间，整理本身仍会跑；`consolidation.startupDelayMs: 0` 可回到旧行为。
   const runConsolidateOnce = async (): Promise<void> => {
     try {
-      const store = await openStore('user')
-      if (!await changedSinceLastConsolidation(store)) {
-        console.log(message('core.logConsolidationSkipped'))
+      const outcome = await consolidateOnce(
+        { openStore, embedder, decayAfterDays: resolved.decayAfterDays, decayImportanceBelow: resolved.decayImportanceBelow },
+        { scope: 'user' },
+      )
+      if (!outcome.ran) {
+        if (outcome.reason === 'busy') console.log(message('core.logConsolidationBusy', { scope: outcome.busyScope }))
+        else console.log(message('core.logConsolidationSkipped'))
         return
       }
-      const report = await runConsolidation(store, embedder, {
-        olderThanDays: resolved.decayAfterDays,
-        importanceBelow: resolved.decayImportanceBelow,
-      })
+      const { report } = outcome
       console.log(message('core.logConsolidationDone', {
         archived: report.archived,
         merged: report.merged,

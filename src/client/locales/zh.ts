@@ -826,4 +826,10 @@ export const zh: Record<EngramKey, string> = {
   tourFocusLabel: '巡游重点',
   relRefines: '提炼',
   relSupports: '支持',
+  consolidateRun: '整理一次',
+  consolidateRunning: '整理中…',
+  consolidateHint: '立即整理本库：归档长期未访问的低重要度记忆，合并相似条目。整理会占用十几秒，空闲时再点。',
+  consolidateDone: '整理完成：合并 {merged} 组，归档 {archived} 条，跳过 {skipped} 项（{ms} ms）。',
+  consolidateNoChange: '自上次整理以来没有内容变更，这次没有整理。',
+  consolidateBusy: '{scope} 库正在整理中，这次没有触发；等它结束再试。',
 }
