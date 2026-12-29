@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -37,22 +38,20 @@ let root: string | undefined
 let context: Context | undefined
 
 /** llm 替身的可切换行为：delayMs 之后返回一段文本（delayMs 很大即视为「一直挂起」）。 */
-let llmBehavior: { delayMs: number, text: string } | undefined
-/** 替身是否真的被叫到（用来确认辅助调用确实在飞）。 */
-let llmCalled = false
+let llmBehavior: { delayMs: number, text: string, onIngestStart?: () => void } | undefined
 
 const llmDouble = {
   name: 'test-engram-llm-pending',
   apply(ctx: Context): void {
     ctx.provide('llm', {
-      stream: async function* (params: { route?: unknown }) {
-        llmCalled = true
+      stream: async function* (params: { route?: unknown, purpose?: string }) {
         const behavior = llmBehavior
         if (behavior === undefined) {
           throw new Error('llm offline in test')
           // biome-ignore lint/correctness/noUnreachable: 离线桩故意首拍即抛；yield 只为满足生成器签名
           yield params
         }
+        if (params.purpose === 'engram-ingest') behavior.onIngestStart?.()
         await new Promise(resolve => setTimeout(resolve, behavior.delayMs))
         yield { type: 'block-start', index: 0, blockType: 'text' }
         yield { type: 'text-delta', index: 0, text: behavior.text }
@@ -128,8 +127,7 @@ const FINAL_TURN_EVENTS = [
 ]
 
 /** 读审计行计数。 */
-async function auditCounts(dbPath: string, sessionId: string, turn: number): Promise<{ done: number, pending: number }> {
-  const { DatabaseSync } = await import('node:sqlite')
+function auditCounts(dbPath: string, sessionId: string, turn: number): { done: number, pending: number } {
   const db = new DatabaseSync(dbPath)
   try {
     const key = encodeTurnKey(sessionId, turn)
@@ -143,7 +141,6 @@ async function auditCounts(dbPath: string, sessionId: string, turn: number): Pro
 
 afterEach(async () => {
   llmBehavior = undefined
-  llmCalled = false
   await context?.fiber?.dispose()
   context = undefined
   if (root !== undefined) await rm(root, { recursive: true, force: true })
@@ -156,19 +153,19 @@ describe('末轮摄取在关停期的可恢复性（#70）', () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('offline in test') }))
 
     const loaded = await loadPlugin()
-    // 30s ≫ 摄取的 5s 预算：辅助调用在整个断言窗口里都在飞。
-    llmBehavior = { delayMs: 30_000, text: JSON.stringify([{ content: '会议室在 5 楼东侧', kind: 'fact', importance: 0.8 }]) }
     const sessionId = 'sess-pending'
+    const dbPath = join(root!, 'engram', 'user.db')
+    let atStart: ReturnType<typeof auditCounts> | undefined
+    llmBehavior = {
+      delayMs: 30_000,
+      text: JSON.stringify([{ content: '会议室在 5 楼东侧', kind: 'fact', importance: 0.8 }]),
+      // 首次调用入口同步取证。若 pending 在调用开始后才写入，稍后轮询数据库会漏掉这个回归。
+      onIngestStart: () => { atStart ??= auditCounts(dbPath, sessionId, 1) },
+    }
     loaded.emit('session/disposed', { id: sessionId, snapshotEvents: () => FINAL_TURN_EVENTS } as never)
 
-    // 等摄取走到辅助调用：此刻它既没成功也没失败。
-    await new Promise(resolve => setTimeout(resolve, 600))
-    expect(llmCalled).toBe(true)
-
-    const counts = await auditCounts(join(root!, 'engram', 'user.db'), sessionId, 1)
-    // 修复后不变量（无条件）：辅助调用在飞 ⇒ pending 已在盘上，done 未写。
-    expect(counts.pending).toBe(1)
-    expect(counts.done).toBe(0)
+    await vi.waitUntil(() => atStart, { timeout: 5_000 })
+    expect(atStart).toEqual({ pending: 1, done: 0 })
   })
 
   it('辅助调用正常返回时，末轮摄取写 done 键且不留 pending', { timeout: 60_000 }, async () => {
@@ -179,9 +176,8 @@ describe('末轮摄取在关停期的可恢复性（#70）', () => {
     const sessionId = 'sess-done'
     loaded.emit('session/disposed', { id: sessionId, snapshotEvents: () => FINAL_TURN_EVENTS } as never)
 
-    await new Promise(resolve => setTimeout(resolve, 800))
-    const counts = await auditCounts(join(root!, 'engram', 'user.db'), sessionId, 1)
-    expect(counts.done).toBe(1)
-    expect(counts.pending).toBe(0)
+    const dbPath = join(root!, 'engram', 'user.db')
+    await expect.poll(() => auditCounts(dbPath, sessionId, 1), { timeout: 10_000 })
+      .toEqual({ done: 1, pending: 0 })
   })
 })
