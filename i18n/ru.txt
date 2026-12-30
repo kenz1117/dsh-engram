@@ -184,6 +184,7 @@ embedding endpoint returned HTTP {status}{detail}	эндпоинт эмбедд�
 embedding endpoint returned a body that is not parseable JSON	эндпоинт эмбеддингов вернул тело, которое не удалось разобрать как JSON
 embedding endpoint returned {received} vectors instead of the requested {expected}	эндпоинт эмбеддингов вернул {received} векторов вместо запрошенных {expected}
 not an array	не массив
+embedding endpoint returned missing, duplicate or invalid vector indices	в ответе эндпоинта эмбеддингов индексы векторов пропущены, повторяются или недопустимы
 embedding endpoint returned an empty vector	эндпоинт эмбеддингов вернул пустой вектор
 ({count} more not shown: narrow the query or lower the limit and retry)	(ещё {count} не показано: сузьте запрос или уменьшите limit и повторите)
 

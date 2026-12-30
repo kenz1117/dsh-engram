@@ -78,6 +78,7 @@ export const zh = {
   'store.embedderRemoteBody': '嵌入端点的响应不是可解析的 JSON',
   'store.embedderRemoteCount': '嵌入端点返回 {received} 个向量，而本次请求为 {expected} 个',
   'store.embedderRemoteCountNa': '非数组',
+  'store.embedderRemoteIndex': '嵌入端点返回的向量索引缺失、重复或无效，无法与输入文本一一对应',
   'store.embedderRemoteEmpty': '嵌入端点返回了空向量',
 
   // —— retrieve/budget.ts ——
@@ -154,6 +155,7 @@ export const en = {
   'store.embedderRemoteBody': 'embedding endpoint returned a body that is not parseable JSON',
   'store.embedderRemoteCount': 'embedding endpoint returned {received} vectors instead of the requested {expected}',
   'store.embedderRemoteCountNa': 'not an array',
+  'store.embedderRemoteIndex': 'embedding endpoint returned missing, duplicate or invalid vector indices',
   'store.embedderRemoteEmpty': 'embedding endpoint returned an empty vector',
 
   // —— retrieve/budget.ts ——

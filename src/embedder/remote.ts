@@ -44,7 +44,7 @@ export interface RemoteEmbedderOptions {
 
 /** 响应的最小形状：只取需要的字段，其余忽略。 */
 interface EmbeddingsResponse {
-  data?: { index?: number; embedding?: number[] }[]
+  data?: ({ index?: unknown; embedding?: number[] } | null)[]
 }
 
 /**
@@ -137,16 +137,24 @@ export async function createRemoteEmbedder(options: RemoteEmbedderOptions): Prom
         }),
       )
     }
-    const ordered = data.every(item => typeof item.index === 'number')
-      ? [...data].sort((left, right) => (left.index ?? 0) - (right.index ?? 0))
-      : data
-    return ordered.map(item => {
-      const values = item.embedding
+    // 全部省略 index 时沿用响应顺序。只要有一条给出 index，就必须与本批输入一一对应。
+    const indexed = data.some(item => item?.index !== undefined)
+    const ordered = new Array<Float32Array>(data.length)
+    for (const [position, item] of data.entries()) {
+      const index = indexed ? item?.index : position
+      if (
+        typeof index !== 'number' || !Number.isInteger(index)
+        || index < 0 || index >= data.length || ordered[index] !== undefined
+      ) {
+        throw new EngramError('EMBEDDER_REMOTE_FAILED', message('store.embedderRemoteIndex'))
+      }
+      const values = item?.embedding
       if (!Array.isArray(values) || values.length === 0) {
         throw new EngramError('EMBEDDER_REMOTE_FAILED', message('store.embedderRemoteEmpty'))
       }
-      return toUnitVector(values)
-    })
+      ordered[index] = toUnitVector(values)
+    }
+    return ordered
   }
 
   const embed = async (texts: readonly string[]): Promise<Float32Array[]> => {
