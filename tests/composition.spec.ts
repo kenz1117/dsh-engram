@@ -170,10 +170,18 @@ async function seedMemories(dbPath: string, pending?: PendingSeed): Promise<{ ke
   return { keep, dropped }
 }
 
+type ListeningContext = Context & { readonly webServer: { readonly port: number } }
+
+// 配置 port: 0 让系统分配端口。新宿主在 listen 完成前会返回 undefined。
+function assertListening(ctx: Context): asserts ctx is ListeningContext {
+  const port = ctx.webServer?.port
+  if (port === undefined || port === 0) throw new Error('Composition web server has no bound port after startup')
+}
+
 /** 六行 cordis.yml（webserver + system-prompt + tools + llm 替身 + engram）经真实 Loader 启动。
  *  extraConfig 追加到 engram 行 config 下（如 `    ingest: 'light'`）；
  *  pending 预置一个待补做摄取键（跨会话 pending 重放用例）。 */
-async function loadComposition(extraConfig: readonly string[] = [], pending?: PendingSeed, prepare?: (dbDir: string) => Promise<void>): Promise<Context> {
+async function loadComposition(extraConfig: readonly string[] = [], pending?: PendingSeed, prepare?: (dbDir: string) => Promise<void>): Promise<ListeningContext> {
   root = await mkdtemp(join(tmpdir(), 'dsh-engram-'))
   const dbPath = join(root, 'engram', 'user.db')
   await seedMemories(dbPath, pending)
@@ -222,6 +230,7 @@ async function loadComposition(extraConfig: readonly string[] = [], pending?: Pe
   await context.loader.await()
   // 注入子 fiber（webServer 就绪后注册路由）的完成等待。
   await new Promise(resolve => setTimeout(resolve, 300))
+  assertListening(context)
   return context
 }
 
