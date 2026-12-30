@@ -49,6 +49,8 @@ import { stripUnavailableToolMentions } from './names.ts'
 export interface ToolDeps {
   /** 每次调用解析目标 scope 的分库（user/shared 各一）。 */
   readonly openStore: (scope: EngramScope) => Promise<EngramStore>
+  /** 按 id 追查时跳过尚未创建的共享库；其他存储实现可省略。 */
+  readonly sharedStoreExists?: () => boolean
   /**
    * 项目分库解析：按会话 cwd 归属（undefined = 会话 cwd 不可得，回退插件进程目录）。
    * 与面板「项目」scope、自动摄取的落点同一口径——切换工作区时工具读写随会话走。
@@ -1876,6 +1878,19 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
     },
   })
 
+  // search / timeline 可返回三库的 id。只向下一库查询未命中的部分，并保留实际命中的句柄。
+  const locateMemories = async (ids: readonly MemoryId[]) => {
+    const found = new Map<MemoryId, { store: EngramStore; record: MemoryRecord }>()
+    for (const scope of scopesOf('all')) {
+      const remaining = ids.filter(id => !found.has(id))
+      if (remaining.length === 0) break
+      if (scope === 'shared' && deps.sharedStoreExists?.() === false) continue
+      const store = await deps.openStore(scope)
+      for (const record of await store.getMany(remaining)) found.set(record.id, { store, record })
+    }
+    return found
+  }
+
   /**
    * 渐进式披露 — 记忆铭牌批量访客：拿到一组 id 后才决定取哪几条。
    * 与 engram_search 配合使用：search 只返门牌号摘要，examine 才进房看铭牌。
@@ -1895,10 +1910,9 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
       const rawIds = Array.isArray(input.ids) ? input.ids.filter((x): x is string => typeof x === 'string') : []
       if (rawIds.length === 0) throw new Error(message('tool.examineIdsRequired'))
       const ids = rawIds.slice(0, 16).map(id => asMemoryId(id))
-      const store = await deps.openStore('user')
-      const projectStore = await deps.openStore('project')
-      const [fromUser, fromProject] = await Promise.all([store.getMany(ids), projectStore.getMany(ids)])
-      const records = [...fromUser, ...fromProject]
+      const unique = [...new Set(ids)]
+      const found = await locateMemories(unique)
+      const records = unique.map(id => found.get(id)?.record).filter((record): record is MemoryRecord => record !== undefined)
       if (records.length === 0) throw new Error(message('tool.examineAllNotFound', { count: ids.length }))
       const text = records.map((record, index) => [
         `### ${index + 1}. [${record.scope}/${record.kind}/${record.status}] id=${record.id}`,
@@ -1933,13 +1947,10 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
       if (typeof input.id !== 'string' || input.id === '') throw new Error(message('tool.neighborsIdRequired'))
       const depth = Number.isInteger(input.depth) ? Math.min(Math.max(1, input.depth as number), 3) : 1
       const seed = asMemoryId(input.id)
-      const userStore = await deps.openStore('user')
-      const projectStore = await deps.openStore('project')
-      const seedRow = await userStore.get(seed) ?? await projectStore.get(seed)
-      if (seedRow === undefined) throw new Error(message('tool.neighborsSeedNotFound', { id: String(seed) }))
-      const seedScope = seedRow.scope
-      const scopeStore = seedScope === 'user' ? userStore : projectStore
-      const neighbors = await scopeStore.neighbors(seed, depth)
+      const located = (await locateMemories([seed])).get(seed)
+      if (located === undefined) throw new Error(message('tool.neighborsSeedNotFound', { id: String(seed) }))
+      const seedScope = located.record.scope
+      const neighbors = await located.store.neighbors(seed, depth)
       if (neighbors.length === 0) return { text: renderMemoryPacket(message('tool.neighborsNone', { id: String(seed), scope: seedScope, depth }), 'tool_neighbors', '') }
       const lines = neighbors.map((record, index) => message('tool.neighborsLine', {
         index: index + 1,

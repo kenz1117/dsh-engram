@@ -1955,6 +1955,7 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
   // `profileTopN` / `injectTokenBudget` 只管画像，管不到这里。
   const toolDefinitions = createEngramTools({
     openStore,
+    sharedStoreExists: () => existsSync(join(resolved.dbDir, 'shared.db')),
     resolveProjectStore,
     embedder,
     call: callParams => streamText(ctx, { ...callParams, sessionId: callParams.sessionId ?? '' }),
