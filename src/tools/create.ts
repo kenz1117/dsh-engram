@@ -28,7 +28,7 @@ import { renderMemoryPacket, sanitizeProtocolText } from '../security/sanitize.t
 import { redactSecrets } from '../security/redact.ts'
 import {
   MAX_REWRITE_QUERIES, REWRITE_MAX_TOKENS, rewriteSystem, RRF_CONSTANT,
-  mergeQueryResults, normalizeRewriteQueries,
+  mergeQueryResults, normalizeRewriteQueries, scopedMemoryKey,
 } from '../retrieve/rewrite.ts'
 import { RECALL_TOTAL_CHARS, enforceBudget, fitWithinBudget, truncateItem } from '../retrieve/budget.ts'
 import {
@@ -780,7 +780,7 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
                 contents.push(fact.content)
               }
             }
-            if (contents.length > 0) factNotes.set(String(nodeId), contents)
+            if (contents.length > 0) factNotes.set(scopedMemoryKey({ scope, id: nodeId }), contents)
           }
         }
       }
@@ -790,7 +790,7 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
         const slot = hit.record.slot === undefined ? '' : ` ${roomLabel(hit.record.slot.room, deps.language)}#${hit.record.slot.index}`
         const date = message('tool.searchCreatedAt', { date: new Date(hit.record.createdAt).toISOString().slice(0, 10) })
         const cues = hit.cues === undefined ? '' : message('tool.searchNeighborCues', { cues: hit.cues.neighbors.join(', ') })
-        const notes = factNotes.get(String(hit.record.id))
+        const notes = factNotes.get(scopedMemoryKey(hit.record))
         const facts = notes === undefined ? '' : message('tool.searchAsOfFacts', { facts: notes.join(message('tool.separatorSemicolon')) })
         return {
           ref,
@@ -2257,6 +2257,11 @@ export async function planTour(
 
   const used = new Set<string>()
   const stops: TourStop[] = []
+  const hasStop = (record: MemoryRecord) => used.has(scopedMemoryKey(record))
+  const addStop = (record: MemoryRecord, reason: TourStop['reason']): void => {
+    used.add(scopedMemoryKey(record))
+    stops.push({ record, reason })
+  }
 
   // 阶段 1：同类簇（按 kind 出现频次从高到低，最多 2 个 kind）。
   const kindCounts = new Map<string, number>()
@@ -2265,9 +2270,8 @@ export async function planTour(
   for (const kind of topKinds) {
     for (const hit of hits) {
       if (stops.length >= maxStops) break
-      if (hit.record.kind !== kind || used.has(hit.record.id)) continue
-      stops.push({ record: hit.record, reason: 'same-kind' })
-      used.add(hit.record.id)
+      if (hit.record.kind !== kind || hasStop(hit.record)) continue
+      addStop(hit.record, 'same-kind')
     }
   }
 
@@ -2278,28 +2282,24 @@ export async function planTour(
     // 简单退化：用 hits 自身做邻居候选（保证路径合理且不引入额外 IO）。生产实现应走 engram_neighbors。
     for (const hit of hits) {
       if (stops.length >= maxStops - 1) break
-      if (used.has(hit.record.id) || hit.record.id === stop.record.id) continue
-      if (hit.record.scope !== stop.record.scope) continue
-      stops.push({ record: hit.record, reason: 'neighbor' })
-      used.add(hit.record.id)
+      if (hit.record.scope !== stop.record.scope || hasStop(hit.record)) continue
+      addStop(hit.record, 'neighbor')
     }
     // 显式 noop 仅保留扩展入口
     void neighbors
   }
 
   // 阶段 3：反差收束——情绪权重 ≥ 0.7 且未入选的命中。
-  const emotionCut = hits.find(hit => !used.has(hit.record.id) && (hit.record.imagery?.emotionalValence ?? 0) >= 0.7)
+  const emotionCut = hits.find(hit => !hasStop(hit.record) && (hit.record.imagery?.emotionalValence ?? 0) >= 0.7)
   if (emotionCut !== undefined && stops.length < maxStops) {
-    stops.push({ record: emotionCut.record, reason: 'emotional-peak' })
-    used.add(emotionCut.record.id)
+    addStop(emotionCut.record, 'emotional-peak')
   }
 
   // 阶段 4（兜底）：仍有空位则补 any remaining hit，按 score 倒序。
   for (const hit of hits) {
     if (stops.length >= maxStops) break
-    if (used.has(hit.record.id)) continue
-    stops.push({ record: hit.record, reason: 'contrast' })
-    used.add(hit.record.id)
+    if (hasStop(hit.record)) continue
+    addStop(hit.record, 'contrast')
   }
 
   const narrative = renderTourNarrative(stops, query)
