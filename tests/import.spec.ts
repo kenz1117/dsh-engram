@@ -141,6 +141,54 @@ describe('store.importPreview / importData', () => {
     expect(await store.attachEmbeddings([{ id: asMemoryId('missing-id'), embedding: vector }])).toBe(0)
   })
 
+  it('预览和导入只核对边端点，不把既有记忆向量读入 JS', async () => {
+    const { StatementSync } = await import('node:sqlite')
+    const old = await store.write({ scope: 'user', kind: 'fact', content: '已有端点', embedding: new Float32Array([1, 0]) })
+    const other = await store.write({ scope: 'user', kind: 'fact', content: '无关记录' })
+    const fresh = recordOf({ id: 'fresh-id', content: '新端点' })
+    const data: ExportData = {
+      exportedAt: 1, records: [fresh],
+      edges: [
+        { from: old.id, to: fresh.id, type: 'related', createdAt: 1 },
+        { from: fresh.id, to: asMemoryId('missing'), type: 'related', createdAt: 1 },
+      ],
+    }
+    const reads = vi.spyOn(StatementSync.prototype, 'all')
+    try {
+      expect((await store.importPreview(data)).edgesDangling).toBe(1)
+      expect(await store.importData(data)).toMatchObject({ imported: 1, edgesLinked: 1, edgesDangling: 1 })
+      const rows = reads.mock.results.flatMap(result => result.type === 'return' ? result.value : [])
+      expect(rows.some(row => row.id === old.id)).toBe(true)
+      expect(rows.some(row => row.id === other.id)).toBe(false)
+      expect(rows.some(row => row.embedding instanceof Uint8Array)).toBe(false)
+    } finally {
+      reads.mockRestore()
+    }
+  })
+
+  it('部分导入按实际入库的 id 连边，既有端点不受记忆状态影响', async () => {
+    const existing = (['active', 'archived', 'forgotten'] as const).map(status =>
+      recordOf({ id: status, content: status, status }))
+    await store.importData({ exportedAt: 1, records: existing, edges: [] })
+    const fresh = recordOf({ id: 'new', content: '新记录' })
+    const skipped = recordOf({ id: 'skipped', content: '未勾选' })
+    const duplicate = recordOf({ id: 'duplicate', content: 'active' })
+    const data: ExportData = {
+      exportedAt: 2, records: [fresh, skipped, duplicate],
+      edges: [...existing, skipped, duplicate].map(row => ({
+        from: row.id, to: fresh.id, type: 'related', createdAt: 2,
+      })),
+    }
+    expect((await store.importPreview(data)).edgesDangling).toBe(1)
+    const selectedIds = [fresh.id, duplicate.id]
+    const linkedFrom = async () => (await store.exportAll()).edges.map(edge => edge.from).sort()
+    expect(await store.importData(data, { selectedIds })).toMatchObject({ imported: 1, edgesLinked: 3, edgesDangling: 2 })
+    expect(await linkedFrom()).toEqual(['active', 'archived', 'forgotten'])
+    expect(await store.importData(data, { selectedIds, keepDuplicates: true }))
+      .toMatchObject({ imported: 1, edgesLinked: 4, edgesDangling: 1 })
+    expect(await linkedFrom()).toEqual(['active', 'archived', 'duplicate', 'forgotten'])
+  })
+
   it('边只在双端可落地时连入；悬挂边丢弃并计数', async () => {
     const a = recordOf({ id: 'edge-a', content: '端点甲' })
     const b = recordOf({ id: 'edge-b', content: '端点乙' })

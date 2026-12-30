@@ -763,6 +763,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
      slot_room, slot_index, imagery_score, next_review_at, ease_factor, interval_days, review_reps)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
   const sqlImportContentMatch = db.prepare('SELECT id FROM nodes WHERE content = ? LIMIT 1')
+  const sqlImportEndpoints = db.prepare('SELECT id FROM nodes WHERE id IN (SELECT value FROM json_each(?))')
   const sqlImportAttachEmbedding = db.prepare('UPDATE nodes SET embedding = ? WHERE id = ?')
   // Пересчёт векторов (перевод базы, ремонт): таблица и поле приходят из объявления
   // схемы, поэтому подготовка запроса — по паре имён, а не заранее. Имя проверяется
@@ -1174,6 +1175,18 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       ...(imageryScore === undefined ? {} : { imageryScore }),
       ...(initialReviewAt === undefined ? {} : { initialReviewAt }),
     }
+  }
+
+  /** 只核对导入边引用的存量端点，避免把全库正文和向量读入 JS。 */
+  const existingEndpoints = (edges: readonly MemoryEdge[], incoming: ReadonlySet<MemoryId>): Set<string> => {
+    const ids = new Set<MemoryId>()
+    for (const edge of edges) {
+      if (!incoming.has(edge.from)) ids.add(edge.from)
+      if (!incoming.has(edge.to)) ids.add(edge.to)
+    }
+    if (ids.size === 0) return new Set()
+    const rows = sqlImportEndpoints.all(JSON.stringify([...ids])) as unknown as { id: string }[]
+    return new Set(rows.map(row => row.id))
   }
 
   /** 导入分类（importPreview 与 importData 共用）：id 占用时比内容全等，否则查内容是否与库内他条全等。 */
@@ -1902,8 +1915,8 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
 
     async importPreview(data: ExportData): Promise<ImportPreview> {
       const classified = classifyForImport(data.records ?? [])
-      const storeIds = new Set((sqlAllNodes.all() as unknown as NodeRow[]).map(row => row.id))
       const importable = new Set(classified.filter(c => c.classification === 'new').map(c => c.record.id))
+      const storeIds = existingEndpoints(data.edges ?? [], importable)
       let edgesDangling = 0
       for (const edge of data.edges ?? []) {
         if (!(storeIds.has(edge.from) || importable.has(edge.from))) { edgesDangling++; continue }
@@ -1942,7 +1955,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
         return options.keepDuplicates === true && getRow(c.record.id) === undefined
       })
       const importedIds = new Set(eligible.map(c => c.record.id))
-      const storeIds = new Set((sqlAllNodes.all() as unknown as NodeRow[]).map(row => row.id))
+      const storeIds = existingEndpoints(data.edges ?? [], importedIds)
       const entityRows = data.entities ?? []
       let edgesLinked = 0
       let edgesDangling = 0
