@@ -11,6 +11,8 @@ export interface EngramEmbedder {
    * @returns 与输入同序的归一化向量（bge-small-zh-v1.5 为 512 维）。
    */
   embed(texts: readonly string[]): Promise<Float32Array[]>
+  /** 已有的加载期探针返回的向量维度，供尚未定维的库导入时参考。 */
+  readonly probedDimension?: number | undefined
   /** 模型标识（写入诊断）。 */
   readonly model: string
   /** 释放实现持有的资源（单例缓存解除；测试隔离用）。 */

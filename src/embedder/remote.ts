@@ -176,10 +176,11 @@ export async function createRemoteEmbedder(options: RemoteEmbedderOptions): Prom
 
   // 试探请求走的是与工作调用完全相同的路径：这里不另设「连接检查」，
   // 免得检查与实际请求行为分叉。
-  await embed([PROBE_TEXT])
+  const [probe] = await embed([PROBE_TEXT])
 
   return {
     model: options.model,
+    probedDimension: probe?.length,
     embed,
     // 本地没有需要释放的资源：连接由运行时池化。
     close: async () => { /* 无可释放 */ },

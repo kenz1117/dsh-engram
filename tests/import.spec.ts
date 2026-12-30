@@ -1,10 +1,12 @@
 import { mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createRemoteEmbedder } from '../src/embedder/remote.ts'
 import { openEngramStore } from '../src/store/sqlite.ts'
-import { parseImportData, parseMarkdownExport } from '../src/store/import.ts'
+import { embedImportedRecords, parseImportData, parseMarkdownExport } from '../src/store/import.ts'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { EngramEmbedder } from '../src/embedder/interface.ts'
 import type { EngramStore } from '../src/store/interface.ts'
 import { asEntityId, asMemoryId } from '../src/types.ts'
 import type { ExportData, MemoryRecord } from '../src/types.ts'
@@ -210,6 +212,143 @@ describe('store.importPreview / importData', () => {
     expect(await store.get('tool-1' as never)).toBeDefined()
     // 坏路径 loud 失败
     await expect(importTool!.execute({ path: join(dir, 'nope.json'), scope: 'user' }, fakeExec)).rejects.toThrow()
+  })
+})
+
+describe('embedImportedRecords 导入后回填', () => {
+  const a = new Float32Array([1, 0])
+  const b = new Float32Array([0, 1])
+  const other = new Float32Array([1, 0, 0])
+
+  async function imported(count: number) {
+    const records = Array.from({ length: count }, (_, i) => recordOf({ id: String(i), content: `记忆${i}` }))
+    return (await store.importData({ exportedAt: 1, records, edges: [] })).importedIds
+  }
+
+  function embedder(embed: EngramEmbedder['embed']): EngramEmbedder {
+    return { model: 'test', embed, close: async () => {} }
+  }
+
+  it('跳过非有限分量和空向量，保留两侧向量与原 id 的对应关系', async () => {
+    const ids = await imported(5)
+    const vectors = [a, new Float32Array([0, NaN]), new Float32Array(), new Float32Array([Infinity, 0]), b]
+    expect(await embedImportedRecords(store, embedder(async () => vectors), ids)).toBe(2)
+    expect(await store.vectorsFor(ids)).toEqual(new Map([[ids[0], a], [ids[4], b]]))
+  })
+
+  it('空库首条维度异常时，优先回填同维条数最多的一组', async () => {
+    const ids = await imported(3)
+    expect(await embedImportedRecords(store, embedder(async () => [other, a, b]), ids)).toBe(2)
+    expect(await store.vectorsFor(ids)).toEqual(new Map([[ids[1], a], [ids[2], b]]))
+  })
+
+  it('空库首批维度对半时不猜测，后续正常向量可定维', async () => {
+    const ids = await imported(2)
+    expect(await embedImportedRecords(store, embedder(async () => [other, a]), ids)).toBe(0)
+    expect((await store.vectorsFor(ids)).size).toBe(0)
+    expect(await embedImportedRecords(store, embedder(async () => [other, other]), ids)).toBe(2)
+  })
+
+  it('空库第一批混维时先等正常批次定维，并保留首批中匹配的向量', async () => {
+    const ids = await imported(64)
+    const provider = embedder(async texts => texts.map(text => Number(text.slice(2)) < 16 ? a : other))
+    expect(await embedImportedRecords(store, provider, ids)).toBe(48)
+    const stored = await store.vectorsFor(ids)
+    expect(stored.size).toBe(48)
+    expect(ids.slice(16).every(id => stored.get(id)?.length === 3)).toBe(true)
+    await store.write({ scope: 'user', kind: 'fact', content: '后续写入', embedding: other })
+  })
+
+  it('单个空向量不能给空库定维', async () => {
+    const ids = await imported(1)
+    expect(await embedImportedRecords(store, embedder(async () => [new Float32Array()]), ids)).toBe(0)
+    expect(await embedImportedRecords(store, embedder(async () => [a]), ids)).toBe(1)
+  })
+
+  it('已有向量的库只接收匹配维度，即使该组在批内是少数', async () => {
+    await store.write({ scope: 'user', kind: 'fact', content: '已有记忆', embedding: a })
+    const ids = await imported(3)
+    expect(await embedImportedRecords(store, embedder(async () => [other, b, other]), ids)).toBe(1)
+    expect(await store.vectorsFor(ids)).toEqual(new Map([[ids[1], b]]))
+  })
+
+  it('空库先用远端已返回的探针维度，避免异常子批占多数时定错维', async () => {
+    const ids = await imported(3)
+    const request = vi.spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('unexpected extra call'))
+      .mockResolvedValueOnce(Response.json({ data: [{ embedding: [1, 0] }] }))
+      .mockResolvedValueOnce(Response.json({ data: [{ embedding: [1, 0, 0] }, { embedding: [0, 1, 0] }] }))
+      .mockResolvedValueOnce(Response.json({ data: [{ embedding: [0, 1] }] }))
+    try {
+      const remote = await createRemoteEmbedder({ baseUrl: 'https://example.invalid', model: 'fixture', batchSize: 2 })
+      expect(await embedImportedRecords(store, remote, ids)).toBe(1)
+      expect(await store.vectorsFor(ids)).toEqual(new Map([[ids[2], b]]))
+      expect(request).toHaveBeenCalledTimes(3)
+    } finally {
+      request.mockRestore()
+    }
+  })
+
+  it('清空后首批可重新定维，不沿用清空前的向量长度', async () => {
+    await store.write({ scope: 'user', kind: 'fact', content: '旧向量', embedding: a })
+    await store.purge()
+    const ids = await imported(1)
+    expect(await embedImportedRecords(store, embedder(async () => [other]), ids)).toBe(1)
+    expect(await store.vectorsFor(ids)).toEqual(new Map([[ids[0], other]]))
+  })
+
+  it('等待嵌入时另一连接换维，只保留与新维度匹配的条目', async () => {
+    const seed = await store.write({ scope: 'user', kind: 'fact', content: '旧向量', embedding: a })
+    const ids = await imported(3)
+    const second = await openEngramStore(join(dir, 'user.db'))
+    try {
+      const provider = embedder(async () => {
+        await second.rewriteVectors([{ table: 'nodes', vector: 'embedding', id: seed.id, embedding: other }])
+        return [other, b, other]
+      })
+      expect(await embedImportedRecords(store, provider, ids)).toBe(2)
+      expect(await store.vectorsFor(ids)).toEqual(new Map([[ids[0], other], [ids[2], other]]))
+    } finally {
+      await second.close()
+    }
+  })
+
+  it('分组后另一连接刚换维，写入事务仍须拒绝旧维度', async () => {
+    const seed = await store.write({ scope: 'user', kind: 'fact', content: '旧向量', embedding: a })
+    const [id] = await imported(1)
+    expect(store.embeddingDimension).toBe(a.length)
+    const second = await openEngramStore(join(dir, 'user.db'))
+    try {
+      await second.rewriteVectors([{ table: 'nodes', vector: 'embedding', id: seed.id, embedding: other }])
+      await expect(store.attachEmbeddings([{ id: id!, embedding: b }])).rejects.toMatchObject({ code: 'EMBEDDER_DIMENSION_MISMATCH' })
+      expect((await store.vectorsFor([id!])).size).toBe(0)
+    } finally {
+      await second.close()
+    }
+  })
+
+  it.each([1, 3])('两条文本返回 %i 个向量时无法按位置配对，整批留空', async count => {
+    const ids = await imported(2)
+    expect(await embedImportedRecords(store, embedder(async () => Array.from({ length: count }, () => a)), ids)).toBe(0)
+    expect((await store.vectorsFor(ids)).size).toBe(0)
+  })
+
+  it('正常批次仍一次写入，跨批累计实际回填数', async () => {
+    const ids = await imported(33)
+    const attach = vi.spyOn(store, 'attachEmbeddings')
+    expect(await embedImportedRecords(store, embedder(async texts => texts.map(() => a)), ids)).toBe(33)
+    expect(attach.mock.calls.map(([entries]) => entries.length)).toEqual([32, 1])
+    expect((await store.vectorsFor(ids)).size).toBe(33)
+  })
+
+  it('一般写入失败不重试其他维度，下一批继续', async () => {
+    await store.write({ scope: 'user', kind: 'fact', content: '已有记忆', embedding: a })
+    const ids = await imported(33)
+    const attach = vi.spyOn(store, 'attachEmbeddings').mockRejectedValueOnce(new Error('write failed'))
+    const provider = embedder(async texts => texts.map(text => text === '记忆0' ? other : a))
+    expect(await embedImportedRecords(store, provider, ids)).toBe(1)
+    expect(attach).toHaveBeenCalledTimes(2)
+    expect(await store.vectorsFor(ids)).toEqual(new Map([[ids[32], a]]))
   })
 })
 

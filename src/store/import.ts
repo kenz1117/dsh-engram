@@ -264,18 +264,44 @@ export async function embedImportedRecords(
 ): Promise<number> {
   if (embedder === undefined || importedIds.length === 0) return 0
   const records = await store.getMany(importedIds)
+  type Groups = Map<number, { id: MemoryId; embedding: Float32Array }[]>
+  // 空库不能用同票的第一批定维。最多暂存一批，后续有可靠维度再回填。
+  let undecided: Groups | undefined
   let embedded = 0
   for (let i = 0; i < records.length; i += EMBED_BATCH_SIZE) {
     const batch = records.slice(i, i + EMBED_BATCH_SIZE)
     try {
       const vectors = await embedder.embed(batch.map(record => record.content))
-      const attached = batch
-        .map((record, position) => ({ id: record.id, embedding: vectors[position] }))
-        .filter((entry): entry is { id: MemoryId; embedding: Float32Array } => entry.embedding !== undefined)
-      embedded += await store.attachEmbeddings(attached)
+      // 数量不符就无法保证位置与 id 对齐；数量相同才可单独剔除坏向量。
+      if (vectors.length !== batch.length) continue
+      const groups: Groups = new Map()
+      let valid = 0
+      for (const [position, record] of batch.entries()) {
+        const embedding = vectors[position]
+        if (!(embedding instanceof Float32Array) || embedding.length === 0 || !embedding.every(Number.isFinite)) continue
+        const group = groups.get(embedding.length) ?? []
+        group.push({ id: record.id, embedding })
+        groups.set(embedding.length, group)
+        valid++
+      }
+      if (valid === 0) continue
+      // 已定维时以库为准，空库先看加载时的探针。两者都没有才按有效向量中的绝对多数判断。
+      const dimension = store.embeddingDimension ?? embedder.probedDimension
+      const entries = dimension === undefined
+        ? [...groups.values()].find(group => group.length > valid / 2)
+        : groups.get(dimension)
+      if (entries !== undefined) embedded += await store.attachEmbeddings(entries)
+      else if (dimension === undefined) undecided ??= groups
     } catch {
       // 单批嵌入失败：该批留空向量，可由后续导入或补嵌入路径覆盖。
     }
+  }
+  if (undecided !== undefined) {
+    try {
+      const dimension = store.embeddingDimension
+      const matching = dimension === undefined ? undefined : undecided.get(dimension)
+      if (matching !== undefined) embedded += await store.attachEmbeddings(matching)
+    } catch { /* 与正常批次相同，失败不影响其余批次。 */ }
   }
   return embedded
 }
