@@ -93,7 +93,7 @@ export type ReviewGrade = 0 | 1 | 2 | 3 | 4 | 5
 export interface ReviewSchedule {
   /** 下次到期时间（epoch 毫秒）；null = 未排期（存量条目默认）。 */
   readonly nextReviewAt: number | null
-  /** 难度系数（SM-2 ease，下限 1.3，初始 2.5）。 */
+  /** 难度系数（SM-2 ease，带 [1.3, 3.0]，初始 2.5；上下限定义见 review/sm2.ts）。 */
   readonly easeFactor: number
   /** 当前间隔天数。 */
   readonly intervalDays: number

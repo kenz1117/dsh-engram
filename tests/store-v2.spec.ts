@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { openEngramStore } from '../src/store/sqlite.ts'
 import { asMemoryId } from '../src/types.ts'
+import { MAX_INTERVAL_DAYS, MAX_REVIEW_AT_MS } from '../src/review/sm2.ts'
 import type { EngramStore } from '../src/store/interface.ts'
 
 let dir: string
@@ -207,6 +208,22 @@ describe('EngramStore 宫殿与复习调度（schema v6）', () => {
     expect(failed?.review?.reps).toBe(0)
     // 不存在的 id 返回 undefined（面板/工具据此报 404）。
     expect(await store.scheduleReview(asMemoryId('nonexistent-id'), 5)).toBeUndefined()
+  })
+
+  it('scheduleReview 连续 30 次满分回报不再溢出（issue #102 回归：真实 sqlite 落盘路径）', async () => {
+    const record = await store.write({ scope: 'user', kind: 'skill', content: '溢出回归目标' })
+    // 修复前：pass 16 起几何增长，nextReviewAt 越过 MAX_SAFE_INTEGER，绑定抛 RangeError。
+    for (let i = 0; i < 30; i++) {
+      const rec = await store.scheduleReview(record.id, 5)
+      const review = rec?.review
+      expect(review).toBeDefined()
+      expect(review?.intervalDays ?? 0).toBeLessThanOrEqual(MAX_INTERVAL_DAYS)
+      expect(review?.nextReviewAt ?? 0).toBeLessThanOrEqual(MAX_REVIEW_AT_MS)
+      expect(Number.isSafeInteger(review?.nextReviewAt ?? 0)).toBe(true)
+    }
+    // 30-pass 后间隔已饱和在上限（第 11 轮触顶）。
+    const final = await store.scheduleReview(record.id, 5)
+    expect(final?.review?.intervalDays).toBe(MAX_INTERVAL_DAYS)
   })
 
   it('dueReviews 只回收已到期条目，按最逾期在前', async () => {

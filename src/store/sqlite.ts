@@ -11,7 +11,7 @@ import { mkdir, rm } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { EngramError, EPISODE_PROXIMITY_MS_DEFAULT, EPISODE_TIMELINE_LIMIT_DEFAULT, asEntityId, asFactId, asMemoryId, asObservationId, normalizeEntityName } from '../types.ts'
 import { assignSlot } from '../palace/slots.ts'
-import { nextSchedule } from '../review/sm2.ts'
+import { INITIAL_EASE, nextSchedule } from '../review/sm2.ts'
 import { scorePlacard } from '../imagery/score.ts'
 import { message } from '../i18n/messages.ts'
 // 余弦相似度：store 检索与巩固聚类共享 src/vec.ts 的单一实现（维度不匹配告警一次）。
@@ -263,7 +263,7 @@ function rowToRecord(row: NodeRow): MemoryRecord {
     ...(hasReviewState ? {
       review: {
         nextReviewAt: row.next_review_at,
-        easeFactor: row.ease_factor ?? 2.5,
+        easeFactor: row.ease_factor ?? INITIAL_EASE,
         intervalDays: row.interval_days ?? 0,
         reps: row.review_reps ?? 0,
       },
@@ -1074,7 +1074,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
     const stored = embedding === null
       ? null
       : embedding instanceof Float32Array ? vecToBlob(embedding) : embedding
-    // 初始排期：进入复习调度的条目 ease 从 SM-2 默认 2.5、间隔 0（等首次答题推进）起。
+    // 初始排期：进入复习调度的条目 ease 从 SM-2 默认 INITIAL_EASE、间隔 0（等首次答题推进）起。
     const initialReview = input.initialReviewAt ?? null
     const safeImportance = clampUnit(importance, 0.5)
     const safeConfidence = clampUnit(confidence, 0.5)
@@ -1083,7 +1083,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       sourceSessionId, input.sourceRound ?? null, input.sourceSeq ?? null, stored,
       imageryToJson(imagery),
       input.slot?.room ?? null, input.slot?.index ?? null, input.imageryScore ?? null,
-      initialReview, initialReview === null ? null : 2.5, initialReview === null ? null : 0,
+      initialReview, initialReview === null ? null : INITIAL_EASE, initialReview === null ? null : 0,
     )
     sqlFtsInsert.run(id, tokenizeForFts(content))
     sqlLog.run(at, op, id, JSON.stringify({ kind: input.kind, scope: input.scope }))
@@ -1621,9 +1621,9 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
       const row = getRow(id)
       if (row === undefined) return undefined
       const now = Date.now()
-      // 未排期过的条目从 SM-2 初始态起步（ease 2.5 / 间隔 0 / reps 0）。
+      // 未排期过的条目从 SM-2 初始态起步（ease INITIAL_EASE / 间隔 0 / reps 0）。
       const current = rowToRecord(row).review ?? {
-        nextReviewAt: null, easeFactor: 2.5, intervalDays: 0, reps: row.review_reps ?? 0,
+        nextReviewAt: null, easeFactor: INITIAL_EASE, intervalDays: 0, reps: row.review_reps ?? 0,
       }
       const next = nextSchedule(grade, current, now)
       sqlScheduleReview.run(next.nextReviewAt, next.easeFactor, next.intervalDays, next.reps, now, id)
