@@ -36,6 +36,7 @@ describe('resolveConfig', () => {
     expect(resolved.profileTopN).toBe(8)
     expect(resolved.modelCacheDir).toBe(join(homedir(), '.dsh', 'engram', 'models'))
     expect(resolved.ingest).toBe('off')
+    expect(resolved.ingestIncludeSubagents).toBe(false)
     expect(resolved.legacyMigration).toBe('eager')
     expect(resolved.routeOverride).toBeUndefined()
     expect(resolved.decayAfterDays).toBe(30)
@@ -173,6 +174,14 @@ describe('resolveConfig', () => {
 
   it('assessReminder 非布尔 loud 失败', () => {
     expect(() => resolveConfig({ assessReminder: 'yes' as never })).toThrow(/assessReminder/)
+  })
+
+  it('ingestIncludeSubagents 默认 false，显式布尔透传，非布尔 loud 失败且与历史回填过滤独立（#84）', () => {
+    expect(resolveConfig({}).ingestIncludeSubagents).toBe(false)
+    expect(resolveConfig({ ingestIncludeSubagents: true }).ingestIncludeSubagents).toBe(true)
+    expect(resolveConfig({ ingestIncludeSubagents: true }).historyBackfill.includeSubagents).toBe(false)
+    expect(resolveConfig({ historyBackfillIncludeSubagents: true }).ingestIncludeSubagents).toBe(false)
+    expect(() => resolveConfig({ ingestIncludeSubagents: 'yes' as never })).toThrow(/ingestIncludeSubagents/)
   })
 })
 

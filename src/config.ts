@@ -182,6 +182,8 @@ export interface EngramConfig {
   hfEndpoint?: string
   /** 自动摄取档位；默认 off（显式开启才写库）。 */
   ingest?: IngestModeConfig
+  /** 实时自动摄取（含会话摘要与遗留 pending 重放）是否包含子代理会话（origin=subagent）；默认 false。不影响显式历史回填。 */
+  ingestIncludeSubagents?: boolean
   /** 信念自动巩固档位；默认 off。suggest/auto 会话结束后触发，复用 provider/model 辅助路由。 */
   reflect?: ReflectModeConfig
   /** 蒸馏/摄取覆盖路由的 provider；必须与 model 成对提供。 */
@@ -349,6 +351,8 @@ export interface ResolvedEngramConfig {
   readonly modelCacheDir: string
   readonly hfEndpoint: string | undefined
   readonly ingest: IngestModeConfig
+  /** 实时自动摄取（含会话摘要与遗留 pending 重放）是否包含子代理会话；与历史回填过滤独立。 */
+  readonly ingestIncludeSubagents: boolean
   readonly reflect: ReflectModeConfig
   /** 成对校验后的路由覆盖；undefined = 从会话日志解析路由。 */
   readonly routeOverride: { readonly provider: string; readonly model: string } | undefined
@@ -405,7 +409,7 @@ export interface ResolvedEngramConfig {
 /** 合法配置键集合（未知键 loud 失败）。 */
 const CONFIG_KEYS: ReadonlySet<string> = new Set([
   'legacyMigration', 'dbDir', 'injectProfile', 'profileTopN', 'modelCacheDir', 'hfEndpoint',
-  'ingest', 'reflect', 'provider', 'model', 'decayAfterDays', 'decayImportanceBelow',
+  'ingest', 'ingestIncludeSubagents', 'reflect', 'provider', 'model', 'decayAfterDays', 'decayImportanceBelow',
   'injectTokenBudget', 'injectItemBudgetStart', 'injectItemBudgetDecay', 'injectItemBudgetFloor',
   'rankRecencyWeight', 'rankProofWeight', 'queryRewrite',
   'autoSlot', 'reviewScheduling', 'assessReminder', 'reflectReminder', 'palaceChangeWindowSec', 'panelAccess', 'trustedHosts',
@@ -435,6 +439,7 @@ export const Config: z<EngramConfig> = z.object({
   modelCacheDir: z.string(),
   hfEndpoint: z.string(),
   ingest: z.string() as unknown as z<IngestModeConfig>,
+  ingestIncludeSubagents: z.boolean(),
   reflect: z.string() as unknown as z<ReflectModeConfig>,
   provider: z.string(),
   model: z.string(),
@@ -527,6 +532,9 @@ export function resolveConfig(config: EngramConfig = {}): ResolvedEngramConfig {
   }
   if (config.ingest !== undefined && !INGEST_MODES.has(config.ingest)) {
     throw new Error(`dsh-engram: ingest must be one of off|light|eager, got "${String(config.ingest)}"`)
+  }
+  if (config.ingestIncludeSubagents !== undefined && typeof config.ingestIncludeSubagents !== 'boolean') {
+    throw new Error('dsh-engram: ingestIncludeSubagents must be a boolean')
   }
   if (config.reflect !== undefined && !REFLECT_MODES.has(config.reflect)) {
     throw new Error(`dsh-engram: reflect must be one of off|suggest|auto, got "${String(config.reflect)}"`)
@@ -738,6 +746,7 @@ export function resolveConfig(config: EngramConfig = {}): ResolvedEngramConfig {
     modelCacheDir: config.modelCacheDir ?? join(dbDir, 'models'),
     hfEndpoint: config.hfEndpoint,
     ingest: config.ingest ?? 'off',
+    ingestIncludeSubagents: config.ingestIncludeSubagents ?? false,
     reflect: config.reflect ?? 'off',
     language: resolveLanguage(languageSetting ?? 'auto'),
     languageSetting,

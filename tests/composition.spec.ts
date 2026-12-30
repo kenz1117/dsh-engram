@@ -52,8 +52,8 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-/** 记录 llm 替身收到的调用参数（断言辅助调用的路由归属）。 */
-const llmCalls: { route?: unknown }[] = []
+/** 记录 llm 替身收到的调用参数（断言辅助调用的路由与会话归属）。 */
+const llmCalls: { route?: unknown; provider?: unknown; model?: unknown; sessionId?: unknown }[] = []
 
 /**
  * 替身的可切换行为：设置后 stream 先等 delayMs 再返回一段文本；不设置时仍是
@@ -66,7 +66,7 @@ const llmDouble = {
   name: 'test-engram-llm',
   apply(ctx: Context): void {
     ctx.provide('llm', {
-      stream: async function* (params: { route?: unknown }) {
+      stream: async function* (params: { route?: unknown; provider?: unknown; model?: unknown; sessionId?: unknown }) {
         llmCalls.push(params)
         const behavior = llmBehavior
         if (behavior === undefined) {
@@ -133,7 +133,7 @@ interface PendingSeed {
  *  句柄带 header —— 补做轮次据此决定写进哪座项目宫殿）。
  *  calls 记录每次 open 及其句柄用量，用于断言「跨会话读取确实走宿主服务」。 */
 function makePersistenceDouble(
-  header: { id: string; createdAt: number; cwd: string },
+  header: { id: string; createdAt: number; cwd: string; origin?: string },
   events: readonly unknown[],
   calls: { id: string; access: string; reads: number; closed: boolean }[] = [],
 ): unknown {
@@ -1005,6 +1005,260 @@ describe('dsh-engram real Loader composition', () => {
     expect(calls[0]?.reads).toBeGreaterThan(0)
     // 只读句柄必须释放：否则每次重放都在后端漏一个句柄。
     expect(calls[0]?.closed).toBe(true)
+  })
+
+  it('实时摄取默认过滤子代理（上一轮、末轮、摘要、遗留 pending），热路径静默且不覆盖共享路由，reflect 与显式历史回填独立（#84）', { timeout: 60_000 }, async () => {
+    llmCalls.length = 0
+    const loaded = await loadComposition(
+      ["    ingest: 'light'", "    reflect: 'suggest'"],
+      { sessionId: 'sess-sub-legacy', turn: 1 },
+    )
+    const port = loaded.webServer.port
+    llmBehavior = {
+      delayMs: 10,
+      text: JSON.stringify([{ content: '子代理测试记忆', kind: 'fact', importance: 0.7 }]),
+    }
+    try {
+      const pad = '这是一段足够长的具体描述，用来越过节流阈值并验证子代理过滤。'.repeat(12)
+      const subagentEvents = [
+        { type: 'request/header', data: { header: { config: { provider: 'zai', model: 'glm-subagent-stale' } } }, seq: 1, time: Date.now() },
+        { type: 'turn/start', data: { turn: 1 }, seq: 2, time: Date.now() },
+        { type: 'user/message', data: { content: [{ type: 'text', text: pad }] }, seq: 3, time: Date.now() },
+        { type: 'assistant/message', data: { content: [{ type: 'text', text: '答' }] }, seq: 4, time: Date.now() },
+        ...[0, 1, 2, 3, 4].map(index => ({ type: 'tool/result', data: { callId: `s${String(index)}`, isError: false }, seq: 5 + index, time: Date.now() })),
+        { type: 'turn/start', data: { turn: 2 }, seq: 20, time: Date.now() },
+        { type: 'user/message', data: { content: [{ type: 'text', text: '子代理第二轮内容' }] }, seq: 21, time: Date.now() },
+      ]
+      const mainEvents = [
+        { type: 'request/header', data: { header: { config: { provider: 'deepseek', model: 'deepseek-v4' } } }, seq: 1, time: Date.now() },
+      ]
+      loaded.provide('sessionPersistence' as never, makePersistenceDouble(
+        { id: 'sess-sub-legacy', createdAt: Date.now() - 1000, cwd: process.cwd(), origin: 'subagent' },
+        subagentEvents,
+      ) as never)
+      const emitter = loaded as unknown as { emit: (name: string, ...args: unknown[]) => unknown }
+
+      // 1. 先让主会话建立共享路由，并触发一次跨会话 pending 重放（应将遗留子代理 pending 审计跳过并出队，零 LLM 调用）。
+      const mainAgent = {
+        id: 'sess-main-1',
+        session: { id: 'sess-main-1', header: { cwd: process.cwd() }, snapshotEvents: () => mainEvents },
+      }
+      await (emitter.emit('agent/pre-step', {
+        agent: mainAgent, step: 1, turn: 1, signal: new AbortController().signal,
+      }, async () => ({ kind: 'enter', messages: [] })) as Promise<unknown>)
+      await new Promise(resolve => setTimeout(resolve, 200))
+      expect(llmCalls).toHaveLength(0)
+
+      // 2. 子代理 preStep（turn=2）与 dispose：热路径静默跳过（无 LLM 调用、无 pending/done/skip 行、无摘要），且不覆盖共享路由；reflect: suggest 照旧登记。
+      const subSession = {
+        id: 'sess-sub-hot',
+        header: { cwd: process.cwd(), origin: 'subagent' },
+        snapshotEvents: () => subagentEvents,
+      }
+      const subAgent = { id: 'sess-sub-hot', session: subSession }
+      await (emitter.emit('agent/pre-step', {
+        agent: subAgent, step: 1, turn: 2, signal: new AbortController().signal,
+      }, async () => ({ kind: 'enter', messages: [] })) as Promise<unknown>)
+      loaded.emit('session/disposed', subSession as never)
+      await new Promise(resolve => setTimeout(resolve, 300))
+      expect(llmCalls).toHaveLength(0)
+
+      // 3. 显式历史回填开启 includeSubagents 时仍独立生效（包含此前被实时重放标过 subagent skip 的第 1 轮），且复用的共享路由仍是主会话的 deepseek-v4（未被子代理覆盖）。
+      const estimate = await call(port, 'GET', '/api/engram/history-backfill?days=7&includeSubagents=true&maxTurnsPerSession=2&maxTotalTurns=2')
+      expect(estimate.status).toBe(200)
+      expect((estimate.json as { estimate: { candidates: number; pendingTurns: number } }).estimate).toMatchObject({ candidates: 1, pendingTurns: 2 })
+      const started = await call(port, 'POST', '/api/engram/history-backfill/start', { days: 7, includeSubagents: true, maxTurnsPerSession: 2, maxTotalTurns: 2 })
+      expect(started.status).toBe(200)
+      let status = await call(port, 'GET', '/api/engram/history-backfill/status')
+      for (let attempt = 0; attempt < 40 && (status.json as { progress: { state: string } }).progress.state === 'running'; attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 100))
+        status = await call(port, 'GET', '/api/engram/history-backfill/status')
+      }
+      expect((status.json as { progress: { state: string; memoriesWritten: number } }).progress).toMatchObject({ state: 'done', memoriesWritten: 1 })
+      expect(JSON.stringify(llmCalls)).toContain('deepseek-v4')
+      expect(JSON.stringify(llmCalls)).not.toContain('glm-subagent-stale')
+
+      await loaded.fiber.dispose()
+      context = undefined
+      const { DatabaseSync } = await import('node:sqlite')
+      const db = new DatabaseSync(join(root!, 'engram', 'user.db'))
+      const projectDb = new DatabaseSync(join(root!, 'engram', resolveProjectIdentity(process.cwd()).dbName))
+      try {
+        // 遗留子代理 pending 已清并写审计 skip(target_id='subagent')。
+        const legacyPending = db.prepare('SELECT COUNT(*) AS n FROM op_log WHERE op = ? AND detail = ?').get(INGEST_PENDING_OP, encodeTurnKey('sess-sub-legacy', 1)) as { n: number }
+        const legacySkip = db.prepare('SELECT COUNT(*) AS n FROM op_log WHERE op = ? AND target_id = ? AND detail = ?').get('ingest-skip', 'subagent', encodeTurnKey('sess-sub-legacy', 1)) as { n: number }
+        expect(legacyPending.n).toBe(0)
+        expect(legacySkip.n).toBe(1)
+        // 热路径子代理零摄取审计行、零会话摘要，但 reflect: suggest 维持既有登记行为。
+        const hotOps = db.prepare('SELECT COUNT(*) AS n FROM op_log WHERE detail LIKE ?').get('sess-sub-hot#%') as { n: number }
+        const hotSummary = projectDb.prepare('SELECT COUNT(*) AS n FROM session_summaries WHERE session_id = ?').get('sess-sub-hot') as { n: number }
+        const reflectPending = db.prepare('SELECT COUNT(*) AS n FROM op_log WHERE op = ? AND detail LIKE ?').get('reflect-pending', '%sess-sub-hot%') as { n: number }
+        expect(hotOps.n).toBe(0)
+        expect(hotSummary.n).toBe(0)
+        expect(reflectPending.n).toBe(1)
+      } finally {
+        db.close()
+        projectDb.close()
+      }
+    } finally {
+      llmBehavior = undefined
+    }
+  })
+
+  it('ingestIncludeSubagents=true 放行子代理实时摄取与摘要，但仍禁止子代理覆盖共享路由且不影响历史回填默认过滤（#84）', { timeout: 60_000 }, async () => {
+    const loaded = await loadComposition(["    ingest: 'light'", '    ingestIncludeSubagents: true'])
+    const port = loaded.webServer.port
+    llmBehavior = {
+      delayMs: 10,
+      text: JSON.stringify([{ content: '显式放行的子代理事实', kind: 'fact', importance: 0.7 }]),
+    }
+    try {
+      const pad = '这是一段足够长的具体描述，用来越过节流阈值并验证显式放行子代理。'.repeat(12)
+      const subagentEvents = [
+        { type: 'request/header', data: { header: { config: { provider: 'zai', model: 'glm-subagent-only' } } }, seq: 1, time: Date.now() },
+        { type: 'turn/start', data: { turn: 1 }, seq: 2, time: Date.now() },
+        { type: 'user/message', data: { content: [{ type: 'text', text: pad }] }, seq: 3, time: Date.now() },
+        { type: 'assistant/message', data: { content: [{ type: 'text', text: '答' }] }, seq: 4, time: Date.now() },
+        ...[0, 1, 2, 3, 4].map(index => ({ type: 'tool/result', data: { callId: `o${String(index)}`, isError: false }, seq: 5 + index, time: Date.now() })),
+        { type: 'turn/start', data: { turn: 2 }, seq: 20, time: Date.now() },
+        { type: 'user/message', data: { content: [{ type: 'text', text: '子代理末轮消息' }] }, seq: 21, time: Date.now() },
+      ]
+      const mainEvents = [
+        { type: 'request/header', data: { header: { config: { provider: 'deepseek', model: 'deepseek-v4' } } }, seq: 1, time: Date.now() },
+      ]
+      const historicalNormalEvents = [
+        { type: 'request/header', data: { header: { config: { provider: 'old', model: 'old-model' } } }, seq: 1, time: Date.now() },
+        { type: 'turn/start', data: { turn: 1 }, seq: 2, time: Date.now() },
+        { type: 'user/message', data: { content: [{ type: 'text', text: pad }] }, seq: 3, time: Date.now() },
+        { type: 'assistant/message', data: { content: [{ type: 'text', text: '答' }] }, seq: 4, time: Date.now() },
+        ...[0, 1, 2, 3, 4].map(index => ({ type: 'tool/result', data: { callId: `h${String(index)}`, isError: false }, seq: 5 + index, time: Date.now() })),
+      ]
+      loaded.provide('sessionPersistence' as never, {
+        list: async () => [
+          { header: { id: 'hist-sub', createdAt: Date.now() - 500, cwd: process.cwd(), origin: 'subagent' } },
+          { header: { id: 'hist-main', createdAt: Date.now() - 1000, cwd: process.cwd() } },
+        ],
+        open: async (id: string) => ({
+          id,
+          header: id === 'hist-sub'
+            ? { id, createdAt: Date.now() - 500, cwd: process.cwd(), origin: 'subagent' }
+            : { id, createdAt: Date.now() - 1000, cwd: process.cwd() },
+          read: async () => ({ eventState: 'detached', events: id === 'hist-sub' ? subagentEvents : historicalNormalEvents }),
+          close: async () => undefined,
+        }),
+      } as never)
+
+      const emitter = loaded as unknown as { emit: (name: string, ...args: unknown[]) => unknown }
+      // 主会话建立共享路由 deepseek-v4。
+      const mainAgent = {
+        id: 'sess-main-optin',
+        session: { id: 'sess-main-optin', header: { cwd: process.cwd() }, snapshotEvents: () => mainEvents },
+      }
+      await (emitter.emit('agent/pre-step', {
+        agent: mainAgent, step: 1, turn: 1, signal: new AbortController().signal,
+      }, async () => ({ kind: 'enter', messages: [] })) as Promise<unknown>)
+
+      // 子代理启用实时摄取：上一轮（turn 1）与末轮（turn 2）+ 摘要均运行，但不得覆盖共享路由。
+      const subSession = {
+        id: 'sess-sub-optin',
+        header: { cwd: process.cwd(), origin: 'subagent' },
+        snapshotEvents: () => subagentEvents,
+      }
+      const subAgent = { id: 'sess-sub-optin', session: subSession }
+      await (emitter.emit('agent/pre-step', {
+        agent: subAgent, step: 1, turn: 2, signal: new AbortController().signal,
+      }, async () => ({ kind: 'enter', messages: [] })) as Promise<unknown>)
+      await new Promise(resolve => setTimeout(resolve, 250))
+      loaded.emit('session/disposed', subSession as never)
+      await new Promise(resolve => setTimeout(resolve, 350))
+
+      // 显式历史回填默认仍过滤子代理（不受 ingestIncludeSubagents=true 影响）。
+      const estimate = await call(port, 'GET', '/api/engram/history-backfill?days=7&maxTurnsPerSession=1&maxTotalTurns=5')
+      expect(estimate.status).toBe(200)
+      expect((estimate.json as { estimate: { candidates: number; skipped: { subagent: number } } }).estimate).toMatchObject({
+        candidates: 1,
+        skipped: { subagent: 1 },
+      })
+
+      // 清空记录后启动历史回填：回填复用的共享路由必须仍是 deepseek-v4，而非子代理的 glm-subagent-only。
+      llmCalls.length = 0
+      const started = await call(port, 'POST', '/api/engram/history-backfill/start', { days: 7, maxTurnsPerSession: 1, maxTotalTurns: 1 })
+      expect(started.status).toBe(200)
+      let status = await call(port, 'GET', '/api/engram/history-backfill/status')
+      for (let attempt = 0; attempt < 40 && (status.json as { progress: { state: string } }).progress.state === 'running'; attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 100))
+        status = await call(port, 'GET', '/api/engram/history-backfill/status')
+      }
+      expect(llmCalls.length).toBeGreaterThan(0)
+      expect(JSON.stringify(llmCalls)).toContain('deepseek-v4')
+      expect(JSON.stringify(llmCalls)).not.toContain('glm-subagent-only')
+
+      await loaded.fiber.dispose()
+      context = undefined
+      const { DatabaseSync } = await import('node:sqlite')
+      const userDb = new DatabaseSync(join(root!, 'engram', 'user.db'))
+      const projectDb = new DatabaseSync(join(root!, 'engram', resolveProjectIdentity(process.cwd()).dbName))
+      try {
+        const done1 = userDb.prepare('SELECT COUNT(*) AS n FROM op_log WHERE op = ? AND detail = ?').get(INGEST_DONE_OP, encodeTurnKey('sess-sub-optin', 1)) as { n: number }
+        const done2 = userDb.prepare('SELECT COUNT(*) AS n FROM op_log WHERE op = ? AND detail = ?').get(INGEST_DONE_OP, encodeTurnKey('sess-sub-optin', 2)) as { n: number }
+        const summary = projectDb.prepare('SELECT summary FROM session_summaries WHERE session_id = ?').get('sess-sub-optin') as { summary: string } | undefined
+        expect(done1.n).toBe(1)
+        expect(done2.n).toBe(1)
+        expect(summary?.summary).toBeTruthy()
+      } finally {
+        userDb.close()
+        projectDb.close()
+      }
+    } finally {
+      llmBehavior = undefined
+    }
+  })
+
+  it('opt-in 子代理率先触发跨会话 pending 重放时：按 pending 所属历史会话归属 sessionId，且不污染共享路由（#84/#87）', { timeout: 60_000 }, async () => {
+    llmCalls.length = 0
+    const loaded = await loadComposition(
+      ["    ingest: 'light'", '    ingestIncludeSubagents: true'],
+      { sessionId: 'sess-foreign-owner', turn: 1 },
+    )
+    llmBehavior = {
+      delayMs: 10,
+      text: JSON.stringify([{ content: '跨会话重放归属验证', kind: 'fact', importance: 0.7 }]),
+    }
+    try {
+      const foreignEvents = [
+        { type: 'request/header', data: { header: { config: { provider: 'deepseek', model: 'deepseek-v4' } } }, seq: 1, time: Date.now() },
+        { type: 'turn/start', data: { turn: 1 }, seq: 2, time: Date.now() },
+        { type: 'user/message', data: { content: [{ type: 'text', text: '旧主会话末轮内容' }] }, seq: 3, time: Date.now() },
+      ]
+      loaded.provide('sessionPersistence' as never, makePersistenceDouble(
+        { id: 'sess-foreign-owner', createdAt: Date.now() - 1000, cwd: process.cwd() },
+        foreignEvents,
+      ) as never)
+      const emitter = loaded as unknown as { emit: (name: string, ...args: unknown[]) => unknown }
+      // 子代理是进程内首个进入 step=1 的会话（此前无主会话）：
+      // 1) 重放 foreign pending 必须把 sessionId 设为 sess-foreign-owner，而不是子代理 id；
+      // 2) 子代理的路由不得写入共享 state.route。
+      const firstSubAgent = {
+        id: 'sess-first-sub',
+        session: {
+          id: 'sess-first-sub',
+          header: { cwd: process.cwd(), origin: 'subagent' },
+          snapshotEvents: () => [
+            { type: 'request/header', data: { header: { config: { provider: 'zai', model: 'glm-sub-only' } } }, seq: 1, time: Date.now() },
+          ],
+        },
+      }
+      await (emitter.emit('agent/pre-step', {
+        agent: firstSubAgent, step: 1, turn: 1, signal: new AbortController().signal,
+      }, async () => ({ kind: 'enter', messages: [] })) as Promise<unknown>)
+      await new Promise(resolve => setTimeout(resolve, 400))
+
+      expect(llmCalls.length).toBeGreaterThan(0)
+      expect(llmCalls.every(entry => entry.sessionId === 'sess-foreign-owner')).toBe(true)
+      expect(llmCalls.some(entry => entry.sessionId === 'sess-first-sub')).toBe(false)
+    } finally {
+      llmBehavior = undefined
+    }
   })
 
   it('项目宫殿随工作区切换：/workspaces 列出工作区，?project= 落到对应分库', { timeout: 60_000 }, async () => {

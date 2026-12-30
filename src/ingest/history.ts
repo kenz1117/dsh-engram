@@ -344,6 +344,7 @@ export async function estimateHistoryBackfill(
   const auditStore = await deps.resolveExistingUserStore()
   let eligibleTurns = 0
   let alreadyIngested = 0
+  const skipCheck = rules.includeSubagents ? { excludeTarget: 'subagent' } : undefined
   for (const candidate of candidates) {
     eligibleTurns += candidate.turns.length
     // 幂等键固定在 user 库（与写入落哪个宫殿无关）：只查已存在的库，不因估算产生空库文件。
@@ -351,9 +352,10 @@ export async function estimateHistoryBackfill(
     for (const turn of candidate.turns) {
       // 已摄取（done）或已被确定性规则跳过（skip，issue #40）都算已处理：
       // 只认 done 时，被节流的轮次永远滞留在「待处理」，估算永不动。
+      // 显式开启子代理回填时忽略实时过滤器写入的 `subagent` skip，保持与实时过滤独立（#84）。
       const key = encodeTurnKey(candidate.header.id, turn)
       if (await auditStore.hasAudit(INGEST_DONE_OP, key)) alreadyIngested += 1
-      else if (await auditStore.hasAudit(INGEST_SKIP_OP, key)) alreadyIngested += 1
+      else if (await auditStore.hasAudit(INGEST_SKIP_OP, key, skipCheck)) alreadyIngested += 1
     }
   }
   return {
@@ -463,8 +465,10 @@ export async function runHistoryBackfill(
           ...(judge === undefined ? {} : { judge }),
           signal,
           // 历史轮次同样节流（省调用），且写入不进入复习调度。
+          // 显式开启子代理回填时忽略实时过滤器写入的 `subagent` skip，保持与实时过滤独立（#84）。
           throttle: true,
           history: true,
+          ...(rules.includeSubagents ? { ignoreSubagentSkip: true } : {}),
         })
         progress.memoriesWritten += outcome.written
         if (outcome.skipped !== null) {
