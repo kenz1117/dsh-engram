@@ -81,6 +81,83 @@ describe('EngramStore (sqlite)', () => {
     expect(result.hits[0]!.via).toBe('fts')
   })
 
+  it.each(['related', 'supports', 'refines'] as const)('search 沿 %s 出边扩展一跳，保留来源、半分与曝光顺序', async (type) => {
+    const seed = await store.write({ scope: 'user', kind: 'fact', content: '索引锚点' })
+    const next = await store.write({ scope: 'user', kind: 'fact', content: '发布流程' })
+    const other = await store.write({ scope: 'user', kind: 'fact', content: '备份策略' })
+    await store.linkEdge(seed.id, next.id, type)
+    await store.linkEdge(next.id, other.id, type)
+    await store.linkEdge(other.id, seed.id, type)
+    const { hits } = await store.search({ text: '锚点', scopes: ['user'] }, undefined)
+    expect(hits.map(hit => hit.record.id)).toEqual([seed.id, next.id])
+    expect(hits[0]!.viaEdge).toBeUndefined()
+    expect(hits[1]!.viaEdge).toEqual({ from: seed.id, type })
+    expect(hits[1]!.score).toBeCloseTo(hits[0]!.score / 2, 8)
+    const [exposure] = await store.recentOps(1)
+    expect(JSON.parse(exposure!.detail!).ids).toEqual([seed.id, next.id])
+  })
+
+  it('search 扩展遵守房间、作用域、状态和边类型，不重复直接命中', async () => {
+    await store.close()
+    store = await openEngramStore(join(dir, 'user.db'), undefined, { autoSlot: false, reviewScheduling: false })
+    const slot = { room: 'fact', index: 1 }
+    const seed = await store.write({ scope: 'user', kind: 'fact', content: '锚点', slot })
+    const allowed = await store.write({ scope: 'user', kind: 'fact', content: '同室', slot: { room: 'fact', index: 2 } })
+    const direct = await store.write({ scope: 'user', kind: 'fact', content: '锚点详情', slot: { room: 'fact', index: 3 } })
+    const outside = await store.write({ scope: 'user', kind: 'fact', content: '别室', slot: { room: 'fact-2', index: 1 } })
+    const unslotted = await store.write({ scope: 'user', kind: 'fact', content: '无房间' })
+    const project = await store.write({ scope: 'project', kind: 'fact', content: '项目', slot: { room: 'fact', index: 4 } })
+    const forgotten = await store.write({ scope: 'user', kind: 'fact', content: '已忘', slot: { room: 'fact', index: 5 } })
+    const conflict = await store.write({ scope: 'user', kind: 'fact', content: '反例', slot: { room: 'fact', index: 6 } })
+    await store.forget(forgotten.id)
+    for (const target of [allowed, direct, outside, unslotted, project, forgotten]) {
+      await store.linkEdge(seed.id, target.id, 'related')
+    }
+    await store.linkEdge(seed.id, conflict.id, 'contradicts')
+    await store.linkEdge(seed.id, conflict.id, 'supersedes')
+    const { hits } = await store.search({ text: '锚点', scopes: ['user'], rooms: ['fact'] }, undefined)
+    expect(hits.map(hit => hit.record.id).sort()).toEqual([seed.id, direct.id, allowed.id].sort())
+    expect(hits.flatMap(hit => hit.cues?.neighbors ?? [])).not.toContain(project.id)
+    expect(hits.find(hit => hit.record.id === direct.id)!.viaEdge).toBeUndefined()
+    expect(hits.find(hit => hit.record.id === allowed.id)!.viaEdge).toEqual({ from: seed.id, type: 'related' })
+  })
+
+  it('纯向量搜索的一跳命中继承最强来源的检索通道和分数', async () => {
+    const first = await store.write({ scope: 'user', kind: 'fact', content: '甲' })
+    const second = await store.write({ scope: 'user', kind: 'fact', content: '乙' })
+    const target = await store.write({ scope: 'user', kind: 'fact', content: '丙' })
+    // 刻意令最相似的来源在主键顺序上排最后。
+    const [weak, strong] = first.id < second.id ? [first.id, second.id] as const : [second.id, first.id] as const
+    const vector = new Float32Array([1, 0])
+    await store.attachEmbeddings([{ id: strong, embedding: vector }, { id: weak, embedding: new Float32Array([1, 1]) }])
+    await store.linkEdge(weak, target.id, 'supports')
+    await store.linkEdge(strong, target.id, 'related')
+    const { hits } = await store.search({ text: 'unmatched', scopes: ['user'] }, vector)
+    expect(hits.map(hit => hit.record.id)).toEqual([strong, weak, target.id])
+    expect(hits[2]!.via).toBe('vec')
+    expect(hits[2]!.viaEdge).toEqual({ from: strong, type: 'related' })
+    expect(hits[2]!.score).toBeCloseTo(hits[0]!.score / 2, 8)
+  })
+
+  it('直接命中之间的多条边不挤掉新的邻居', async () => {
+    const seed = await store.write({ scope: 'user', kind: 'fact', content: '锚点' })
+    const others = []
+    for (let i = 0; i < 12; i++) {
+      others.push(await store.write({ scope: 'user', kind: 'fact', content: `记录${i}` }))
+    }
+    // 主键顺序靠后的唯一新邻居，前面都是已经直接命中的目标。
+    others.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    const target = others.pop()!
+    for (const row of others) {
+      for (const type of ['related', 'supports', 'refines'] as const) await store.linkEdge(seed.id, row.id, type)
+    }
+    await store.linkEdge(seed.id, target.id, 'related')
+    const vector = new Float32Array([1, 0])
+    await store.attachEmbeddings(others.map(row => ({ id: row.id, embedding: vector })))
+    const { hits } = await store.search({ text: '锚点', scopes: ['user'], limit: 20 }, vector)
+    expect(hits.find(hit => hit.record.id === target.id)?.viaEdge).toEqual({ from: seed.id, type: 'related' })
+  })
+
   it('中文 2 字查询命中（2-gram 切词）', async () => {
     await store.write({ scope: 'user', kind: 'decision', content: '部署端口改为 4000' })
     const result = await store.search({ text: '端口', scopes: ['user'] }, undefined)
