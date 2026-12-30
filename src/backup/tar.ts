@@ -16,6 +16,7 @@ import { gunzip, createGzip } from 'node:zlib'
 import { promisify } from 'node:util'
 import { createTarPack, endTarPack, extractTar } from './tar-stream.ts'
 import { message } from '../i18n/messages.ts'
+import { JOBS_DB_FILENAME, isJobsDbFile } from '../jobs/queue.ts'
 import type { EngramScope } from '../types.ts'
 
 const gunzipAsync = promisify<Buffer, Buffer>(gunzip)
@@ -46,7 +47,9 @@ export async function createBackup(dbDir: string, pluginVersion: string): Promis
   await mkdir(dbDir, { recursive: true, mode: 0o700 })
   const tempDir = await mkdtemp(join(dbDir, '.backup-tmp-'))
   try {
-    const files = (await readdir(dbDir)).filter(name => name.endsWith('.db'))
+    // 仅打包记忆宫殿库；jobs.db 是持久作业队列（表结构为 jobs 而非 meta/nodes），
+    // 不属于记忆本体，打进归档会导致恢复校验必败（C12）。
+    const files = (await readdir(dbDir)).filter(name => name.endsWith('.db') && name !== JOBS_DB_FILENAME)
     // 局部可变数组构建，最终以只读契约（BackupMeta['scopes']）对外。
     const scopes: { scope: EngramScope; recordCount: number; edgeCount: number }[] = []
     const entries: { name: string; data: Buffer }[] = []
@@ -58,7 +61,8 @@ export async function createBackup(dbDir: string, pluginVersion: string): Promis
       await snapshotDatabase(path, snapshot)
       entries.push({ name, data: await readFileBuffer(snapshot) })
       // 简化：仅记录文件名，不读取每条记录数（恢复端会自己 inspect）。
-      scopes.push({ scope: name === 'user.db' ? 'user' : 'project', recordCount: 0, edgeCount: 0 })
+      const scope: EngramScope = name === 'user.db' ? 'user' : name === 'shared.db' ? 'shared' : 'project'
+      scopes.push({ scope, recordCount: 0, edgeCount: 0 })
     }
     const meta: BackupMeta = {
       schemaVersion: BACKUP_SCHEMA_VERSION,
@@ -141,8 +145,9 @@ export async function restoreBackup(archivePath: string, dbDir: string, options:
       throw new Error(message('store.backupMetaMissingPluginVersion'))
     }
 
+    // 兼容旧版本（≤ 0.13.26）已打进归档的 jobs.db：跳过不校验也不覆盖现场作业队列（C12）。
     const incoming: string[] = []
-    for (const name of (await readdir(tempDir)).filter(n => n.endsWith('.db'))) {
+    for (const name of (await readdir(tempDir)).filter(n => n.endsWith('.db') && n !== JOBS_DB_FILENAME)) {
       const path = join(tempDir, name)
       if (!(await stat(path)).isFile()) continue
       await validateDatabase(path, name)
@@ -159,7 +164,7 @@ export async function restoreBackup(archivePath: string, dbDir: string, options:
     // 在探测之后现读——否则清单里的侧文件已不存在，rename 报 ENOENT。
     const { DatabaseSync } = await import('node:sqlite')
     for (const name of await readdir(dbDir)) {
-      if (!name.endsWith('.db')) continue
+      if (!name.endsWith('.db') || name === JOBS_DB_FILENAME) continue
       const path = join(dbDir, name)
       if (!(await stat(path)).isFile()) continue
       let probe: InstanceType<typeof DatabaseSync> | undefined
@@ -184,7 +189,7 @@ export async function restoreBackup(archivePath: string, dbDir: string, options:
     const stamp = `${new Date().toISOString().replaceAll(':', '-').slice(0, 19)}-${randomUUID()}`
     const current: { readonly path: string; readonly backup: string }[] = []
     for (const name of await readdir(dbDir)) {
-      if (!/\.db(?:-wal|-shm|-journal)?$/.test(name)) continue
+      if (!/\.db(?:-wal|-shm|-journal)?$/.test(name) || isJobsDbFile(name)) continue
       const path = join(dbDir, name)
       if (!(await stat(path)).isFile()) continue
       const backup = options.keepCurrent === false
