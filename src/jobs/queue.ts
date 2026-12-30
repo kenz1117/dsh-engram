@@ -316,19 +316,19 @@ export async function openJobQueue(path: string, options: JobQueueOptions = {}):
   const sqlInsert = db.prepare(`INSERT INTO ${TABLE}
     (id, kind, payload, status, attempts, max_attempts, run_after, lease_owner, lease_expires_at, checkpoint, last_error, created_at, updated_at)
     VALUES (?, ?, ?, 'queued', 0, ?, ?, NULL, NULL, NULL, NULL, ?, ?)`)
-  const sqlDue = db.prepare(`SELECT * FROM ${TABLE}
-    WHERE ((status = 'queued' AND run_after <= ?)
-       OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?))
-    ORDER BY run_after ASC, id ASC
-    LIMIT ?`)
-  // kind 过滤走 json_each（同主库 sqlGetManyByIds 的 id 列表用法）：kinds 以 JSON 数组绑定，
-  // 语句零拼接、LIMIT 在过滤之后生效——不会让不匹配的 kind 挤占名额。
-  const sqlDueKinds = db.prepare(`SELECT * FROM ${TABLE}
-    WHERE ((status = 'queued' AND run_after <= ?)
-       OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?))
-      AND kind IN (SELECT value FROM json_each(?))
-    ORDER BY run_after ASC, id ASC
-    LIMIT ?`)
+  // 只读预检和事务内认领共用到期条件；kinds 以 JSON 数组绑定，先过滤再 LIMIT。
+  const prepareDue = (filterKinds: boolean) => {
+    const from = `FROM ${TABLE}
+      WHERE ((status = 'queued' AND run_after <= ?)
+         OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?))
+        ${filterKinds ? 'AND kind IN (SELECT value FROM json_each(?))' : ''}`
+    return {
+      any: db.prepare(`SELECT 1 ${from} LIMIT 1`),
+      list: db.prepare(`SELECT * ${from} ORDER BY run_after ASC, id ASC LIMIT ?`),
+    }
+  }
+  const sqlDue = prepareDue(false)
+  const sqlDueKinds = prepareDue(true)
   const sqlTake = db.prepare(`UPDATE ${TABLE}
     SET status = 'running', attempts = attempts + 1, lease_owner = ?, lease_expires_at = ?, updated_at = ?
     WHERE id = ?`)
@@ -397,12 +397,14 @@ export async function openJobQueue(path: string, options: JobQueueOptions = {}):
       const limit = input.limit === undefined ? 1 : requirePositiveInt(input.limit, 'limit')
       const kinds = input.kinds === undefined ? undefined : input.kinds.map(kind => requireText(kind, 'kinds'))
       const at = now()
+      const due = kinds === undefined ? sqlDue : sqlDueKinds
+      const params = kinds === undefined ? [at, at] : [at, at, JSON.stringify(kinds)]
+      // 空闲轮询不争写锁。命中后仍须在 IMMEDIATE 事务内重选，防止其他 worker 抢先认领。
+      if (due.any.get(...params) === undefined) return []
       const expiresAt = at + leaseMs
       const taken: JobRecord[] = []
       withTransaction(() => {
-        const candidates = (kinds === undefined
-          ? sqlDue.all(at, at, limit)
-          : sqlDueKinds.all(at, at, JSON.stringify(kinds), limit)) as unknown as JobRow[]
+        const candidates = due.list.all(...params, limit) as unknown as JobRow[]
         for (const row of candidates) {
           sqlTake.run(owner, expiresAt, at, row.id)
           try {
