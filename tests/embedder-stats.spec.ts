@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from 'vitest'
+import { tmpdir } from 'node:os'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createSerialChain, runSerial } from '../src/embedder/local.ts'
 
 // 进程级计数器在模块里是单例：每个用例经 vi.resetModules + 动态 import 拿
@@ -58,18 +59,84 @@ describe('runSerial 串行队列', () => {
   })
 })
 
+describe('嵌入器调用计数', () => {
+  const options = { model: 'test', baseUrl: 'https://offline.invalid', batchSize: 2 }
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.doUnmock('../src/embedder/engine.ts')
+  })
+
+  async function remote() {
+    const { embedderStatsSnapshot } = await freshStats()
+    const { createRemoteEmbedder } = await import('../src/embedder/remote.ts')
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const { input } = JSON.parse(String(init.body)) as { input: string[] }
+      if (input.includes('fail')) return new Response('', { status: 503 })
+      return Response.json({ data: input.map((_, index) => ({ index, embedding: [1, 0] })) })
+    })
+    return { embedder: await createRemoteEmbedder(options), snapshot: embedderStatsSnapshot }
+  }
+
+  it('远端探针计一次，空输入不计，成功请求按实际批数计', async () => {
+    const { embedder, snapshot } = await remote()
+    await embedder.embed([])
+    expect(snapshot()).toEqual({ attempts: 1, failures: 0 })
+    await embedder.embed(['a', 'b', 'c', 'd', 'e'])
+    expect(snapshot()).toEqual({ attempts: 4, failures: 0 }) // 探针 + 2、2、1 三批
+  })
+
+  it('远端第三批失败只计一次，未发出的批次不计', async () => {
+    const { embedder, snapshot } = await remote()
+    await expect(embedder.embed(['a', 'b', 'c', 'd', 'fail', 'f', 'g'])).rejects.toMatchObject({ code: 'EMBEDDER_REMOTE_FAILED' })
+    expect(snapshot()).toMatchObject({ attempts: 4, failures: 1, lastError: expect.stringContaining('503') })
+  })
+
+  it('远端探针在途可见，失败不重复增加调用数', async () => {
+    const { embedderStatsSnapshot } = await freshStats()
+    const { createRemoteEmbedder } = await import('../src/embedder/remote.ts')
+    vi.stubGlobal('fetch', async () => new Response('', { status: 503 }))
+    const probe = createRemoteEmbedder(options)
+    const inFlight = embedderStatsSnapshot()
+    await expect(probe).rejects.toMatchObject({ code: 'EMBEDDER_REMOTE_FAILED' })
+    expect(inFlight).toEqual({ attempts: 1, failures: 0 })
+    expect(embedderStatsSnapshot()).toMatchObject({ attempts: 1, failures: 1 })
+  })
+
+  it('本地热身和空输入不计，推理失败只计一次，后续推理照常计数', async () => {
+    const { embedderStatsSnapshot } = await freshStats()
+    const failure = new Error('extractor failed')
+    const extractor = async ([text]: string[]) => {
+      if (text === 'fail') throw failure
+      return { tolist: () => [[1, 0]] }
+    }
+    vi.doMock('../src/embedder/engine.ts', () => ({
+      resolveEngine: () => ({}),
+      loadEngineModule: async () => ({ env: {}, pipeline: async () => extractor }),
+    }))
+    const { createLocalEmbedder } = await import('../src/embedder/local.ts')
+    const embedder = await createLocalEmbedder(tmpdir(), undefined, { id: 'test', pooling: 'mean', dtype: 'q8' })
+    await embedder.embed([])
+    expect(embedderStatsSnapshot()).toEqual({ attempts: 0, failures: 0 })
+    await expect(embedder.embed(['fail'])).rejects.toBe(failure)
+    await embedder.embed(['ok'])
+    expect(embedderStatsSnapshot()).toMatchObject({ attempts: 2, failures: 1, lastError: failure.message })
+    await embedder.close()
+  })
+})
+
 describe('嵌入调用计数（进程级，本次运行）', () => {
   it('成功与失败分别累加，lastError 截断到 ~200 字符', async () => {
-    const { recordEmbedAttempt, embedderStatsSnapshot } = await freshStats()
-    recordEmbedAttempt(false)
-    recordEmbedAttempt(false)
-    recordEmbedAttempt(true, new Error('Session already started'))
+    const { trackEmbedAttempt, embedderStatsSnapshot } = await freshStats()
+    await trackEmbedAttempt(async () => undefined)
+    await trackEmbedAttempt(async () => undefined)
+    await expect(trackEmbedAttempt(async () => { throw new Error('Session already started') })).rejects.toThrow()
     const snapshot = embedderStatsSnapshot()
     expect(snapshot.attempts).toBe(3)
     expect(snapshot.failures).toBe(1)
     expect(snapshot.lastError).toBe('Session already started')
     expect(snapshot.lastFailureAtMs).toBeGreaterThan(0)
-    recordEmbedAttempt(true, new Error('x'.repeat(500)))
+    await expect(trackEmbedAttempt(async () => { throw new Error('x'.repeat(500)) })).rejects.toThrow()
     const truncated = embedderStatsSnapshot()
     expect(truncated.failures).toBe(2)
     expect(truncated.lastError!.length).toBeLessThanOrEqual(201) // 200 字符 + 省略号
@@ -77,8 +144,8 @@ describe('嵌入调用计数（进程级，本次运行）', () => {
   })
 
   it('快照是幂等副本：改快照、重复取值都不影响内部计数', async () => {
-    const { recordEmbedAttempt, embedderStatsSnapshot } = await freshStats()
-    recordEmbedAttempt(false)
+    const { trackEmbedAttempt, embedderStatsSnapshot } = await freshStats()
+    await trackEmbedAttempt(async () => undefined)
     const first = embedderStatsSnapshot()
     expect(embedderStatsSnapshot()).toEqual(first)
     // 可选字段只在有值时出现：尚未失败时没有 lastError/lastFailureAtMs。
@@ -87,8 +154,8 @@ describe('嵌入调用计数（进程级，本次运行）', () => {
   })
 
   it('非 Error 的抛出物也计入 lastError（String 化）', async () => {
-    const { recordEmbedAttempt, embedderStatsSnapshot } = await freshStats()
-    recordEmbedAttempt(true, 'plain string failure')
+    const { trackEmbedAttempt, embedderStatsSnapshot } = await freshStats()
+    await expect(trackEmbedAttempt(() => Promise.reject('plain string failure'))).rejects.toBe('plain string failure')
     expect(embedderStatsSnapshot().lastError).toBe('plain string failure')
   })
 })

@@ -14,7 +14,7 @@ const LAST_ERROR_MAX = 200
 
 /** 嵌入调用计数的只读快照。 */
 export interface EmbedderStatsSnapshot {
-  /** 本次运行的嵌入调用总次数（每次真实调用 extractor/远端请求计 1）。 */
+  /** 本次运行每次本地推理（不含热身）或远端请求（含探针，每批一次）计 1。 */
   readonly attempts: number
   /** 其中以异常告终的次数。 */
   readonly failures: number
@@ -32,19 +32,18 @@ const stats = {
   lastFailureAtMs: undefined as number | undefined,
 }
 
-/**
- * 记一次嵌入调用。调用前记 `recordEmbedAttempt(false)`；抛错时补记
- * `recordEmbedAttempt(true, error)`（或直接在 catch 里这样调）。
- * @param failed - 这次调用是否以异常告终。
- * @param error - 失败时的错误；文本进 lastError，不进入日志也不外传。
- */
-export function recordEmbedAttempt(failed: boolean, error?: unknown): void {
+/** 调用开始即计入尝试；失败只追加错误信息和失败数，原样抛给调用方。 */
+export async function trackEmbedAttempt<T>(run: () => Promise<T>): Promise<T> {
   stats.attempts += 1
-  if (!failed) return
-  stats.failures += 1
-  stats.lastFailureAtMs = Date.now()
-  const text = error instanceof Error ? error.message : String(error)
-  stats.lastError = text.length > LAST_ERROR_MAX ? `${text.slice(0, LAST_ERROR_MAX)}…` : text
+  try {
+    return await run()
+  } catch (error) {
+    stats.failures += 1
+    stats.lastFailureAtMs = Date.now()
+    const text = error instanceof Error ? error.message : String(error)
+    stats.lastError = text.length > LAST_ERROR_MAX ? `${text.slice(0, LAST_ERROR_MAX)}…` : text
+    throw error
+  }
 }
 
 /**
