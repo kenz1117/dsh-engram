@@ -1,5 +1,5 @@
 /**
- * 轻量 Toast：右上角叠层通知，默认 3 秒自动消失；hover / 键盘聚焦时暂停倒计时，
+ * 轻量 Toast：底部居中叠层通知（不再压住右上角头部操作区），默认 3 秒自动消失；hover / 键盘聚焦时暂停倒计时，
  * 移开再按剩余时长继续。最多同时可见 5 条，超出丢弃最旧的。
  * 4 种语义：info / success / error / warning（图标与配色由样式表决定，文案一律走调用方传入的字符串）。
  * 带操作按钮（如撤销）的条目默认停 8 秒（见 ui/toastTiming.ts），给够读完正文并点按钮的时间。
@@ -43,7 +43,7 @@ let toastIdCursor = 0
 const MAX_VISIBLE = 5
 
 /**
- * 把 toasts 数组渲染为右上角浮层。每帧返回新 ReactElement，调用方挂在面板根节点末尾。
+ * 把 toasts 数组渲染为底部居中浮层。每帧返回新 ReactElement，调用方挂在面板根节点末尾。
  * 悬停/聚焦暂停倒计时：进入即停表，离开按剩余时长续表（pause/resume 由 useToast 提供）。
  */
 function ToastViewport({ items, onDismiss, onPause, onResume, labels }: {

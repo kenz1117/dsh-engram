@@ -5,7 +5,7 @@
  * @module @kenz1117/dsh-engram/client/views/GovernanceView
  */
 
-import { useState } from 'react'
+import { Fragment, useState } from 'react'
 import type { ReactElement } from 'react'
 import type { ToastController } from '../Toast.tsx'
 import styles from '../panel.module.css'
@@ -15,6 +15,7 @@ import { EmptyState, kindLabel, roomPillClass, type T } from '../ui/panel-kit.ts
 import { FailureNotice } from '../ui/FailureNotice.tsx'
 import { IdentityBadge } from '../ui/IdentityBadge.tsx'
 import { useReversibleOps } from '../ui/useReversibleOps.ts'
+import { diffPair } from './diffText.ts'
 
 interface GovernanceSide {
   readonly id: string
@@ -103,11 +104,16 @@ export function GovernanceView({ t, scope, toast, reloadTick, onChanged }: Gover
   /**
    * 一侧记忆的卡片：正文、身份与「闭馆此条」。
    * 闭馆按钮长在它要闭的那条记忆上——两个同名按钮并排时，人无法知道点的是哪一侧。
+   * 正文按 token 与对侧做差异（diffPair）：独有的词用朱砂 / 青瓷 mark 标出来，先看差异再决定。
    */
-  const side = (row: GovernanceSide): ReactElement => (
-    <div className={styles.govSide}>
+  const side = (row: GovernanceSide, against: GovernanceSide, tone: 'a' | 'b'): ReactElement => {
+    const segments = diffPair(row.content, against.content)[tone]
+    return (
+    <div className={tone === 'a' ? `${styles.govSide} ${styles.govSideA}` : `${styles.govSide} ${styles.govSideB}`}>
       <span className={roomPillClass(row.kind)}>{kindLabel(t, row.kind)}</span>
-      <p>{row.content}</p>
+      <p>{segments.map((seg, index) => seg.kind === 'change' && /[\p{L}\p{N}]/u.test(seg.text)
+        ? <mark key={index} className={styles.govMark}>{seg.text}</mark>
+        : <Fragment key={index}>{seg.text}</Fragment>)}</p>
       <IdentityBadge memoryId={row.memoryId} memoryLabel={t('governanceStableId')} />
       {/* 撤销代替确认：单击立即闭馆，误点后用 toast 里的「撤销」救回。
           矛盾列表不用手动 refetch：ops 完成即 onChanged → 面板 rev 信号重取；再调一次会把在途的那条取消掉重发。 */}
@@ -117,7 +123,8 @@ export function GovernanceView({ t, scope, toast, reloadTick, onChanged }: Gover
         {t('governanceForgetSide')}
       </button>
     </div>
-  )
+    )
+  }
 
   return (
     <div>
@@ -154,8 +161,8 @@ export function GovernanceView({ t, scope, toast, reloadTick, onChanged }: Gover
               return (
                 <article key={pairKey} className={styles.govCard}>
                   <div className={styles.govSides}>
-                    {side(pair.first)}
-                    {side(pair.second)}
+                    {side(pair.first, pair.second, 'a')}
+                    {side(pair.second, pair.first, 'b')}
                   </div>
                   <div className={styles.govActions}>
                     <button type="button" className={styles.button}

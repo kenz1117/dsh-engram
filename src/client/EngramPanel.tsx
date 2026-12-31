@@ -1163,13 +1163,21 @@ function BeliefsView({ t, scope, project: _project, reloadTick, toast }: {
 function RoomDirectory({ t, byKind }: { t: T; byKind: Readonly<Record<string, number>> }): React.ReactElement {
   return (
     <div className={styles.roomList}>
-      {KINDS.map(kind => (
-        <div key={kind} className={styles.roomRow}>
-          <span className={`${styles.roomSwatch} ${roomClass(kind)}`} aria-hidden="true" />
-          <span>{kindLabel(t, kind)}</span>
-          <b className={styles.roomCount}>{byKind[kind] ?? 0}</b>
-        </div>
-      ))}
+      {KINDS.map(kind => {
+        const count = byKind[kind] ?? 0
+        // 房间容量 9 桩（与图谱页 roomIndex 的「N / 9」同一口径）：条长表达驻留程度。
+        const pct = Math.min(100, Math.round((count / 9) * 100))
+        return (
+          <div key={kind} className={styles.roomRow}>
+            <span className={`${styles.roomSwatch} ${roomClass(kind)}`} aria-hidden="true" />
+            <span>{kindLabel(t, kind)}</span>
+            <b className={styles.roomCount}>{count}</b>
+            <span className={`${styles.roomBar} ${roomClass(kind)}`} aria-hidden="true">
+              <span className={styles.roomBarFill} style={{ width: `${String(pct)}%` }} />
+            </span>
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -2470,7 +2478,7 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
         </div>
       </div>
 
-      {/* Toast 叠层（右上角，position:fixed 脱离 panel 容器）。 */}
+      {/* Toast 叠层（底部居中，position:fixed 脱离 panel 容器，不再压住头部操作区）。 */}
       {toast.viewport}
     </div>
     </div>
