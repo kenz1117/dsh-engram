@@ -560,6 +560,7 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
     CREATE INDEX IF NOT EXISTS nodes_scope_status ON nodes (scope, status);
     CREATE INDEX IF NOT EXISTS nodes_kind_created ON nodes (kind, created_at);
     CREATE INDEX IF NOT EXISTS nodes_session_created ON nodes (source_session_id, created_at);
+    CREATE INDEX IF NOT EXISTS tour_routes_node ON tour_routes (node_id);
     CREATE INDEX IF NOT EXISTS entities_name ON entities (name);
     CREATE INDEX IF NOT EXISTS node_entities_entity ON node_entities (entity_id);
     CREATE INDEX IF NOT EXISTS facts_entity ON facts (entity_id);
@@ -2035,6 +2036,8 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
             review?.nextReviewAt ?? null, review?.easeFactor ?? null, review?.intervalDays ?? null, review?.reps ?? null,
           )
           sqlFtsInsert.run(r.id, tokenizeForFts(c.content))
+          // 已有桩位的导入记录不会经过 backfillSlots，随插入按导入顺序追加到固定路线。
+          if (r.slot !== undefined && sqlRouteHas.get(r.id) === undefined) sqlRouteAppend.run(r.id)
         }
         for (const edge of data.edges ?? []) {
           if (!(storeIds.has(edge.from) || importedIds.has(edge.from))) { edgesDangling++; continue }

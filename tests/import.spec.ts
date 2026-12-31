@@ -88,6 +88,54 @@ describe('parseImportData 结构校验', () => {
 })
 
 describe('store.importPreview / importData', () => {
+  it('带桩位的记录导入后进入固定巡游，重开与重复导入都不重复登记', async () => {
+    const source = await openEngramStore(':memory:')
+    try {
+      const a = await source.write({ scope: 'user', kind: 'fact', content: '巡游甲' })
+      const b = await source.write({ scope: 'user', kind: 'decision', content: '巡游乙' })
+      const data = await source.exportAll()
+      const old = await store.write({ scope: 'user', kind: 'skill', content: '原有站点' })
+      await store.importData(data, { selectedIds: [b.id] })
+      expect((await store.routeList()).map(stop => stop.id)).toEqual([old.id, b.id])
+      await store.importData(data)
+      await store.close()
+      store = await openEngramStore(join(dir, 'user.db'))
+      expect(await store.backfillSlots(() => {})).toBe(0)
+      expect((await store.importData(data)).imported).toBe(0)
+      expect((await store.routeList()).map(stop => stop.id)).toEqual([old.id, b.id, a.id])
+      expect((await store.get(b.id))?.slot).toEqual(b.slot)
+    } finally {
+      await source.close()
+    }
+  })
+
+  it('导入时保留已有站点，无桩位记录等到排桩时再登记', async () => {
+    const reserved = recordOf({ id: 'reserved', content: '已有站点', slot: { room: 'fact', index: 1 } })
+    const pending = recordOf({ id: 'pending', content: '尚未排桩' })
+    await store.routeAppend(reserved.id)
+    await store.importData({ exportedAt: 1, records: [reserved, pending], edges: [] })
+    expect((await store.routeList()).map(stop => stop.id)).toEqual([reserved.id])
+    expect(await store.backfillSlots(() => {})).toBe(1)
+    expect((await store.routeList()).map(stop => stop.id)).toEqual([reserved.id, pending.id])
+  })
+
+  it('登记第二个站点失败时，同批节点、全文索引和路线一起回滚', async () => {
+    const { DatabaseSync } = await import('node:sqlite')
+    const db = new DatabaseSync(join(dir, 'user.db'))
+    try {
+      db.exec(`CREATE TRIGGER fail_stop BEFORE INSERT ON tour_routes WHEN NEW.node_id = 'blocked'
+        BEGIN SELECT RAISE(ABORT, 'route blocked'); END`)
+      const records = ['first', 'blocked'].map((id, i) =>
+        recordOf({ id, content: id, slot: { room: 'fact', index: i + 1 } }))
+      await expect(store.importData({ exportedAt: 1, records, edges: [] })).rejects.toThrow('route blocked')
+      expect((await store.exportAll()).records).toHaveLength(0)
+      expect(await store.routeList()).toHaveLength(0)
+      expect(db.prepare('SELECT node_id FROM nodes_fts').all()).toHaveLength(0)
+    } finally {
+      db.close()
+    }
+  })
+
   it('exportAll → importPreview：回灌自己的备份全部判 duplicate，预览与提交一致（零写入）', async () => {
     const saved = await store.write({ scope: 'user', kind: 'fact', content: '既有记忆一', importance: 0.7 })
     await store.linkEdge(saved.id, saved.id, 'related')
