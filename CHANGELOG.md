@@ -8,6 +8,35 @@
 
 > **v0.x 阶段的版本约定**：`0.MINOR.PATCH` 里的 `MINOR` 是**功能批次**而不是稳定性刻度——0.7.x 整批是「记忆宫殿信息架构」，0.8.x 整批是「面板重构」，0.9.x 整批是「稳定性与可审计」，0.10.x 整批是「多语言与数据驱动」。同一批次内的 `PATCH` 位通常是修复与加固。
 
+## [0.13.28] - 2026-12-31
+
+修复批：**21 个 PR**（外部贡献 @m8f1m8f1 2 个、@Zhangpingui 19 个）。SM-2 间隔重排溢出钳制、三个写工具缺省 scope 与 `engram_review_queue` 对齐、#84 摄取两项后续（默认过滤子代理会话、实时路由与同提供方回退）；备份恢复排除 `jobs.db`、`corridor` 去掉 `exportAll`、空队列不抢写锁、检索一跳扩展修复与同 ID 跨库区分、导入与嵌入器一批加固、复习队列全局上限与遗忘后保留桩号。无新增工具；新增 1 个配置键 `ingestIncludeSubagents`（默认 `false`，不破坏旧配置）。
+
+### Fixed
+
+- **SM-2 调度溢出（#102 / PR #103，外部贡献 @m8f1m8f1）**：连续 `engram_report grade=5` 约 16 次后 `nextReviewAt` 越过 `Number.MAX_SAFE_INTEGER`；node:sqlite 绑定越界值不抛错、溢出值先落盘，`RangeError` 抛在回读（`rowToRecord`）——毒值跨连接，读面全砖（get / exportAll / import 全抛），应用层无法自愈。现在间隔上限 36500 天、ease 带 [1.3, 3.0]、到期时间硬顶 JS Date 上界 8.64e15；钳制线以下行为逐位不变（间隔 1 → 6 → 16 → 45）。
+  - **只防新写入**：已落盘的存量毒行不会自愈，需手工执行 `UPDATE nodes SET next_review_at = NULL WHERE next_review_at > 9007199254740991;` 与 `UPDATE nodes SET review_reps = 0 WHERE review_reps > 9007199254740991;`（详见 #102 勘误）。
+  - ease 上限 3.0 会让历史 ease > 3.0 的条目下次回报落到 3.0，是有意的有界化。
+- **三个写工具缺省 scope 与 `engram_review_queue` 对齐（#100 / PR #101，外部贡献 @m8f1m8f1）**：`engram_update` / `engram_forget` / `engram_report` 缺省只查 project 库，队列返回的 user / shared 库 id 会被报「不存在」，整条 review → report 链路断在最后一步。现在缺省按 user → project → shared 逐库查找、命中即处理，显式 `scope` 仍只查指定库；`forget` 仅对 `NOT_FOUND` 续查下一库、其余异常原样上抛不吞错；三个工具改用专属文案键，旧的共享键无残留引用。已知取舍：`import` 可产生跨库同 ID（见下），缺省会命中最先找到的那条，与 `examine` / `neighbors` 一致，暂不新增 `scope` 参数。
+- **#84 摄取后续（PR #93 / #94，外部贡献 @Zhangpingui）**：默认过滤子代理会话（新配置 `ingestIncludeSubagents`，默认 `false`，覆盖实时摄取、会话摘要与遗留 pending 重放；子代理不覆盖共享路由，显式开启时也不污染历史回填）；实时路由遵守靠后的 `model/selection` 事件，`model_not_found` 时在同 provider 内用宿主默认模型回退一次，失败写终态 skip 阻断无限重放。
+- **检索**：一跳关系扩展恢复（#106：读侧取 `from_id` / `to_id` 却按 `from` / `to` 读，扩展被静默跳过；现按来源得分复用预编译查询、继承来源通道 `via`、相邻桩位提示限定同 scope）；跨库同 ID 的记忆在多查询融合 / 时点事实 / 主题巡游按 `scope+id` 识别，不再合并排名分或互相顶掉（#113）。
+- **工具**：`engram_examine` / `engram_neighbors` 能找到 shared 库的 id（#107，不再为此创建空 `shared.db`，输入顺序与去重保留）；`engram_review_queue` 按全局 `limit` 截断、最逾期在前、编号连续，不再每库各取 N 条（#115）。
+- **存储 / 导入**：导入回填嵌入遇到单条坏向量不再让整批 31 条好向量一起回滚（#108：按输入位置绑定、过滤空/非有限向量、维度以库内为准，空库看探针维度，无可靠维度时按绝对多数或暂存一批）；模型转换路径写向量前也校验分量有限（#114：`rewriteVectors` 绕过了写入的维度检查）；导入检查边端点只查被引用的存量 id，不再整表读 nodes（#117）；带桩位的导入记录在同事务内补登固定巡游并给 `tour_routes(node_id)` 建非唯一索引（#118；不恢复自定义顺序、不补录旧版本已漏站）；遗忘记录保留原桩号（#116：`MAX(slot_index)` 含 forgotten 行，避免恢复旧记忆时重号；存量重复坐标不重排）。
+- **备份 / 作业**：备份、恢复、普查排除独立作业队列 `jobs.db`，恢复前停用 reflect worker 并串行化恢复（#97，方案 C12；兼容旧归档里已打进的 `jobs.db`，跳过不校验不覆盖现场队列）；反射 worker 空队列时先只读预检、不再每秒抢 `BEGIN IMMEDIATE` 写锁（#104，方案 P10）。
+- **嵌入器**：远端嵌入批次校验 `index`（重复 / 混合缺失 / 越界 / 非整数 → `EMBEDDER_REMOTE_FAILED`，合法乱序照常接受，补齐中英俄三语文案，#105）；遥测计数修正（本地一次失败不再算两次，远端按实际 HTTP 批次计数含启动探针，#109）。
+- **面板路由性能（#98，外部贡献 @Zhangpingui）**：`GET /api/engram/corridor` 去掉 `exportAll()`，改轻量 SQL 子图查询。
+- **测试 / CI**：composition 测试在启动处验证端口已绑定（#110）；engine-smoke 阶段结束清理 10 分钟超时定时器（#111）；ingest-drain 单测在快照首条与持久化完成后再判定（#112）。
+
+### Changed
+
+- 测试 1310 → 1437（2 skipped）；lint 0 error（15 条原有 warning）；新增 `tour_routes_node` 索引（旧库首次打开时建立）。README 致谢新增 @m8f1m8f1、@Zhangpingui。
+
+### 未验证 / 已知边界
+
+- 存量损坏行（SM-2 溢出毒值）不会自动修复，需手工 SQL（见上）；本轮没有在含毒值的真实库上走修复流程。
+- 历史 ease > 3.0 的条目下次回报会被夹到 3.0；已存在的重复桩位、旧版本导入造成的固定巡游漏站不会自动补；导入只按本次实际写入顺序追加站点，不恢复自定义路线顺序。
+- 本机（macOS arm64 + Node v24.20.0）跑了 typecheck、全量测试（1437 passed / 2 skipped）与 lint；未跑 `ENGRAM_E2E=1` 的真实模型推理与 Windows 环境；PR 作者报告在 Node 22.19 / 24.0 / 24.20 / 26.15 与 `ENGRAM_E2E=1` 下各自通过，维护者未逐机复验；英文与俄文措辞未经母语者审校。
+
 ## [0.13.27] - 2026-12-29
 
 B 批第三刀（方案 §9 的 B3：操作与可达性）+ 两个 issue 批次。忘记类操作改为立即执行 + 撤销；三处弹层有了焦点管理；两张图能纯键盘操作；记录页改成「加载更多」，复习队列筛选挪到服务端；切页签不再丢本地状态。**整理有了手动入口**（#99：面板按钮 + `engram_consolidate` 工具 + 路由互斥）；`engram_review` 缺省 scope 找不到跨库条目的问题修掉（#96，外部贡献）。数据层只加了一个只读筛选项。

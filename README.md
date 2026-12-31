@@ -417,6 +417,9 @@ pnpm test
 - **[@lujfsd](https://github.com/lujfsd)（路杰锋）** —— [PR #2](https://github.com/kenz1117/dsh-engram/pull/2)：适配新版 dsh 的 `sessionPersistence` 只读句柄（新版已移除 `load()`）、摄取逐条判宫殿（提炼输出新增 `scope`）、项目宫殿随工作区切换（`GET /api/engram/workspaces` + 面板工作区选择器），并把无 git 时的分库命名从「cwd 前 12 字符」改为 cwd 全量 sha256（修掉同前缀目录撞库）。随 PR 附 17 条测试与两份设计文档。
 - **[@f0909172434](https://github.com/f0909172434)** —— [PR #4](https://github.com/kenz1117/dsh-engram/pull/4)：遗留项目库迁移的归属治理——eager 迁移改名时补写 JSON 墓碑 sidecar（`<旧库名>.migrated-to`，独占创建 + 0o600，记录 `migratedTo` / `claimedByCwd` / `claimedAt`），后续工作区撞上同一旧命名时收到指向先前归属的告警；新增 `legacyMigration` 配置（`eager` 默认自动迁移 / `conservative` 不动旧库只告警），迁移结果细化为 `renamed` / `kept-both` / `deferred` / `already-migrated` 等状态。随 PR 附测试。
 
+- **[@m8f1m8f1](https://github.com/m8f1m8f1)** —— [PR #96](https://github.com/kenz1117/dsh-engram/pull/96)（0.13.27）、[PR #101](https://github.com/kenz1117/dsh-engram/pull/101)、[PR #103](https://github.com/kenz1117/dsh-engram/pull/103)（0.13.28）：`engram_review` 缺省跨库查找；`engram_update` / `engram_forget` / `engram_report` 三个写工具的缺省 scope 与 `engram_review_queue` 对齐；SM-2 间隔调度溢出钳制（附存量损坏行的实测勘误与手工修复 SQL）。每个 PR 都带独立三库 SQLite 复现与红绿测试。
+- **[@Zhangpingui](https://github.com/Zhangpingui)** —— 0.13.28 一批 19 个 PR：[PR #93](https://github.com/kenz1117/dsh-engram/pull/93) / [PR #94](https://github.com/kenz1117/dsh-engram/pull/94)（#84 摄取后续：默认过滤子代理会话、实时路由与同提供方回退）、[PR #97](https://github.com/kenz1117/dsh-engram/pull/97)（备份恢复排除 `jobs.db`）、[PR #98](https://github.com/kenz1117/dsh-engram/pull/98)（`corridor` 轻量 SQL 子图查询），以及 [PR #104](https://github.com/kenz1117/dsh-engram/pull/104)–[PR #118](https://github.com/kenz1117/dsh-engram/pull/118) 15 个修复（jobs 空转、嵌入器批次校验与计数、检索一跳扩展、shared 读工具、导入坏向量与端点查询、跨库同 ID 去重、向量有限性、复习队列全局上限、保留遗忘桩号、导入补登固定巡游、CI 与测试时序）。均附复现、红绿测试与边界说明。
+
 ## 许可证
 
 [MIT](LICENSE) © 2026 KenZ (kenz1117)
