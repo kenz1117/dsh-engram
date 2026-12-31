@@ -1553,6 +1553,8 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
           if (row.room !== null) latestPlacardByRoom.set(row.room, row.caption)
         }
         const roomLines = Object.entries(rooms)
+          // 排桩需要保留空房的最大序号，检索目录只列仍有记录的房间。
+          .filter(([, state]) => state.count > 0)
           .sort(([a], [b]) => a.localeCompare(b))
           .map(([room, state]) => {
             const placard = latestPlacardByRoom.get(room)

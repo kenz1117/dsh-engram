@@ -197,6 +197,27 @@ describe('EngramStore list (management view)', () => {
 })
 
 describe('EngramStore 宫殿与复习调度（schema v6）', () => {
+  it('遗忘末尾桩位后释放容量但不复用序号，恢复旧记忆时不会重号', async () => {
+    const save = (content: string) => store.write({ scope: 'user', kind: 'episode', content })
+    const entries = []
+    for (let i = 1; i <= 5; i++) entries.push(await save(String(i)))
+    await store.forget(entries[3]!.id)
+    await store.forget(entries[4]!.id)
+    expect((await store.slotCountsByRoom()).episode).toEqual({ count: 3, maxIndex: 5 })
+    const fresh = await save('新增')
+    expect(fresh.slot).toEqual({ room: 'episode', index: 6 })
+    expect((await store.restore(entries[3]!.id)).slot).toEqual({ room: 'episode', index: 4 })
+    expect((await store.get(fresh.id))?.slot?.index).toBe(6)
+  })
+
+  it('整间房的记录都被遗忘时，下一条仍接着原桩号排', async () => {
+    const first = await store.write({ scope: 'user', kind: 'fact', content: '旧位置' })
+    await store.forget(first.id)
+    expect((await store.slotCountsByRoom()).fact).toEqual({ count: 0, maxIndex: 1 })
+    const second = await store.write({ scope: 'user', kind: 'fact', content: '新位置' })
+    expect(second.slot).toEqual({ room: 'fact', index: 2 })
+  })
+
   it('写入期自动排桩：按 kind 分房、序号递增、登记巡游路线、1 天后到期', async () => {
     const fact = await store.write({ scope: 'user', kind: 'fact', content: '自动排桩的事实' })
     expect(fact.slot).toEqual({ room: 'fact', index: 1 })

@@ -68,6 +68,15 @@ describe('engram tools', () => {
     expect(saved?.kind).toBe('preference')
   })
 
+  it('engram_stats 的检索目录不列出只剩遗忘记录的房间', async () => {
+    const old = await store.write({ scope: 'user', kind: 'fact', content: '已遗忘', slot: { room: 'old-room', index: 1 } })
+    await store.forget(old.id)
+    await store.write({ scope: 'user', kind: 'skill', content: '仍在使用', slot: { room: 'current-room', index: 1 } })
+    const result = await tools.get('engram_stats')!.execute({ scope: 'user' }, fakeExec) as { text: string }
+    expect(result.text).not.toContain('old-room')
+    expect(result.text).toContain('current-room')
+  })
+
   it('engram_search 返回命中与降级标记', async () => {
     await store.write({ scope: 'user', kind: 'fact', content: '部署在 4000 端口' })
     const result = await tools.get('engram_search')!.execute({ query: '端口', scope: 'user' }, fakeExec) as { degraded: boolean; text: string }

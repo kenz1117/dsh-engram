@@ -812,8 +812,10 @@ export async function openEngramStore(path: string, rankBoost: RankBoostOptions 
   const sqlDueReviews = db.prepare(`SELECT * FROM nodes
     WHERE status = 'active' AND next_review_at IS NOT NULL AND next_review_at <= ?
     ORDER BY next_review_at ASC LIMIT ?`)
-  const sqlSlotCounts = db.prepare(`SELECT slot_room AS room, MAX(slot_index) AS maxIndex, COUNT(*) AS n
-    FROM nodes WHERE slot_room IS NOT NULL AND status != 'forgotten' GROUP BY slot_room`)
+  // 遗忘腾出容量，保留原桩号。MAX 必须包含空桩，否则恢复旧记忆时会重号。
+  const sqlSlotCounts = db.prepare(`SELECT slot_room AS room, MAX(slot_index) AS maxIndex,
+    COUNT(*) FILTER (WHERE status != 'forgotten') AS n
+    FROM nodes WHERE slot_room IS NOT NULL GROUP BY slot_room`)
   const sqlSetSlot = db.prepare('UPDATE nodes SET slot_room = ?, slot_index = ? WHERE id = ?')
   const sqlUnslotted = db.prepare(`SELECT * FROM nodes WHERE slot_room IS NULL AND status = 'active'
     ORDER BY kind, created_at`)
