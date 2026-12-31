@@ -386,8 +386,11 @@ async function preStep(
   // 在当前环境可能已不可用（如换过提供商），用当前模型才跑得通。
   // 子代理会话即使显式开启 ingestIncludeSubagents 也不得覆盖共享 state.route（#84）：
   // 子代理常冻结旧模型或专用路由，避免污染历史回填、词典填充与工具侧路由。
+  // 优先级：显式覆盖 > 会话日志（含后置 model/selection）> 宿主默认模型（仅当首轮尚无日志头时补位）。
   if (step === 1) {
-    const currentRoute = resolved.routeOverride ?? routeFromEvents(agent.session.snapshotEvents() as unknown as readonly SessionEventLike[])
+    const currentRoute = resolved.routeOverride
+      ?? routeFromEvents(agent.session.snapshotEvents() as unknown as readonly SessionEventLike[])
+      ?? liveDefaultRoute(ctx)
     if (currentRoute !== undefined) {
       sessionState.route = currentRoute
       if (!subagent) state.route = currentRoute
@@ -397,6 +400,7 @@ async function preStep(
   // 写入路由：本会话有 cwd 时默认进项目宫殿、逐条采纳模型的 scope 判定；无 cwd 只能进私人宫殿。
   const routing = ingestWriteRouting(sessionCwd(agent.session), openStoreForProjectCwd, openStore)
   if (step === 1 && mode !== 'off' && (!subagent || resolved.ingestIncludeSubagents)) {
+    const fallbackRoute = resolved.routeOverride === undefined ? liveDefaultRoute(ctx) : undefined
     // 重放待补做的末轮摄取（上次会话 disposed 失败/超时的 pending 键）。
     if (!state.pendingReplayed) {
       state.pendingReplayed = true
@@ -410,6 +414,7 @@ async function preStep(
         mode,
         includeSubagents: resolved.ingestIncludeSubagents,
         routeOverride: resolved.routeOverride,
+        ...(fallbackRoute === undefined ? {} : { fallbackRoute }),
         // Провайдер Jev: панель → cordis.yml → маршрут этой сессии (тот же, что у извлечения).
         ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => sessionState.route?.provider),
         // 按每条 pending 所属的历史会话传递 sessionId，避免借用当前触发会话（#84/#87）。
@@ -433,6 +438,7 @@ async function preStep(
         embedder,
         mode,
         routeOverride: resolved.routeOverride,
+        ...(fallbackRoute === undefined ? {} : { fallbackRoute }),
         // Провайдер Jev: панель → cordis.yml → маршрут этой сессии (тот же, что у извлечения).
         ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => sessionState.route?.provider),
         ...(resolved.ingestIncludeSubagents ? { ignoreSubagentSkip: true } : {}),
@@ -654,6 +660,30 @@ function isSubagentSession(session: { readonly header?: { readonly origin?: stri
   return sessionOrigin(session) === 'subagent'
 }
 
+/** 可选宿主服务 agentDefaultModel 的窄视图（不加入 inject，服务缺席时安全降级，#84）。 */
+interface AgentDefaultModelView {
+  currentSelection(): { readonly provider?: unknown; readonly model?: unknown } | undefined
+}
+
+/**
+ * 读取宿主实时默认模型（`ctx.get('agentDefaultModel').currentSelection()`）。
+ * 仅用于日志路由命中 `model_not_found` 时的同 provider 单次 fallback，不改变默认跟随会话路由的行为。
+ */
+function liveDefaultRoute(ctx: Context): LlmRoute | undefined {
+  const service = ctx.get('agentDefaultModel' as never) as AgentDefaultModelView | undefined
+  if (typeof service?.currentSelection !== 'function') return undefined
+  try {
+    const selection = service.currentSelection()
+    if (typeof selection?.provider !== 'string' || typeof selection.model !== 'string') return undefined
+    const provider = selection.provider.trim()
+    const model = selection.model.trim()
+    if (provider === '' || model === '') return undefined
+    return { provider, model }
+  } catch {
+    // 可选宿主服务读取失败时继续沿用日志路由。
+    return undefined
+  }
+}
 /**
  * 只读打开会话日志 → 交给调用方读取 → 必关闭句柄。
  * close 失败不掩盖读取结果（读取成功而 close 失败时仍返回成功值）。
@@ -1293,8 +1323,11 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
   }, 'dsh-engram: close embedder')
 
   // 辅助请求写 engram 自己的操作日志（下游插件禁止向会话日志写未知事件类型）。
+  // 纳入在飞登记簿，确保卸载 drain 关库前已尝试路由的审计行落盘（#84）。
   const logIngestRequest = (data: IngestRequestEventData): void => {
-    void openStore('user').then(store => store.audit('ingest-request', 'AUX', JSON.stringify(data))).catch(() => { /* 审计失败不影响摄取 */ })
+    void ingests.track(openStore('user')
+      .then(store => store.audit('ingest-request', 'AUX', JSON.stringify(data)))
+      .catch(() => { /* 审计失败不影响摄取 */ }))
   }
 
   // pending 重放是进程级一次；画像、证据提醒和会话路由按 session 隔离。
@@ -1851,21 +1884,26 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
     .filter(pack => Object.keys(pack.entries).length > 0)
 
   /** 组装历史回填依赖；source 每次现取，兼容持久化服务在插件之后挂载的组合。 */
-  const buildHistoryDeps = (): HistoryBackfillDeps => ({
-    source: persistenceService(),
-    resolveStore: openStoreForProjectCwd,
-    openUserStore: () => openStore('user'),
-    resolveExistingUserStore: openUserStoreIfExists,
-    embedder,
-    // 回填必须走提炼管线：ingest=off 的部署也允许手工回填，按最省的 light 档提炼。
-    mode: resolved.ingest === 'off' ? 'light' : resolved.ingest,
-    // 优先用当前可用路由（配置覆盖 > 当前会话在用的模型）——历史日志里的旧 provider/model 可能已不可用。
-    routeOverride: resolved.routeOverride ?? preStepState.route,
-    call: callParams => streamText(ctx, callParams),
-    logRequest: logIngestRequest,
-    // 面板覆盖免缓存装配：每次回填运行时读 jev-config.json，面板保存立即生效。
-    ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => (resolved.routeOverride ?? preStepState.route)?.provider),
-  })
+  const buildHistoryDeps = (): HistoryBackfillDeps => {
+    const routeOverride = resolved.routeOverride ?? preStepState.route
+    const fallbackRoute = routeOverride === undefined ? liveDefaultRoute(ctx) : undefined
+    return {
+      source: persistenceService(),
+      resolveStore: openStoreForProjectCwd,
+      openUserStore: () => openStore('user'),
+      resolveExistingUserStore: openUserStoreIfExists,
+      embedder,
+      // 回填必须走提炼管线：ingest=off 的部署也允许手工回填，按最省的 light 档提炼。
+      mode: resolved.ingest === 'off' ? 'light' : resolved.ingest,
+      // 优先用当前可用路由（配置覆盖 > 当前会话在用的模型）——历史日志里的旧 provider/model 可能已不可用。
+      routeOverride,
+      ...(fallbackRoute === undefined ? {} : { fallbackRoute }),
+      call: callParams => streamText(ctx, callParams),
+      logRequest: logIngestRequest,
+      // 面板覆盖免缓存装配：每次回填运行时读 jev-config.json，面板保存立即生效。
+      ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => (routeOverride ?? fallbackRoute)?.provider),
+    }
+  }
 
   /** 回填任务（进程内单例；面板轮询它的进度，工具同步等待自己的那一次运行）。 */
   let backfillJob:
@@ -2144,6 +2182,7 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
       const events = session.snapshotEvents() as unknown as readonly SessionEventLike[]
       const sessionId = String(session.id)
       const cwd = sessionCwd(session)
+      const fallbackRoute = resolved.routeOverride === undefined ? liveDefaultRoute(ctx) : undefined
       // 登记进在飞登记簿（issue #70）：宿主不等待本观察器，headless 秒退时卸载会先
       // 关库；drain 让末轮摄取有机会在关库前把 done 键写完。
       void ingests.track(ingestFinalTurn({
@@ -2158,6 +2197,7 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
         embedder,
         mode,
         routeOverride: resolved.routeOverride,
+        ...(fallbackRoute === undefined ? {} : { fallbackRoute }),
         ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => (resolved.routeOverride ?? routeFromEvents(events))?.provider),
         ...(resolved.ingestIncludeSubagents ? { ignoreSubagentSkip: true } : {}),
         call: params => streamText(ctx, { ...params, sessionId: session.id }),
@@ -2170,11 +2210,13 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
         // 照旧 fire-and-forget（.catch 已挂，不产生未处理 rejection）。
         .then(outcome => {
           if (outcome === null) return undefined
+          const summaryFallback = resolved.routeOverride === undefined ? liveDefaultRoute(ctx) : undefined
           return ensureSessionSummary({
             events,
             sessionId,
             // 摘要落会话主库（与历史回填口径一致）：有 cwd 落该项目库，无 cwd 落 user 库。
             openStore: () => (cwd === undefined ? openStore('user') : openStoreForProjectCwd(cwd)),
+            ...(summaryFallback === undefined ? {} : { fallbackRoute: summaryFallback }),
             call: params => streamText(ctx, { ...params, sessionId: session.id }),
             logRequest: logIngestRequest,
             mode,

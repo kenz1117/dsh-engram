@@ -642,4 +642,56 @@ describe('提取失败熔断（issue #75）', () => {
     expect(await userStore.hasAudit(INGEST_DONE_OP, encodeTurnKey('sub-drained', 1))).toBe(true)
     expect(await userStore.hasAudit(INGEST_DONE_OP, encodeTurnKey('sub-drained', 2))).toBe(false)
   })
+
+  it('历史回填无显式覆盖时支持同 provider 单次 fallback，显式覆盖则保持权威（#84）', async () => {
+    const staleSource = (id: string): HistoryLogSource => ({
+      list: async () => [{ id, createdAt: NOW, cwd: '/repo/a' }],
+      load: async () => ({
+        events: [
+          { type: 'request/header', data: { header: { config: { provider: 'deepseek', model: 'deepseek-stale' } } }, seq: 1, time: NOW },
+          ...turnEvents(1),
+        ],
+      }),
+    })
+    const seen: { provider: string; model: string }[] = []
+    const deps = {
+      ...makeDeps(staleSource('a'), { count: 0 }),
+      now: () => NOW,
+      routeOverride: undefined,
+      fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4-live' },
+      call: async (params: { route: { provider: string; model: string } }) => {
+        seen.push(params.route)
+        if (params.route.model === 'deepseek-stale') throw Object.assign(new Error('stale'), { code: 'MODEL_NOT_FOUND' })
+        return JSON.stringify([{ kind: 'fact', content: '回填 fallback 写入的事实', importance: 0.7 }])
+      },
+    }
+    const result = await runHistoryBackfill(deps, DEFAULTS, {}, () => undefined, new AbortController().signal)
+    expect(result.state).toBe('done')
+    expect(result.memoriesWritten).toBe(1)
+    expect(seen.slice(0, 2)).toEqual([
+      { provider: 'deepseek', model: 'deepseek-stale' },
+      { provider: 'deepseek', model: 'deepseek-v4-live' },
+    ])
+
+    // 显式指定 provider/model 时不得自动切 fallback。
+    const explicitSeen: { provider: string; model: string }[] = []
+    const result2 = await runHistoryBackfill(
+      {
+        ...makeDeps(staleSource('b'), { count: 0 }),
+        now: () => NOW,
+        routeOverride: undefined,
+        fallbackRoute: { provider: 'deepseek', model: 'deepseek-v4-live' },
+        call: async (params: { route: { provider: string; model: string } }) => {
+          explicitSeen.push(params.route)
+          throw Object.assign(new Error('pinned missing'), { code: 'MODEL_NOT_FOUND' })
+        },
+      },
+      DEFAULTS,
+      { provider: 'deepseek', model: 'deepseek-pinned' },
+      () => undefined,
+      new AbortController().signal,
+    )
+    expect(result2.turnsFailed).toBe(1)
+    expect(explicitSeen.every(route => route.model === 'deepseek-pinned')).toBe(true)
+  })
 })
