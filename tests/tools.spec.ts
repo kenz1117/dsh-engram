@@ -805,6 +805,48 @@ describe('engram_review 默认跨库查找（修复与 review_queue 的 scope �
     await Promise.all([stores.user.close(), stores.project.close(), stores.shared.close()])
   })
 
+  it('review_queue 跨库按到期时间统一排序、截断并连续编号', async () => {
+    const now = Date.now()
+    const save = (scope: keyof typeof stores, days: number) => stores[scope].write({
+      scope, kind: 'fact', content: '只给门牌，不给这段正文', initialReviewAt: now - days * 86_400_000,
+    })
+    const last = await save('user', 4)
+    const second = await save('project', 5)
+    const first = await save('shared', 20)
+    const queue = reviewTools.get('engram_review_queue')!
+    const limited = await queue.execute({ limit: 1 }, fakeExec) as { text: string }
+    expect(limited.text).toContain(first.id)
+    expect(limited.text).not.toContain(last.id)
+    expect(limited.text).not.toContain(second.id)
+    const all = await queue.execute({ scope: 'all', limit: 2 }, fakeExec) as { text: string }
+    expect(all.text).toContain('今日待回忆 2 段')
+    const lines = all.text.split('\n').filter(line => line.includes('id='))
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).toMatch(/^1\. \[shared\]/)
+    expect(lines[0]).toContain(first.id)
+    expect(lines[1]).toMatch(/^2\. \[project\]/)
+    expect(lines[1]).toContain(second.id)
+    expect(all.text).not.toContain('这段正文')
+    const user = await queue.execute({ scope: 'user', limit: 1 }, fakeExec) as { text: string }
+    expect(user.text).toContain(last.id)
+    expect(user.text).not.toContain(first.id)
+  })
+
+  it('review_queue 缺省只返回十条，同一时间到期时保持分库顺序', async () => {
+    for (let day = 1; day <= 4; day++) {
+      for (const scope of ['user', 'project', 'shared'] as const) {
+        await stores[scope].write({ scope, kind: 'fact', content: String(day), initialReviewAt: day * 86_400_000 })
+      }
+    }
+    const result = await reviewTools.get('engram_review_queue')!.execute({}, fakeExec) as { text: string }
+    const lines = result.text.split('\n').filter(line => line.includes('id='))
+    expect(lines).toHaveLength(10)
+    expect(lines[0]).toMatch(/^1\. \[user\]/)
+    expect(lines[1]).toMatch(/^2\. \[project\]/)
+    expect(lines[2]).toMatch(/^3\. \[shared\]/)
+    expect(lines[9]).toMatch(/^10\. \[user\]/)
+  })
+
   it('review 不传 scope 能查到 user 库条目（id 全局唯一）', async () => {
     const { id } = await stores.user.write({ scope: 'user', kind: 'fact', content: 'user 库条目' })
     const result = await reviewTools.get('engram_review')!.execute({ id }, fakeExec) as { text: string }

@@ -1380,25 +1380,22 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
       const scopes = scopesOf(input.scope)
       const limit = Number.isInteger(input.limit) ? Math.min(Math.max(1, input.limit as number), 50) : 10
       const now = Date.now()
-      const groups = await Promise.all(scopes.map(async (scope) => ({
-        scope,
-        due: await (await deps.openStore(scope)).dueReviews(now, limit),
-      })))
-      const total = groups.reduce((sum, group) => sum + group.due.length, 0)
-      if (total === 0) return { text: renderMemoryPacket(message('tool.reviewQueueEmpty'), 'tool_review_queue', '') }
-      const lines: string[] = [message('tool.reviewQueueHeader', { count: total })]
-      for (const { scope, due } of groups) {
-        for (const [index, record] of due.entries()) {
-          const slot = record.slot === undefined
-            ? message('tool.reviewQueueNoSlot')
-            : `${roomLabel(record.slot.room, deps.language)} #${record.slot.index}`
-          const placard = record.imagery?.caption ?? message('tool.reviewQueueNoPlacard')
-          const overdueDays = record.review?.nextReviewAt === null || record.review?.nextReviewAt === undefined
-            ? 0
-            : Math.max(0, Math.floor((now - record.review.nextReviewAt) / 86_400_000))
-          const overdue = overdueDays === 0 ? message('tool.reviewQueueDueToday') : message('tool.reviewQueueOverdue', { days: overdueDays })
-          lines.push(message('tool.reviewQueueLine', { index: index + 1, scope, slot, placard, overdue, id: record.id }))
-        }
+      // 每库取前 limit 条就能覆盖全局前 limit 条。同一时刻到期的记录保留原分库顺序。
+      const groups = await Promise.all(scopes.map(async scope => {
+        const due = await (await deps.openStore(scope)).dueReviews(now, limit)
+        return due.map(record => ({ scope, record, dueAt: record.review?.nextReviewAt ?? now }))
+      }))
+      const queue = groups.flat().sort((a, b) => a.dueAt - b.dueAt).slice(0, limit)
+      if (queue.length === 0) return { text: renderMemoryPacket(message('tool.reviewQueueEmpty'), 'tool_review_queue', '') }
+      const lines: string[] = [message('tool.reviewQueueHeader', { count: queue.length })]
+      for (const [index, { scope, record, dueAt }] of queue.entries()) {
+        const slot = record.slot === undefined
+          ? message('tool.reviewQueueNoSlot')
+          : `${roomLabel(record.slot.room, deps.language)} #${record.slot.index}`
+        const placard = record.imagery?.caption ?? message('tool.reviewQueueNoPlacard')
+        const overdueDays = Math.max(0, Math.floor((now - dueAt) / 86_400_000))
+        const overdue = overdueDays === 0 ? message('tool.reviewQueueDueToday') : message('tool.reviewQueueOverdue', { days: overdueDays })
+        lines.push(message('tool.reviewQueueLine', { index: index + 1, scope, slot, placard, overdue, id: record.id }))
       }
       return { text: renderMemoryPacket(lines.join('\n'), 'tool_review_queue', '') }
     },
