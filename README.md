@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/screenshots/hero.jpg" width="100%" alt="dsh-engram · 记忆宫殿 — DeepSeek Harness 跨会话长期记忆插件（位置当索引 · 固定路线定顺序 · 骨架长期复用 · 标记独一无二）">
+<img src="docs/screenshots/hero.jpg" width="100%" alt="Engram · DeepSeek Harness 跨会话长期记忆插件">
 
 # dsh-engram · 记忆宫殿
 
@@ -113,18 +113,19 @@ dsh plugin --profile web add @kenz1117/dsh-engram
 
 ## 界面速览
 
-**今日**——记忆宫殿的仪表盘：速览 KPI、半年活动热力、入殿导航、房间目录。
+以下截图使用 Engram v0.14.0 正式版和示例数据。
 
-<p align="center"><img src="docs/screenshots/today.png" width="820" alt="今日视图：速览 KPI、活动热力图、房间目录"></p>
+**总览**  显示记忆库健康度、近半年的写入热力图和待处理的整理建议。
 
-**满宽翻新清单**——每条建议完整展示决策理由与记忆原文，就地阅读、就地执行（降级 / 蒸馏合并），不再挤在小卡里靠弹窗补全。
+<p align="center"><img src="docs/screenshots/today.png" width="100%" alt="浅色总览面板，展示健康评分、活动热力图和待办清单"></p>
 
-<p align="center"><img src="docs/screenshots/refurb-fullwidth.png" width="820" alt="翻新清单：满宽铺开，理由与原文完整展示，就地执行"></p>
+**翻新清单**  对照原文和建议理由，了解合并或降级的影响，再逐条确认。
 
-**陈展**——全量记忆库：房间 / 状态 / 内容过滤，行内铭牌展开与取代链编辑。
+<p align="center"><img src="docs/screenshots/refurb-fullwidth.png" width="100%" alt="两条关于设计例会的记忆列为合并候选，下方是降级和复习建议"></p>
 
-<p align="center"><img src="docs/screenshots/library.png" width="820" alt="陈展视图：过滤、排序与行内详情"></p>
+**记忆 → 记录**  用关键词搜索，按房间或状态筛选，再按时间或房间顺序排列。
 
+<p align="center"><img src="docs/screenshots/library.png" width="100%" alt="深色记录页，展示搜索框、房间筛选项和每条记忆的置信度"></p>
 
 ## 宫殿结构：目录即房间，路径即路线
 

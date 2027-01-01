@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/screenshots/hero.jpg" width="100%" alt="dsh-engram · Memory Palace — a cross-session long-term memory plugin for DeepSeek Harness">
+<img src="docs/screenshots/hero-en.jpg" width="100%" alt="Engram · Long-term memory across sessions for DeepSeek Harness">
 
 # dsh-engram · Memory Palace
 
@@ -105,17 +105,19 @@ In one line: **we make memory a local library you install once, not a service yo
 
 ## Screenshots
 
-**Today** — the palace dashboard: KPI hero, activity heatmap, tour proposal, room directory.
+These screenshots show Engram v0.14.0 with sample data.
 
-<p align="center"><img src="docs/screenshots/today.png" width="820" alt="Today view: KPI hero, activity heatmap, room directory"></p>
+**Today** shows memory health, writing activity over the past 26 weeks and suggestions awaiting your review.
 
-**Full-width refurb list** — every suggestion shows its full reasoning and the complete memory text, read and act in place (demote / distill-merge), no popup detours.
+<p align="center"><img src="docs/screenshots/today-en.png" width="100%" alt="Today in light mode with the health score, activity heatmap and to-do list"></p>
 
-<p align="center"><img src="docs/screenshots/refurb-fullwidth.png" width="820" alt="Refurb list: full-width, complete texts, in-place actions"></p>
+**Refurb suggestions** let you compare the original notes and see what will change before confirming a merge or demotion.
 
-**Library** — the full memory store with filters, sorting and inline placard expansion.
+<p align="center"><img src="docs/screenshots/refurb-fullwidth-en.png" width="100%" alt="Two notes about a weekly meeting appear together as merge candidates, followed by demotion and review suggestions"></p>
 
-<p align="center"><img src="docs/screenshots/library.png" width="820" alt="Library view: filters, sorting, inline details"></p>
+**Memory → Records** lets you search by keyword, filter by room or status, and sort by time or room order.
+
+<p align="center"><img src="docs/screenshots/library-en.png" width="100%" alt="Records in dark mode with search, room filters and confidence scores"></p>
 
 ## Palace Structure: the Directory Is the Room, the Path Is the Route
 
