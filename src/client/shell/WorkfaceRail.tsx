@@ -11,6 +11,7 @@ export interface WorkfaceItem {
 }
 
 interface WorkfaceRailProps {
+  readonly version: string
   readonly label: string
   readonly active: Workface
   readonly items: readonly WorkfaceItem[]
@@ -25,10 +26,12 @@ function onKeyDown(event: React.KeyboardEvent<HTMLElement>, active: Workface, it
   if (index === -1) return
   const step = event.key === 'ArrowDown' || event.key === 'ArrowRight' ? 1 : -1
   const next = items[(index + step + ids.length) % ids.length]
-  if (next !== undefined) onChange(next.id)
+  if (next === undefined) return
+  onChange(next.id)
+  event.currentTarget.querySelectorAll('button')[ids.indexOf(next.id)]?.focus()
 }
 
-export function WorkfaceRail({ label, active, items, onChange }: WorkfaceRailProps): ReactElement {
+export function WorkfaceRail({ version, label, active, items, onChange }: WorkfaceRailProps): ReactElement {
   return (
     <nav className={styles.rail} aria-label={label}
       onKeyDown={event => { onKeyDown(event, active, items, onChange) }}>
@@ -41,6 +44,7 @@ export function WorkfaceRail({ label, active, items, onChange }: WorkfaceRailPro
           {item.badge !== undefined && item.badge > 0 && <span>{` (${String(item.badge)})`}</span>}
         </button>
       ))}
+      <span className={styles.version}>v{version}</span>
     </nav>
   )
 }

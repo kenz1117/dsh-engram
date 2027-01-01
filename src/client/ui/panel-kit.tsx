@@ -6,6 +6,7 @@
  */
 
 import type { ReactElement, ReactNode } from 'react'
+import { LayerMark } from '../EngramPanelIcon.tsx'
 import styles from '../panel.module.css'
 import { KIND_KEY, type EngramKey } from '../locales/index.ts'
 
@@ -61,18 +62,12 @@ export function SelectField({ selectClassName, value, onChange, children, ariaLa
   )
 }
 
-/** 空态插画：宫殿剪影 + 标题 + 提示。 */
+/** 空态插画：分层标记 + 标题 + 提示。 */
 export function EmptyState({ title, hint }: { title: string; hint?: string | undefined }): ReactElement {
   return (
     <div className={styles.empty}>
       <span className={styles.emptyArt} aria-hidden="true">
-        <svg viewBox="0 0 24 24" className={styles.emptyArtIcon}>
-          <path d="M3 10 L12 4 L21 10" />
-          <path d="M5 10 V20 H19 V10" />
-          <path d="M10 20 V14 Q10 12 12 12 Q14 12 14 14 V20" />
-          <rect x="6.5" y="12" width="2" height="2.5" rx="0.4" />
-          <rect x="15.5" y="12" width="2" height="2.5" rx="0.4" />
-        </svg>
+        <LayerMark size={38} />
       </span>
       <b>{title}</b>
       {hint !== undefined && <span>{hint}</span>}
@@ -98,7 +93,8 @@ export function PageHeader({ title, subtitle, actions }: {
 }
 
 /** 速览指标：大数 + 小标签 + sparkline + delta 行（v0.8.8 对齐设计稿 #sparkline）。 */
-export function Metric({ label, value, tail, spark, color, delta, deltaTone, tone, hint }: {
+export function Metric({ icon, label, value, tail, spark, color, delta, deltaTone, tone, hint }: {
+  icon?: ReactNode
   label: string
   value: string | number
   tail?: string | undefined
@@ -137,7 +133,7 @@ export function Metric({ label, value, tail, spark, color, delta, deltaTone, ton
   }
   return (
     <div className={styles.metric} title={hint}>
-      <span className={styles.metricLabel}>{label}</span>
+      <span className={styles.metricLabel}>{icon}{label}</span>
       <b className={tone === 'error' ? `${styles.metricValue} ${styles.metricValueError}` : styles.metricValue}>{value}</b>
       {sparkEl}
       {delta !== undefined && (

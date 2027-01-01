@@ -1,40 +1,6 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<!-- 记忆宫殿品牌图标（市场卡片与详情页头图）：国会式宫殿线稿复刻；单色 currentColor，深色模式自动反白。 -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -10 555 555" width="256" height="256" role="img" aria-label="Memory Palace" style="color:#24292f">
-  <style>@media (prefers-color-scheme: dark) { svg { color: #ececec } }</style>
-  <g fill="none" stroke="currentColor" stroke-width="15">
-    <path d="M277 2v30"/>
-    <rect x="250" y="30" width="55" height="40"/>
-    <path d="M200 106a77 36 0 0 1 154 0"/>
-    <path d="M232 106a45 21 0 0 1 90 0"/>
-    <path d="M262 106v-10a15 11 0 0 1 30 0v10"/>
-    <path d="M180 106h194M180 128h194M180 94v34M374 94v34"/>
-    <path d="M215 128v56M339 128v56"/>
-    <path d="M119 184h317M119 211h317M119 172v39M436 172v39"/>
-    <path d="M119 262L277 170l159 92"/>
-    <path d="M119 262h317"/>
-    <path d="M163 262L277 214l115 48"/>
-    <path d="M150 290h255"/>
-    <path d="M150 262v243M405 262v243"/>
-    <rect x="200" y="340" width="8" height="8"/>
-    <rect x="244" y="340" width="8" height="8"/>
-    <rect x="287" y="340" width="8" height="8"/>
-    <rect x="331" y="340" width="8" height="8"/>
-    <path d="M190 300v118M233.5 300v118M277 300v118M321 300v118M364 300v118"/>
-    <path d="M150 440h255"/>
-    <path d="M203 452v48M240 452v48M277 452v48M314 452v48M351 452v48"/>
-    <path d="M20 280v225M535 280v225"/>
-    <path d="M20 280h130M20 305h130M20 347h130"/>
-    <path d="M405 280h130M405 305h130M405 347h130"/>
-    <path d="M20 425h130M405 425h130"/>
-    <rect x="42" y="366" width="28" height="28"/>
-    <rect x="100" y="366" width="28" height="28"/>
-    <rect x="427" y="366" width="28" height="28"/>
-    <rect x="485" y="366" width="28" height="28"/>
-    <rect x="42" y="452" width="28" height="28"/>
-    <rect x="100" y="452" width="28" height="28"/>
-    <rect x="427" y="452" width="28" height="28"/>
-    <rect x="485" y="452" width="28" height="28"/>
-    <path d="M20 505h515M48 528h459"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 36 36" width="256" height="256" role="img" aria-label="Engram" fill="currentColor">
+  <style>svg { color: #5345db } @media (prefers-color-scheme: dark) { svg { color: #afa6ff } }</style>
+  <path d="m16 1 15 8-15 8L1 9z" />
+  <path d="m1 13 15 8 15-8v4l-15 8-15-8z" opacity=".75" />
+  <path d="m1 20 15 8 15-8v3.5l-15 8-15-8z" opacity=".5" />
 </svg>

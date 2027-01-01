@@ -2,13 +2,13 @@
 
 .segmented, .contextNav { display: inline-flex; align-items: center; flex-wrap: wrap; margin: 0; padding: 0; border: 0; }
 .visuallyHidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
-/* 胶囊分段：纸面上的凹槽，选中项抬起成白纸片（深色下是亮一档的墨片）。 */
-.segmented { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border: 1px solid var(--engram-line); border-radius: 999px; background: var(--engram-seg-bg); }
+/* 分段筛选与作用域共用控件颜色。 */
+.segmented { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border: 1px solid var(--engram-line); border-radius: var(--radius-control); background: var(--engram-seg-bg); }
 .segmentedItem {
   min-height: 28px;
   padding: 4px 12px;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--radius-control);
   background: transparent;
   color: var(--engram-text-muted);
   font: inherit;
@@ -18,7 +18,7 @@
 }
 .segmentedItem:hover { color: var(--engram-text); }
 .segmentedItem[aria-pressed="true"] {
-  color: var(--engram-text);
+  color: var(--engram-accent);
   font-weight: 600;
   background: var(--engram-raised);
   box-shadow: var(--engram-raised-shadow);
@@ -56,7 +56,7 @@
   box-shadow: var(--engram-shadow);
 }
 .dialogHead { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--engram-border-soft); }
-.dialogTitle { margin: 0; min-width: 0; font-family: var(--font-serif); font-size: 17px; font-weight: 600; letter-spacing: 0.01em; color: var(--engram-text); overflow-wrap: anywhere; }
+.dialogTitle { margin: 0; min-width: 0; font-family: var(--font-sans); font-size: 17px; font-weight: 600; letter-spacing: 0.01em; color: var(--engram-text); overflow-wrap: anywhere; }
 .dialogBody { min-height: 0; overflow-y: auto; padding: var(--space-4); overflow-wrap: anywhere; }
 .dialogClose {
   width: 30px; height: 30px; display: inline-grid; place-items: center;
@@ -73,7 +73,7 @@
 .badge {
   display: inline-flex; align-items: center; gap: 4px;
   min-height: 22px; padding: 2px 9px;
-  border: 1px solid var(--engram-line); border-radius: 999px;
+  border: 1px solid var(--engram-line); border-radius: var(--radius-control);
   background: var(--engram-raised);
   color: var(--engram-text-muted); font-size: var(--fs-micro); font-variant-numeric: tabular-nums;
 }

@@ -1,138 +1,79 @@
-/* 0.13 console shell · 墨与光皮肤。
-   令牌统一在 panel.module.css 的 .panelRoot 上定义（CSS Modules 会分别哈希每个文件的 .panelRoot，
-   只有 EngramPanel 实际挂载的那一个会生效）；这里只消费 --engram-* / --dsw-alias-*。 */
-
+/* 按主列可用宽度排版，宿主开关侧栏时也能切换为横向导航。 */
 .console {
   display: grid;
-  /* 固定列宽：导航列不许被内容撑开（auto 列 + min-width:auto 会把中文标题挤成一列竖字）。 */
-  grid-template-columns: 144px minmax(0, 1fr);
-  gap: var(--space-5);
-  align-items: stretch;
-  /* 撑满面板剩余高度：内容列（.consoleBody）自己滚动，导航列固定在左边。 */
+  grid-template-columns: var(--rail-width) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   flex: 1 1 auto;
   min-height: 0;
 }
-
-/* 内容列：状态条与二级导航在上，工作面内容在下（.panelBody 自己滚）。 */
 .consoleBody {
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
 }
-
-/* 左侧工作面栏：没有边框与卡片底，像纸面上一列安静的索引。 */
 .rail {
-  position: sticky;
-  top: 0;
-  align-self: start;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 5px;
   min-width: 0;
-  padding: 4px 0 8px;
-  background: transparent;
-  border: 0;
-  border-radius: 0;
+  overflow-y: auto;
+  padding: 24px 12px 16px;
+  background: var(--engram-surface);
+  border-right: 1px solid var(--engram-line);
 }
-
-.railLabel {
+.railLabel, .version {
   margin: 0 12px 10px;
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.2em;
-  text-transform: uppercase;
-  color: var(--engram-text-faint);
+  font-size: 12px;
+  color: var(--engram-muted);
 }
-
-.railItem {
-  position: relative;
+.version { margin: auto 12px 0; padding-top: 20px; font: 11px var(--font-mono); }
+.railItem, .contextItem {
   display: flex;
-  align-items: center;
   gap: 11px;
-  width: 100%;
-  min-width: 0;
-  min-height: 42px;
-  padding: 9px 12px;
+  align-items: center;
+  min-height: 41px;
+  padding: 8px 12px;
   border: 0;
-  border-radius: 12px;
+  border-radius: 9px;
   background: transparent;
   color: var(--engram-text-muted);
   font: inherit;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.35;
-  text-align: left;
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
-
-/* 标题不换行：中文两字标签在窄列里会一个字一行，读起来像坏掉了。 */
-.railItem > span {
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
+.railItem > span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.railItem:lang(ru) { font-size: 13px; gap: 8px; padding-inline: 8px; }
 .railItem:hover { background: var(--engram-hover); color: var(--engram-text); }
 .railItem[aria-current="true"] {
-  background: var(--engram-ink);
-  color: var(--engram-paper);
-  font-weight: 500;
+  background: var(--engram-accent-soft);
+  color: var(--engram-accent);
+  font-weight: 600;
 }
-/* 当前工作面：墨色药丸 + 右侧一点朱砂（品牌时刻，不做整条色带）。 */
-.railItem[aria-current="true"]::after {
-  content: "";
-  position: absolute;
-  right: 12px;
-  top: 50%;
-  width: 6px;
-  height: 6px;
-  margin-top: -3px;
-  border-radius: 50%;
-  background: var(--engram-vermilion);
-}
-.railItem[aria-current="true"] { padding-right: 26px; }
-
-.railItem svg { width: 17px; height: 17px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; opacity: 0.85; }
-.railItem[aria-current="true"] svg { opacity: 1; }
-
-/* 二级导航：纸面上的胶囊分段（与顶栏作用域同一套控件语言）。 */
+.railItem svg { width: 18px; height: 18px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 .contextNav {
-  display: inline-flex;
-  align-self: flex-start;
-  align-items: center;
-  gap: 2px;
-  flex-wrap: wrap;
-  margin: 0 0 var(--space-4);
-  padding: 3px;
-  border: 1px solid var(--engram-line);
-  border-radius: 999px;
-  background: var(--engram-seg-bg);
+  display: flex;
+  gap: 20px;
+  margin: 0 var(--gutter) 16px;
+  border-bottom: 1px solid var(--engram-line-strong);
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
-
 .contextItem {
-  position: relative;
-  min-height: 28px;
-  padding: 4px 14px;
-  margin: 0;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--engram-text-muted);
-  font: inherit;
-  font-size: 12.5px;
-  line-height: 1.25;
-  cursor: pointer;
   white-space: nowrap;
-  transition: color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+  padding: 3px 4px 10px;
+  min-height: 32px;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  font-size: 13px;
 }
-
-.contextItem:hover { color: var(--engram-text); }
+.contextNav .contextItem:focus-visible { outline-offset: -2px; }
+.contextItem:hover { color: var(--engram-accent); }
 .contextItem[aria-pressed="true"] {
-  background: var(--engram-raised);
-  color: var(--engram-text);
-  box-shadow: var(--engram-raised-shadow);
+  color: var(--engram-accent);
+  border-color: currentColor;
   font-weight: 600;
 }
 
@@ -141,7 +82,7 @@
   align-items: center;
   gap: var(--space-3);
   flex-wrap: wrap;
-  margin-bottom: var(--space-3);
+  margin: 12px var(--gutter) 0;
   padding: 6px var(--space-3);
   border: 1px solid var(--engram-line);
   border-radius: 12px;
@@ -162,23 +103,23 @@
 .statusDot.warn { background: var(--engram-warning); }
 .statusDot.error { background: var(--engram-danger); }
 
-@media (max-width: 960px) {
-  .console { grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
-  .rail {
-    position: static;
-    flex-direction: row;
-    width: 100%;
-    padding: 4px 2px;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-  .rail::-webkit-scrollbar { display: none; }
-  .railLabel { display: none; }
-  .railItem { width: auto; min-width: max-content; justify-content: center; min-height: 36px; padding: 7px 12px; }
-  .railItem[aria-current="true"] { padding-right: 26px; }
-}
 
-@media (max-width: 680px) {
-  .rail { gap: var(--space-1); }
-  .railItem { min-height: 32px; font-size: var(--fs-micro); }
+@container (max-width: 960px) {
+  .console { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .rail {
+    flex-direction: row;
+    padding: 7px var(--gutter);
+    overflow-x: auto;
+    border: 0;
+    border-bottom: 1px solid var(--engram-line);
+    scrollbar-width: thin;
+  }
+  .railLabel, .version { display: none; }
+  .railItem { flex: none; min-height: 34px; gap: 7px; padding: 6px 12px; font-size: 13px; }
+}
+@container (max-width: 520px) {
+  .rail { gap: 3px; padding-inline: 6px; }
+  .railItem { padding: 5px 8px; flex: 1 0 auto; justify-content: center; }
+  .railItem svg { display: none; }
+  .contextNav { gap: 12px; }
 }

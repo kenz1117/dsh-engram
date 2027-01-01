@@ -3,7 +3,7 @@
    画布走 16:10 比例 + 圆角 + 描边；侧栏不抢占成卡片，让 SVG 成为视觉焦点。 */
 
 .wrap { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: var(--space-4); align-items: stretch; }
-@media (max-width: 960px) { .wrap { grid-template-columns: 1fr; } }
+@container (max-width: 960px) { .wrap { grid-template-columns: 1fr; } }
 
 /* SVG 容器：保留 viewBox 比例自适应；呼吸底色用 radial brand tint 与走廊呼应。 */
 .canvas {
@@ -49,7 +49,7 @@
 .stats { display: flex; flex-direction: column; gap: var(--space-3); }
 .stat { display: flex; flex-direction: column; gap: 2px; padding: var(--space-2) var(--space-3); background: var(--engram-raised); border: 1px solid var(--engram-line); border-radius: 12px; }
 .statLabel { font-size: var(--fs-micro); color: var(--dsw-alias-label-tertiary); letter-spacing: 0.04em; text-transform: uppercase; }
-.statValue { font-family: var(--font-serif); font-size: 20px; font-weight: 500; color: var(--dsw-alias-label-primary); font-variant-numeric: tabular-nums; line-height: 1.2; }
+.statValue { font-family: var(--font-sans); font-size: 20px; font-weight: 500; color: var(--dsw-alias-label-primary); font-variant-numeric: tabular-nums; line-height: 1.2; }
 .statAccent { color: var(--brand-2); }
 .statFaint { font-size: var(--fs-body); font-weight: 500; opacity: 0.7; }
 

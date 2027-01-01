@@ -61,7 +61,12 @@ export function InboxCard({
   return (
     <section className={styles.inbox}>
       <div className={styles.inboxHead}>
-        <h4 className={styles.inboxTitle}>{t('inboxTitle')}</h4>
+        <h4 className={styles.inboxTitle}>
+          <svg viewBox="0 0 24 24" className={styles.brandIcon} aria-hidden="true">
+            <path d="M3 13l4-9h10l4 9v6H3zM3 13h5l2 3h4l2-3h5" />
+          </svg>
+          {t('inboxTitle')}
+        </h4>
         <span className={styles.inboxSummary}>{needsYou > 0 ? t('inboxNeedsYou', { n: needsYou }) : t('inboxEmpty')}</span>
       </div>
       <ul className={styles.inboxList}>

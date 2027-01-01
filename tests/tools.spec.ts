@@ -351,7 +351,14 @@ describe('engram tools', () => {
     const saved = await store.write({ scope: 'user', kind: 'fact', content: '部署在 4000 端口' })
     const [ken] = await store.resolveEntities([{ name: 'ken', kind: 'person' }])
     await store.linkNodeEntities(saved.id, [ken!.id])
-    await store.writeFacts([{ entityId: ken!.id, content: 'ken 的服务跑在 4000 端口' }])
+    // 事实必须在查询时点之前生效，避免测试结果随运行日期变化。
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      vi.setSystemTime(Date.parse('2026-12-31T12:00:00Z'))
+      await store.writeFacts([{ entityId: ken!.id, content: 'ken 的服务跑在 4000 端口' }])
+    } finally {
+      vi.useRealTimers()
+    }
     const result = await tools.get('engram_search')!.execute(
       { query: '端口', scope: 'user', asOf: '2027-01-01' }, fakeExec) as { text: string }
     expect(result.text).toContain('时点回看')

@@ -62,8 +62,12 @@ const CLIENT_VERSION: string = pluginPackageJson.version
  */
 const ICONS = {
   // Tab 主导航（8 个视图）
-  today: <><circle cx="12" cy="12" r="3" /><path d="M2 12h3M19 12h3M12 2v3M12 19v3" /></>,
-  library: <><rect x="4" y="4" width="9" height="9" rx="1" /><rect x="11" y="11" width="9" height="9" rx="1" /></>,
+  today: <path d="M3 3h7v10H3zM14 3h7v6h-7zM3 17h7v4H3zM14 13h7v8h-7z" />,
+  library: <path d="M3 4h4v16H3zM10 4v16M14 5l4-1 4 15-4 1z" />,
+  layers: <path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5" />,
+  active: <path d="M2 12h5l3-8 4 16 3-8h5" />,
+  clarity: <path d="M10 3c1 7 2 8 8 9-6 1-7 2-8 9-1-7-2-8-8-9 6-1 7-2 8-9ZM19 2v5m-2.5-2.5h5" />,
+  calendar: <><rect x="3" y="5" width="18" height="16" rx="3" /><path d="M3 10h18M8 3v4m8-4v4M8 15h2m4 0h2" /></>,
   corridor: <><circle cx="5" cy="6" r="1.8" /><circle cx="19" cy="6" r="1.8" /><circle cx="12" cy="18" r="1.8" /><path d="M6.5 7.5L11 16.5M17.5 7.5L13 16.5M7 6h10" /></>,
   episodes: <><circle cx="12" cy="12" r="8" /><path d="M12 7v5l3 2" /></>,
   entities: <><path d="M12 3 L21 12 L12 21 L3 12 Z" /><circle cx="12" cy="12" r="2.5" /></>,
@@ -79,8 +83,8 @@ const ICONS = {
   // 工作面图标（0.13）
   search: <><circle cx="11" cy="11" r="7" /><path d="M16.5 16.5 L21 21" /></>,
   shield: <><path d="M12 3 L20 6 V12 C20 16.5 16.5 20 12 21 C7.5 20 4 16.5 4 12 V6 Z" /><path d="M9 12l2 2 4-4" /></>,
-  replay: <><path d="M4 12a8 8 0 0113.7-5.7L21 9" /><path d="M21 4v5h-5" /><path d="M20 12a8 8 0 01-13.7 5.7L3 15" /><path d="M3 20v-5h5" /></>,
-  gear: <><circle cx="12" cy="12" r="3" /><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1" /></>,
+  replay: <path d="M3 4v6h6M3 10a9 9 0 1 1 1 7m8-10v5l4 2" />,
+  gear: <><path d="m9.5 3 .6-1h3.8l1.2 3 2 .9 3-.6 2 3.5-2 2.6v2l2 2.3-2 3.5-3-.6-2 .9-1.2 2.5h-3.8l-1.2-2.5-2-.9-3 .6-2-3.5 2-2.3v-2l-2-2.6 2-3.5 3 .6 2-.9z" /><circle cx="12" cy="12" r="3.2" /></>,
   // 功能图标
   folder: <><path d="M3 7 L9 7 L11 5 L21 5 L21 17 L3 17 Z" /></>,
   refresh: <><path d="M3 12a9 9 0 0115-6.7L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 01-15 6.7L3 16" /><path d="M3 21v-5h5" /></>,
@@ -105,6 +109,7 @@ function Icon({ name, className }: { readonly name: IconName; readonly className
 // 面板级词典合成与俄语复数抽到 translate.ts（审计批次 3）：纯函数零 react 依赖，
 // client 测试直接可测。此处 re-export 维持既有引用面。
 export { makeT, ruPluralForm } from './translate.ts'
+import { LayerMark } from './EngramPanelIcon.tsx'
 import { makeT, type PanelLang } from './translate.ts'
 
 import { api, setActiveProjectSelector, setProjectHealHandler, setProjectResolving } from './rpc.ts'
@@ -265,26 +270,30 @@ function projectOptionLabel(t: T, item: EngramProjectItem): string {
 /** 速览指标：大数 + 小标签 + sparkline + delta 行（v0.8.8 对齐设计稿 #sparkline）。 */
 
 /** 健康分环：SVG 描边进度（0-100），颜色随分数分档。v0.8.8 对齐设计稿：120px / stroke 8 / 分数 22px。 */
-function HealthRing({ score, label }: { score: number; label: string }): React.ReactElement {
+function HealthRing({ score, label, time }: { score: number; label: string; time: string }): React.ReactElement {
   const size = 120
   const radius = 48
   const stroke = 8
   const circumference = 2 * Math.PI * radius
   const filled = circumference * (Math.min(100, Math.max(0, score)) / 100)
-  const tone = score >= 80 ? 'var(--dsw-alias-state-success-primary)'
-    : score >= 50 ? 'var(--dsw-alias-state-warn-primary)'
-      : 'var(--dsw-alias-state-error-primary)'
+  const tone = score >= 80 ? '#70f6dd' : score >= 50 ? '#ffdc89' : '#ffaaa8'
   return (
     <div className={styles.ringWrap}>
-      <div className={styles.ring} role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={score}>
+      <svg className={styles.wave} viewBox="0 0 320 160" preserveAspectRatio="none" fill="none" aria-hidden="true">
+        {Array.from({ length: 30 }, (_, i) => (
+          <path key={i} stroke="currentColor" strokeWidth=".8"
+            d={`M-5 ${82 + i * 3} C90 ${216 - i * 3} 188 ${65 + i * 5} 330 ${124 + i * 2}`} />
+        ))}
+      </svg>
+      <div className={styles.ring} role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={score}>
         <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} aria-hidden="true">
-          <circle cx={size / 2} cy={size / 2} r={radius} fill="none" stroke="var(--dsw-alias-border-l2)" strokeWidth={stroke} />
+          <circle cx={size / 2} cy={size / 2} r={radius} fill="none" stroke="rgba(255,255,255,.22)" strokeWidth={stroke} />
           <circle cx={size / 2} cy={size / 2} r={radius} fill="none" stroke={tone} strokeWidth={stroke} strokeLinecap="round"
             strokeDasharray={`${filled.toFixed(1)} ${circumference.toFixed(1)}`} />
         </svg>
         <b>{score}</b>
       </div>
-      <span className={styles.ringLabel}>{label}</span>
+      <div className={styles.ringLabel}>{label}<span>{time}</span></div>
     </div>
   )
 }
@@ -294,7 +303,7 @@ function HealthRing({ score, label }: { score: number; label: string }): React.R
  * v0.8.1+ 嵌入「今日速览」Hero 下方做数据氛围。数据从 telemetry.dailyWrites 拿。
  * 没有数据时返回 null（占位让位不显示，避免空白区域显得奇怪）。
  */
-function ActivityHeatmap({ t, daily }: { t: T; daily?: ReadonlyArray<{ dayMs: number; count: number }> | undefined }): React.ReactElement | null {
+function ActivityHeatmap({ t, daily, lang }: { t: T; lang: PanelLang; daily?: ReadonlyArray<{ dayMs: number; count: number }> | undefined }): React.ReactElement | null {
   if (daily === undefined || daily.length === 0) return null
   const max = Math.max(1, ...daily.map(d => d.count))
   // 把 daily 按"周"分列：先 pad 到周日，然后每 7 天一周
@@ -312,25 +321,31 @@ function ActivityHeatmap({ t, daily }: { t: T; daily?: ReadonlyArray<{ dayMs: nu
   while (cells.length % 7 !== 0) cells.push(null)
   const weeks: Array<Array<typeof cells[number]>> = []
   for (let i = 0; i < cells.length; i += 7) weeks.push(cells.slice(i, i + 7))
+  const month = new Intl.DateTimeFormat(lang, { month: 'short' })
+  const day = new Intl.DateTimeFormat(lang)
   const total = daily.reduce((acc, d) => acc + d.count, 0)
   const activeDays = daily.filter(d => d.count > 0).length
   return (
     <section className={`${styles.panelCard} ${styles.heatmapCard}`}>
       <div className={styles.heatmapHead}>
-        <h4 className={styles.heatmapTitle}>{t('heatmapTitle')}</h4>
+        <h4 className={styles.heatmapTitle}><Icon name="calendar" className={styles.brandIcon} />{t('heatmapTitle')}</h4>
         <div className={styles.heatmapSummary}>
           <span><b>{total}</b> {t('heatmapTotal')}</span>
           <span><b>{activeDays}</b> {t('heatmapActiveDays')}</span>
         </div>
       </div>
-      <div className={styles.heatmapGrid} role="grid" aria-label={t('heatmapTitle')}>
+      <div className={styles.heatmapGrid} role="group" aria-label={t('heatmapTitle')}>
         {weeks.map((week, wi) => (
           // 一列 7 格，自上而下 Sun..Sat（与 GitHub 一致）
           <div key={wi} className={styles.heatmapCol}>
+            <span className={styles.heatmapMonth}>
+              {wi < weeks.length - 2 && week.map(cell => cell !== null && new Date(cell.dayMs).getDate() === 1
+                ? month.format(cell.dayMs) : null)}
+            </span>
             {week.map((cell, di) => cell === null
               ? <span key={di} className={styles.heatmapCell} aria-hidden="true" />
               : <span key={di} className={`${styles.heatmapCell} ${styles[`heatmapL${cell.level}`]}`}
-                  title={`${new Date(cell.dayMs).toLocaleDateString()} · ${cell.count} ${t('heatmapUnit')}`} />)}
+                  title={`${day.format(cell.dayMs)} · ${cell.count} ${t('heatmapUnit')}`} />)}
           </div>
         ))}
       </div>
@@ -1262,7 +1277,7 @@ function useConsoleAttention(scope: 'user' | 'project' | 'shared', _project: str
 }
 
 /**
- * 今日速览：三个主指标（记忆 / 开放 / 清晰度）+ 健康分环；近 7 天四项次级计数与诊脉时间并排下沉底行。
+ * 今日速览：四项主指标与窗口累计数，健康分环独立显示评估时间。
  * 取代原先常驻的九格日报条——主次分层，其余计数下沉到「管家日志」tab。
  */
 /**
@@ -1326,81 +1341,70 @@ function TodayHero({ t, overview, dueCount, attention }: {
     ? [{ id: 'jobs-queued', label: t('attentionJobsQueued', { n: jobs.summary.queued }) }]
     : []
   return (
-    <section className={styles.panelCard}>
-      <div className={styles.hero}>
+    <section className={styles.hero}>
+      <div className={styles.readings}>
         <div className={styles.heroMetrics}>
-          <Metric label={t('kpiTotal')} value={stats?.total ?? 0}
-            spark={sparkWrites} color="var(--room-episode)"
+          <Metric icon={<Icon name="layers" />} label={t('kpiTotal')} value={stats?.total ?? 0}
+            spark={sparkWrites} color="var(--engram-accent)"
             delta={writes7d !== null
               ? t('heroDelta7d', { n: writes7d })
               : t('heroDeltaWindow', { n: counts.writes })}
             deltaTone={counts.writes > 0 ? 'up' : 'flat'} />
-          <Metric label={t('kpiActive')} value={stats?.active ?? 0}
+          <Metric icon={<Icon name="active" />} label={t('kpiActive')} value={stats?.active ?? 0}
             delta={t('heroDeltaForgotten', { n: stats?.forgotten ?? 0 })} deltaTone="flat" />
-          <Metric label={t('kpiSignal')} value={`${String(Math.round((stats?.signalRatio ?? 0) * 100))}%`}
+          <Metric icon={<Icon name="clarity" />} label={t('kpiSignal')} value={`${String(Math.round((stats?.signalRatio ?? 0) * 100))}%`}
             delta={t('heroDeltaRedacted', { n: stats?.redacted ?? 0 })} deltaTone="flat" />
           {/* 复习调度：agent 自动处理的队列，不是用户的待办——数字不点亮警示色（#61）。
               旧行为用 error 色 + 「今日到期」措辞，读起来像「你欠了 N 件事」，制造焦虑。 */}
-          <Metric label={t('kpiDue')} value={dueCount}
+          <Metric icon={<Icon name="calendar" />} label={t('kpiDue')} value={dueCount}
             hint={t('hintDue')}
             delta={answered > 0 ? t('heroDeltaAnswered', { n: answered }) : t('heroDeltaUnanswered')}
             deltaTone={answered > 0 ? 'up' : 'flat'} />
         </div>
-        <div className={styles.ringCard}>
-          <HealthRing score={health?.overall ?? 0} label={t('healthLabel')} />
+        <div className={styles.attentionStrip} role="status">
+          {attention.failed !== null && <span>{t('attentionFailed')}: {attention.failed}</span>}
+          {/* 软失败（数据是上次成功取到的）：诊断行附近一行不阻塞提示，失败不画成空。 */}
+          {overview.stale && <span className={styles.sectionHint}>{t('queryStaleHint')}</span>}
+          {attentionItems.map(item => (
+            <span key={item.id} className={styles.attentionItem}>{item.label}</span>
+          ))}
+          {(attention.jobsUnavailable || (jobs !== null && !jobs.available))
+            && <span className={styles.attentionItem}>{t('attentionJobsUnavailable')}</span>}
+        </div>
+        <div className={styles.heroFoot}>
+          {/* 展示遥测窗口内的写入、摄取、整理和检索次数 */}
+          <div className={styles.heroStats}>
+            <span className={styles.heroStat}>
+              <span className={styles.heroStatLabel}>{t('teleWrites')}</span>
+              <span className={styles.heroStatValue}>{counts.writes}</span>
+            </span>
+            <span className={styles.heroStat}>
+              <span className={styles.heroStatLabel}>{t('teleIngest')}</span>
+              <span className={styles.heroStatValue}>{counts.ingestRequests}</span>
+            </span>
+            <span className={styles.heroStat}>
+              <span className={styles.heroStatLabel}>{t('teleConsolidate')}</span>
+              <span className={styles.heroStatValue}>{counts.consolidations}</span>
+            </span>
+            <span className={styles.heroStat}>
+              <span className={styles.heroStatLabel}>{t('kpiExposures')}</span>
+              <span className={styles.heroStatValue}>{exposures}</span>
+            </span>
+          </div>
+          {/* 隐私元数据：叹号图标 + 短标签 + hover/聚焦弹出长说明。tabIndex 让键盘用户也能聚焦出长说明。 */}
+          <span className={styles.telePrivacy} role="note" aria-label={t('telePrivacyHint')} tabIndex={0}>
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <circle cx="7" cy="7" r="5.5" stroke="currentColor" strokeWidth="1.2"/>
+              <line x1="7" y1="6" x2="7" y2="10.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/>
+              <circle cx="7" cy="4.2" r="0.7" fill="currentColor"/>
+            </svg>
+            <span className={styles.telePrivacyHint}>{t('telePrivacyHint')}</span>
+            <span className={styles.telePrivacyTip} role="tooltip">{t('telePrivacyTip')}</span>
+          </span>
         </div>
       </div>
-      <div className={styles.attentionStrip} role="status">
-        {attention.failed !== null && <span>{t('attentionFailed')}: {attention.failed}</span>}
-        {/* 软失败（数据是上次成功取到的）：诊断行附近一行不阻塞提示，失败不画成空。 */}
-        {overview.stale && <span className={styles.sectionHint}>{t('queryStaleHint')}</span>}
-        {attentionItems.map(item => (
-          <span key={item.id} className={styles.attentionItem}>{item.label}</span>
-        ))}
-        {(attention.jobsUnavailable || (jobs !== null && !jobs.available))
-          && <span className={styles.attentionItem}>{t('attentionJobsUnavailable')}</span>}
-      </div>
-      <div className={styles.heroFoot}>
-        {/* 近 7 天四项次级计数（落成/发掘/整理/今日到期）内联下沉到底行，与诊脉时间同行 */}
-        <div className={styles.heroStats}>
-          <span className={styles.heroStat}>
-            <span className={styles.heroStatLabel}>{t('teleWrites')}</span>
-            <span className={styles.heroStatValue}>{counts.writes}</span>
-          </span>
-          <span className={styles.heroStat}>
-            <span className={styles.heroStatLabel}>{t('teleIngest')}</span>
-            <span className={styles.heroStatValue}>{counts.ingestRequests}</span>
-          </span>
-          <span className={styles.heroStat}>
-            <span className={styles.heroStatLabel}>{t('teleConsolidate')}</span>
-            <span className={styles.heroStatValue}>{counts.consolidations}</span>
-          </span>
-          <span className={styles.heroStat}>
-            <span className={styles.heroStatLabel}>{t('kpiExposures')}</span>
-            <span className={styles.heroStatValue}>{exposures}</span>
-          </span>
-          {/* 复习调度：消费者是 agent，这里只给观测计数（角标/陈展筛选可达）。
-              数字不点亮警示色——agent 自动维护的队列不该看起来像待办（#61）。 */}
-          <span className={styles.heroStat} title={t('hintDue')}>
-            <span className={styles.heroStatLabel}>{t('heroDue')}</span>
-            <span className={styles.heroStatValue}>{dueCount}</span>
-          </span>
-          <span className={styles.heroFootDivider} aria-hidden="true" />
-          <span className={styles.sectionHint}>
-            {health === null ? t('healthLoading') : t('healthEvaluatedAt', { time: relTime(t, health.evaluatedAt) })}
-          </span>
-        </div>
-        {/* 隐私元数据：叹号图标 + 短标签 + hover/聚焦弹出长说明。tabIndex 让键盘用户也能聚焦出长说明。 */}
-        <span className={styles.telePrivacy} role="note" aria-label={t('telePrivacyHint')} tabIndex={0}>
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-            <circle cx="7" cy="7" r="5.5" stroke="currentColor" strokeWidth="1.2"/>
-            <line x1="7" y1="6" x2="7" y2="10.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/>
-            <circle cx="7" cy="4.2" r="0.7" fill="currentColor"/>
-          </svg>
-          <span className={styles.telePrivacyHint}>{t('telePrivacyHint')}</span>
-          <span className={styles.telePrivacyTip} role="tooltip">{t('telePrivacyTip')}</span>
-        </span>
-      </div>
+      <HealthRing score={health?.overall ?? 0} label={t('healthLabel')}
+        time={health === null ? t('healthLoading') : t('healthEvaluatedAt', { time: relTime(t, health.evaluatedAt) })} />
     </section>
   )
 }
@@ -2070,21 +2074,6 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
     setExpanded(null)
   }, [projectSelector])
 
-  /** Segmented Control 玻璃指示器位置：根据选中按钮 DOM 测量。 */
-  const segRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map())
-  const [segIndicator, setSegIndicator] = useState<{ left: number; width: number; opacity: number }>({ left: 0, width: 0, opacity: 0 })
-  const measureSeg = useCallback((): void => {
-    const node = segRefs.current.get(scope)
-    if (node === null || node === undefined) return
-    setSegIndicator({ left: node.offsetLeft, width: node.offsetWidth, opacity: 1 })
-  }, [scope])
-  useEffect(() => {
-    measureSeg()
-    const onResize = (): void => measureSeg()
-    window.addEventListener('resize', onResize)
-    return () => { window.removeEventListener('resize', onResize) }
-  }, [measureSeg])
-
   // 版本握手（审计 F8）：客户端 bundle 可热更新而插件后端进程仍旧（重启前）——
   // v0.8.15 白屏事故正是这种偏斜。迁 useQuery（0.13.26）：不一致从数据派生；
   // 旧后端（<0.8.17）没有 /version 路由时失败静默（data undefined → null），维持原状。
@@ -2172,7 +2161,7 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
 
   return (
     // v0.8+ 主列满宽：.panelRoot 接管纵向滚动（宿主主列可能是 grid 子项不滚动；这里自管滚动后，sticky 浮层定位到 panelRoot 即生效）
-    <div className={styles.panelRoot}>
+    <div className={styles.panelRoot} lang={lang}>
       {/* Хост оверлеев панели: полноэкранные экраны (правка словаря) рисуются порталом сюда.
           Якорь стоит вне .panel намеренно: экран позиционируется fixed, а .panel образует
           собственный контекст наложения (isolation) — изнутри него оверлей не перекрыл бы окно
@@ -2231,17 +2220,16 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
           </div>
         </>
       )}
-      {/* Header + Tab 栏吸顶（v0.8.13,#15）：长内容滚动时钉在顶部,内容从下方穿过。 */}
       <div className={styles.panelSticky}>
-      {/* Header：单行两端对齐，无任何品牌装饰。
-          左：scope 三宫格（当前 scope 在此高亮）；右：今日到期角标 + 重访 + 导出。 */}
       <div className={styles.header}>
+        <div className={styles.wordmark} title={t('nav')}>
+          <LayerMark size={30} />
+          <span>Engram</span>
+        </div>
         <div className={styles.headerActions}>
           <div className={`${styles.segGroup} ${styles.segScope}`}>
-            <span className={styles.segIndicator}
-              style={{ left: `${String(segIndicator.left)}px`, width: `${String(segIndicator.width)}px`, opacity: segIndicator.opacity }} />
             {(['user', 'shared', 'project'] as const).map(option => (
-              <button key={option} type="button" ref={node => { segRefs.current.set(option, node) }}
+              <button key={option} type="button"
                 aria-pressed={scope === option}
                 className={scope === option ? `${styles.segItem} ${styles.on}` : styles.segItem}
                 onClick={() => { setScope(option); setExpanded(null) }}>
@@ -2308,7 +2296,7 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
 
       {/* 0.13 console shell: workface rail + per-workface secondary navigation. */}
       <div className={shellStyles.console}>
-        <WorkfaceRail label={t('navWorkfaces')} active={activeWorkface}
+        <WorkfaceRail version={CLIENT_VERSION} label={t('navWorkfaces')} active={activeWorkface}
           items={workfaceItems} onChange={changeWorkface} />
         <div className={shellStyles.consoleBody}>
           <StatusStrip items={statusItems} />
@@ -2342,23 +2330,24 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
         <div className={styles.tabPanel}>
           {/* 今日速览：主指标 + 健康环，替代原常驻日报条。 */}
           <TodayHero t={t} overview={overview} dueCount={dueCount} attention={attention} />
-          {/* v0.8.1+ 活动热力日历：90 天写入/摄取/修缮分布，GitHub 风的 7×N 网格 */}
-          <div className={styles.layout}>
-            {/* v0.8.6 dashboard 结构：左宽列 = 半年热力 + 入殿导航 + 翻新清单；右窄列 = 待办收件箱 + 房间目录 + 画像。
-                今日到期不再单独成卡：消费者是 agent（review 工具链），收件箱给一行入口、陈展提供筛选。 */}
+          {/* v0.8.1+ 活动热力日历：半年写入分布，GitHub 风的 7×N 网格 */}
+          <div className={styles.dashboard}>
+            <ActivityHeatmap t={t} lang={lang} daily={overview.telemetry === null ? undefined : overview.telemetry.dailyWrites} />
+            <InboxCard t={t} governanceTotal={attention.governanceTotal} suggestionCount={suggestionCount}
+              deadJobs={attention.jobs?.summary.dead ?? null}
+              jobsUnavailable={attention.jobsUnavailable || attention.jobs?.available === false}
+              dueCount={dueCount}
+              onOpenConflicts={openConflicts} onOpenSuggestions={goToSuggestions}
+              onOpenJobs={openJobs} onOpenDue={goToDue} />
             <div className={styles.mainCol}>
-              <ActivityHeatmap t={t} daily={overview.telemetry === null ? undefined : overview.telemetry.dailyWrites} />
               <section className={styles.section}>
                 <div className={styles.sectionHead}>
-                  <h4 className={styles.sectionTitle}>{t('tourProposalTitle')}</h4>
+                  <h4 className={styles.sectionTitle}><Icon name="corridor" className={styles.brandIcon} />{t('tourProposalTitle')}</h4>
                 </div>
                 <div className={styles.panelCard}>
                   <TourProposalCard t={t} scope={scope} project={projectSelector} onSelect={openReview} />
                 </div>
               </section>
-              {/* v0.9.1（#19 问题一/二，方案 A）：翻新清单从右下窄栏挪到主列满宽铺开——
-                  执行是写操作，长文本理由与记忆原文必须完整可读、就地操作，不再挤在
-                  小卡里靠弹窗补全。sideCol 只留纯展示的房间目录与画像。 */}
               <section ref={refurbSectionRef} className={styles.section}>
                 <div className={styles.sectionHead}>
                   <h4 className={styles.sectionTitle}>{t('refurbTitle')}</h4>
@@ -2372,17 +2361,9 @@ export function EngramSection({ t: hostT, workspaces, sessions, recallCurrentSes
               </section>
             </div>
             <aside className={styles.sideCol}>
-              {/* 待办收件箱（B2 总览改版）：右栏最上面、首屏可见——矛盾 / 整理建议 /
-                  失败任务 / 到期复习四行，数据全部来自本页已有的取数。 */}
-              <InboxCard t={t} governanceTotal={attention.governanceTotal} suggestionCount={suggestionCount}
-                deadJobs={attention.jobs?.summary.dead ?? null}
-                jobsUnavailable={attention.jobsUnavailable || attention.jobs?.available === false}
-                dueCount={dueCount}
-                onOpenConflicts={openConflicts} onOpenSuggestions={goToSuggestions}
-                onOpenJobs={openJobs} onOpenDue={goToDue} />
               <section className={styles.section}>
                 <div className={styles.sectionHead}>
-                  <h4 className={styles.sectionTitle}>{t('roomsTitle')}</h4>
+                  <h4 className={styles.sectionTitle}><Icon name="layers" className={styles.brandIcon} />{t('roomsTitle')}</h4>
                   <span className={styles.sectionHint}>{t('roomsHint')}</span>
                 </div>
                 <div className={styles.panelCard}>

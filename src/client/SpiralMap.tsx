@@ -110,9 +110,9 @@ export function SpiralMap({ t, records, windowMs }: SpiralMapProps): ReactElemen
         <defs>
           {/* 中心品牌渐变 ring：amber→rose，与面板 --brand-grad-line 同源。 */}
           <radialGradient id="spiralCenterGrad" cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stopColor="var(--engram-vermilion)" />
-            <stop offset="55%" stopColor="var(--engram-gold)" />
-            <stop offset="100%" stopColor="var(--engram-jade)" />
+            <stop offset="0%" stopColor="var(--engram-accent)" />
+            <stop offset="55%" stopColor="var(--brand-3)" />
+            <stop offset="100%" stopColor="var(--engram-success)" />
           </radialGradient>
         </defs>
         {/* 外圈装饰：最远记忆所在的圆，提示时间跨度极限（虚线 + 极淡）。 */}

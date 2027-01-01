@@ -83,63 +83,65 @@ export function RecallView({ t, scope, onSelect }: RecallViewProps): ReactElemen
   const startersVisible = failure === undefined && (result === null || hits.length === 0)
   return (
     <div>
-      <div className={styles.sectionHead}>
-        <h4 className={styles.sectionTitle}>{t('benchTitle')}</h4>
-        <span className={styles.sectionHint}>{t('benchNote')}</span>
-      </div>
-      <div className={styles.benchBar}>
-        <input className={`${styles.input} ${styles.search}`} placeholder={t('benchPlaceholder')} value={query}
-          onChange={event => setQuery(event.target.value)}
-          onKeyDown={event => { if (event.key === 'Enter') run() }} />
-        <SelectField selectClassName={styles.input} value={recallScope}
-          onChange={event => setRecallScope(event.target.value)}>
-          <option value="all">{t('benchScopeAll')}</option>
-          <option value="user">{t('scopeUser')}</option>
-          <option value="project">{t('scopeProject')}</option>
-          <option value="shared">{t('scopeShared')}</option>
-        </SelectField>
-        <button type="button" className={`${styles.button} ${styles.primary}`}
-          disabled={busy || query.trim() === ''} onClick={() => run()}>{t('benchRun')}</button>
-      </div>
-      {failure !== undefined && <FailureNotice t={t} failure={failure} onRetry={() => run()} />}
-      {result !== null && failure === undefined && (
-        <div className={styles.benchMeta}>
-          <span>{t('benchHits', { n: hits.length })}</span>
-          {result.degraded && <span className={styles.degradedNote}>{t('benchDegraded')}</span>}
+      <div className={styles.recallSearch}>
+        <div className={styles.sectionHead}>
+          <h4 className={styles.sectionTitle}>{t('benchTitle')}</h4>
+          <span className={styles.sectionHint}>{t('benchNote')}</span>
         </div>
-      )}
-      {result !== null && hits.length === 0 && failure === undefined && (
-        <EmptyState title={t('benchEmpty')} hint={t('recallNoHitHint')} />
-      )}
-      {startersVisible && (
-        <div className={styles.recallGroups}>
-          <div>
-            <span className={styles.fieldLabel}>{t('recallExamplesTitle')}</span>
-            <div className={styles.chipRow}>
-              {EXAMPLE_KEYS.map(key => (
-                <button key={key} type="button" className={`${styles.chip} ${styles.recallChip}`}
-                  onClick={() => { const example = t(key); setQuery(example); run(example) }}>{t(key)}</button>
-              ))}
-            </div>
+        <div className={styles.benchBar}>
+          <input className={`${styles.input} ${styles.search}`} aria-label={t('benchPlaceholder')} placeholder={t('benchPlaceholder')} value={query}
+            onChange={event => setQuery(event.target.value)}
+            onKeyDown={event => { if (event.key === 'Enter') run() }} />
+          <SelectField selectClassName={styles.input} value={recallScope} ariaLabel={t('benchScopeAll')}
+            onChange={event => setRecallScope(event.target.value)}>
+            <option value="all">{t('benchScopeAll')}</option>
+            <option value="user">{t('scopeUser')}</option>
+            <option value="project">{t('scopeProject')}</option>
+            <option value="shared">{t('scopeShared')}</option>
+          </SelectField>
+          <button type="button" className={`${styles.button} ${styles.primary}`}
+            disabled={busy || query.trim() === ''} onClick={() => run()}>{t('benchRun')}</button>
+        </div>
+        {failure !== undefined && <FailureNotice t={t} failure={failure} onRetry={() => run()} />}
+        {result !== null && failure === undefined && (
+          <div className={styles.benchMeta}>
+            <span>{t('benchHits', { n: hits.length })}</span>
+            {result.degraded && <span className={styles.degradedNote}>{t('benchDegraded')}</span>}
           </div>
-          {recent.length > 0 && (
+        )}
+        {result !== null && hits.length === 0 && failure === undefined && (
+          <EmptyState title={t('benchEmpty')} hint={t('recallNoHitHint')} />
+        )}
+        {startersVisible && (
+          <div className={styles.recallGroups}>
             <div>
-              <div className={styles.recallGroupHead}>
-                <span className={styles.fieldLabel}>{t('recallRecentTitle')}</span>
-                <button type="button" aria-label={t('recallRecentClear')}
-                  className={`${styles.button} ${styles.recallClear}`}
-                  onClick={() => { clearRecentQueries(); setRecent([]) }}>{t('recallRecentClear')}</button>
-              </div>
+              <span className={styles.fieldLabel}>{t('recallExamplesTitle')}</span>
               <div className={styles.chipRow}>
-                {recent.map(item => (
-                  <button key={item} type="button" className={`${styles.chip} ${styles.recallChip}`}
-                    onClick={() => { setQuery(item); run(item) }}>{item}</button>
+                {EXAMPLE_KEYS.map(key => (
+                  <button key={key} type="button" className={`${styles.chip} ${styles.recallChip}`}
+                    onClick={() => { const example = t(key); setQuery(example); run(example) }}>{t(key)}</button>
                 ))}
               </div>
             </div>
-          )}
-        </div>
-      )}
+            {recent.length > 0 && (
+              <div>
+                <div className={styles.recallGroupHead}>
+                  <span className={styles.fieldLabel}>{t('recallRecentTitle')}</span>
+                  <button type="button" aria-label={t('recallRecentClear')}
+                    className={`${styles.button} ${styles.recallClear}`}
+                    onClick={() => { clearRecentQueries(); setRecent([]) }}>{t('recallRecentClear')}</button>
+                </div>
+                <div className={styles.chipRow}>
+                  {recent.map(item => (
+                    <button key={item} type="button" className={`${styles.chip} ${styles.recallChip}`}
+                      onClick={() => { setQuery(item); run(item) }}>{item}</button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
       <div className={styles.benchList}>
         {hits.map(hit => (
           <div key={hit.id} className={styles.benchRow}>
