@@ -126,7 +126,7 @@
     }
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.11",
+    "@biomejs/biome": "^2.6.12",
     "@huggingface/transformers": "4.3.2",
     "@types/node": "^26.6.12",
     "@types/react": "^18.3.33",
@@ -134,9 +134,9 @@
     "@vitest/coverage-v8": "^5.1.2",
     "lightningcss": "^1.32.0",
     "onnxruntime-web": "1.31.1",
-    "tsdown": "^0.23.10",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.4",
+    "tsdown": "^0.23.12",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
     "vitest": "^5.1.2"
   },
   "packageManager": "pnpm@10.15.0"
