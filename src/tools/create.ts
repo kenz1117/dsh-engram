@@ -89,7 +89,7 @@ export interface ToolDeps {
     /** 估算：候选会话数 / 规则内轮数 / 真正待处理轮数。 */
     readonly estimate: (rules: HistoryBackfillRules) => Promise<HistoryEstimate>
     /** 执行：逐会话逐轮摄取（同步等待，受调用方 signal 约束）。 */
-    readonly run: (rules: HistoryBackfillRules, signal: AbortSignal) => Promise<HistoryRunResult>
+    readonly run: (rules: HistoryBackfillRules, signal: AbortSignal, invokingRoute?: LlmRoute) => Promise<HistoryRunResult>
   }
   /**
    * 工具可用性（白名单之外的工具对外不存在，#65）；缺省 = 全开。
@@ -108,11 +108,18 @@ const KINDS = ['fact', 'preference', 'decision', 'episode', 'skill'] as const
  * 模块级可变状态会把 A 会话的 cwd 泄漏给 B 会话。
  */
 const execSessionCwd = new AsyncLocalStorage<string | undefined>()
+/** 工具执行期的当前会话路由；与 cwd 同样用 ALS 隔离并发会话。 */
+const execSessionRoute = new AsyncLocalStorage<LlmRoute | undefined>()
 
 /** 从工具运行上下文取会话 cwd（缺省 = 无会话信息，调用方回退插件进程目录）。 */
 function sessionCwdOf(exec: ToolRunContext): string | undefined {
   const cwd = exec.agent?.session?.header?.cwd
   return cwd === undefined || cwd === '' ? undefined : cwd
+}
+
+/** 当前工具执行上下文中的会话路由；工具外调用返回 undefined，绝不回落进程全局最近路由。 */
+export function currentExecSessionRoute(): LlmRoute | undefined {
+  return execSessionRoute.getStore()
 }
 
 /** 工具入参时间解析：ISO 或可解析日期字符串 → epoch 毫秒；缺省 undefined；不可解析 loud 失败。 */
@@ -1310,7 +1317,7 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
       if (input.dryRun !== false) {
         return { text: renderHistoryEstimate(await history.estimate(rules)) }
       }
-      const result = await history.run(rules, exec.signal)
+      const result = await history.run(rules, exec.signal, currentExecSessionRoute())
       return { text: renderHistoryRun(result) }
     },
   })
@@ -2210,11 +2217,16 @@ export function createEngramTools(baseDeps: ToolDeps): ToolDefinition[] {
   })
 
   const tools = [save, search, factsTool, assess, timeline, episodeTimeline, update, forget, report, reviewQueue, review, stats, exportTool, importTool, distill, reflect, examine, neighborsTool, tour, auditForgotten, ingestHistory, profileEdit, languageGuide, consolidate]
-  // 执行前把该会话的 cwd 放进 ALS 上下文：project scope 的分库解析据此归属（并发会话互不串味）。
+  // 执行前把该会话的 cwd 和完整路由放进 ALS 上下文：分库归属与 Jev 路由均按当前会话隔离。
   return tools.map(tool => ({
     ...tool,
-    execute: (args: Parameters<ToolDefinition['execute']>[0], exec: ToolRunContext) =>
-      execSessionCwd.run(sessionCwdOf(exec), () => tool.execute(args, exec)),
+    execute: (args: Parameters<ToolDefinition['execute']>[0], exec: ToolRunContext) => {
+      const events = (exec.agent?.session?.snapshotEvents?.() ?? []) as unknown as Parameters<typeof routeFromEvents>[0]
+      const route = baseDeps.routeOverride ?? routeFromEvents(events)
+      return execSessionCwd.run(sessionCwdOf(exec), () =>
+        execSessionRoute.run(route, () => tool.execute(args, exec)),
+      )
+    },
   }))
 }
 

@@ -925,6 +925,7 @@ function JevConfigCard({ t, toast }: { t: T; toast: ToastController }): React.Re
   /** Choose a provider and pre-fill the endpoint from its template (the field stays editable). */
   const chooseProvider = (id: string): void => {
     setProvider(id)
+    if (id !== provider) setModel('')
     setEndpoint(templateOf(id, protocol))
     setLiveModels([])
     setLiveFiltered(false)
@@ -934,6 +935,7 @@ function JevConfigCard({ t, toast }: { t: T; toast: ToastController }): React.Re
   const chooseProtocol = (value: string): void => {
     const next: JevProtocol = value === 'chat' ? 'chat' : 'systemone'
     setProtocol(next)
+    if (next !== protocol) setModel('')
     const current = endpoint.trim()
     if (current === '' || current === templateOf(provider, 'systemone') || current === templateOf(provider, 'chat')) {
       setEndpoint(templateOf(provider, next))
@@ -1067,6 +1069,11 @@ function JevConfigCard({ t, toast }: { t: T; toast: ToastController }): React.Re
       })
       : t('jevCheckFail', { time: new Date(last.at).toLocaleString(), kind: kindWord(last.kind), ms: last.elapsedMs })
 
+  // 最后一次检查的参数行优先显示服务端实际使用的连接参数；旧服务端缺字段时回退当前表单。
+  const checkEndpoint = last !== null && last.endpoint !== '' ? last.endpoint : endpointShown
+  const checkModel = last !== null && last.model !== '' ? last.model : model.trim()
+  const checkTimeout = last !== null && last.timeoutMs > 0 ? last.timeoutMs : Number(timeoutMs)
+
   return (
     <div className={styles.jev}>
       {/* 解释性长文收进「说明」折叠里（同回填块）：工具页第一屏先给控件。 */}
@@ -1087,9 +1094,9 @@ function JevConfigCard({ t, toast }: { t: T; toast: ToastController }): React.Re
           тост живёт секунды. Полный текст отказа — в подсказке, чтобы строка не разъезжалась. */}
       <div className={styles.jevCheck}>
         <span>{t('jevCheckParams', {
-          endpoint: endpointShown === '' ? '—' : hostOf(endpointShown),
-          model: model.trim() === '' ? '—' : model.trim(),
-          timeout: timeoutMs,
+          endpoint: checkEndpoint === '' ? '—' : hostOf(checkEndpoint),
+          model: checkModel === '' ? '—' : checkModel,
+          timeout: checkTimeout,
         })}</span>
         <span className={last !== null && !last.ok ? styles.jevCheckBad : undefined}
           title={last?.error ?? undefined}>{lastLine}</span>

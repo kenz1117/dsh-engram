@@ -3,11 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { ResolvedHistoryRules } from '../src/config.ts'
-import { BACKFILL_EXTRACT_FAILURE_STREAK, estimateHistoryBackfill, mergeHistoryRules, runHistoryBackfill } from '../src/ingest/history.ts'
+import { BACKFILL_EXTRACT_FAILURE_STREAK, estimateHistoryBackfill, mergeHistoryRules, runHistoryBackfill, selectHistoryFallbackRoute, selectHistoryJevRoute } from '../src/ingest/history.ts'
 import type { HistoryBackfillDeps, HistoryLogSource } from '../src/ingest/history.ts'
 import { INGEST_DONE_OP, INGEST_SKIP_OP, encodeTurnKey } from '../src/ingest/hook.ts'
 import { openEngramStore } from '../src/store/sqlite.ts'
 import type { EngramStore } from '../src/store/interface.ts'
+import { historyRulesOf } from '../src/routes.ts'
 
 /** 配置默认规则（各用例按需覆盖）。 */
 const DEFAULTS: ResolvedHistoryRules = {
@@ -262,6 +263,66 @@ describe('runHistoryBackfill', () => {
     const userStore = await storeFor('user')
     expect(await userStore.hasAudit(INGEST_DONE_OP, encodeTurnKey('a', 1))).toBe(true)
     expect(await alpha.hasAudit(INGEST_DONE_OP, encodeTurnKey('a', 1))).toBe(false)
+  })
+
+  it('回填按轮次 lazy 解析 Jev judge，不整批共享 judge/连接', async () => {
+    const source = makeSource([{ id: 'a', createdAt: NOW - 1000, cwd: '/repo/a', turns: [1, 2] }])
+    let resolveCalls = 0
+    const deps = {
+      ...makeDeps(source, { count: 0 }),
+      now: () => NOW,
+      resolveJudge: () => {
+        resolveCalls += 1
+        return {
+          deferMergeAbove: 0.85,
+          deferAcceptBelow: 0.15,
+          contradictMinProbability: 0.8,
+          ask: async () => ({ same_memory: 0.5 }),
+        }
+      },
+    }
+    await runHistoryBackfill(deps, DEFAULTS, {}, () => undefined, new AbortController().signal)
+    expect(resolveCalls).toBe(2)
+  })
+
+  it('历史回填的 provider/model 双空串按未提供处理，回退默认路由', async () => {
+    const source = makeSource([{ id: 'a', createdAt: NOW - 1000, cwd: '/repo/a', turns: [1] }])
+    const seenRoutes: unknown[] = []
+    const deps = {
+      ...makeDeps(source, { count: 0 }),
+      now: () => NOW,
+      routeOverride: { provider: 'default-p', model: 'default-m' },
+      call: async (params: { route: unknown }) => {
+        seenRoutes.push(params.route)
+        return '[]'
+      },
+    }
+    await runHistoryBackfill(deps, DEFAULTS, { provider: '', model: '' }, () => undefined, new AbortController().signal)
+    expect(seenRoutes.length).toBeGreaterThan(0)
+    for (const route of seenRoutes) expect(route).toEqual({ provider: 'default-p', model: 'default-m' })
+  })
+
+  it('selectHistoryJevRoute 禁共享模式不再回落宿主默认路由', () => {
+    const shared = { provider: 'shared', model: 'shared-model' }
+    const live = { provider: 'live', model: 'live-model' }
+    const invoking = { provider: 'invoking', model: 'invoking-model' }
+    expect(selectHistoryJevRoute(undefined, undefined, shared, false, live)).toBeUndefined()
+    expect(selectHistoryJevRoute(undefined, undefined, shared, true, live)).toEqual(shared)
+    expect(selectHistoryJevRoute(invoking, undefined, shared, false, live)).toEqual(invoking)
+  })
+
+  it('selectHistoryFallbackRoute 禁共享模式不再使用宿主默认路由重试', () => {
+    const live = { provider: 'live', model: 'live-model' }
+    const override = { provider: 'override', model: 'override-model' }
+    expect(selectHistoryFallbackRoute(undefined, false, live)).toBeUndefined()
+    expect(selectHistoryFallbackRoute(undefined, true, live)).toEqual(live)
+    expect(selectHistoryFallbackRoute(override, true, live)).toBeUndefined()
+  })
+
+  it('historyRulesOf 只透传成对的 provider/model', () => {
+    expect(historyRulesOf({ days: '7', provider: ' p ', model: ' m ' })).toEqual({ days: 7, provider: 'p', model: 'm' })
+    expect(historyRulesOf({ provider: 'p' })).toEqual({})
+    expect(historyRulesOf({ provider: '', model: '' })).toEqual({})
   })
 
   it('回填同样采纳模型的逐条 scope：跨项目通用的个人偏好落私人宫殿', async () => {

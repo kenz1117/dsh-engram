@@ -7,7 +7,9 @@ import { openEngramStore } from '../src/store/sqlite.ts'
 import type { EngramStore } from '../src/store/interface.ts'
 import { EngramError } from '../src/types.ts'
 import { consolidationInProgress, consolidateOnce } from '../src/consolidation/runner.ts'
-import { createEngramTools } from '../src/tools/create.ts'
+import { createEngramTools, currentExecSessionRoute } from '../src/tools/create.ts'
+import type { HostContext } from '../src/jev/host.ts'
+import { resolveJevField } from '../src/jev/runtime.ts'
 
 /** 工具执行的可调用视图：只保留 execute，exec 参数收窄为真实 ToolRunContext。 */
 type ExecutableTool = { execute: (args: unknown, exec: ToolRunContext) => Promise<unknown> }
@@ -33,6 +35,7 @@ beforeEach(async () => {
   )
 })
 afterEach(async () => {
+  vi.unstubAllGlobals()
   await store.close()
 })
 
@@ -66,6 +69,128 @@ describe('engram tools', () => {
     const saved = records.find(record => record.content === '用户偏好深色主题')
     expect(saved?.sourceSessionId).toBe('sess-1')
     expect(saved?.kind).toBe('preference')
+  })
+
+  it('工具执行期 Jev 路由按当前会话隔离，并直接断言真实请求 URL/model', async () => {
+    const requests: { url: string; model?: unknown }[] = []
+    const pending: Promise<unknown>[] = []
+    const host = {
+      get: (name: string) => {
+        if (name === 'llm') {
+          return {
+            listConfigurableProviders: () => [
+              { provider: 'provider-a', displayName: 'provider-a', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'provider-a'], declared: true },
+              { provider: 'provider-b', displayName: 'provider-b', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'provider-b'], declared: true },
+            ],
+            listProviders: () => [{ id: 'provider-a' }, { id: 'provider-b' }],
+          }
+        }
+        if (name === 'settings') {
+          return {
+            describe: async () => [{
+              ns: 'llm-pi-ai',
+              value: {
+                providers: {
+                  'provider-a': { baseURL: 'https://a.test/v1', apiKeyEnv: 'A_KEY', models: [{ id: 'jev-a' }] },
+                  'provider-b': { baseURL: 'https://b.test/v1', apiKeyEnv: 'B_KEY', models: [{ id: 'jev-b' }] },
+                },
+              },
+            }],
+          }
+        }
+        if (name === 'credentials') return { resolve: async () => ({ value: 'host-key' }) }
+        return undefined
+      },
+    } as unknown as HostContext
+    const field = resolveJevField(host, {
+      enabled: true,
+      provider: undefined,
+      model: undefined,
+      endpoint: undefined,
+      protocol: 'chat',
+      timeoutMs: 3000,
+      deferMergeAbove: 0.85,
+      deferAcceptBelow: 0.15,
+      contradictMinProbability: 0.8,
+    }, dir, () => currentExecSessionRoute())
+    vi.stubGlobal('fetch', async (url: unknown, init: { body?: unknown }) => {
+      const body = JSON.parse(String(init.body)) as { model?: unknown }
+      requests.push({ url: String(url), model: body.model })
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: '{"answers":{"q":{"p":0.5}}}' } }] }),
+      }
+    })
+    const routeTools = new Map<string, ExecutableTool>(
+      createEngramTools({
+        language: 'zh',
+        openStore: async () => store,
+        resolveProjectStore: async () => store,
+        embedder: Promise.resolve(undefined),
+        call: undefined,
+        routeOverride: undefined,
+        resolveJudge: () => {
+          const judge = field.resolveJudge()
+          if (judge !== undefined) pending.push(judge.ask('state', [{ id: 'q', instructions: 'judge' }]))
+          return undefined
+        },
+        queryRewrite: false,
+        exportDir: join(dir, 'exports'),
+      }).map(tool => [tool.name, tool]),
+    )
+    const makeExec = (id: string, provider: string, model: string) => ({
+      agent: {
+        id,
+        session: {
+          id,
+          snapshotEvents: () => [{ type: 'request/header', data: { header: { config: { provider, model } } } }],
+        },
+      },
+      signal: new AbortController().signal,
+    }) as unknown as ToolRunContext
+    await routeTools.get('engram_save')!.execute({ content: '会话A', kind: 'fact', scope: 'user' }, makeExec('sess-A', 'provider-a', 'model-a'))
+    await routeTools.get('engram_save')!.execute({ content: '会话B', kind: 'fact', scope: 'user' }, makeExec('sess-B', 'provider-b', 'model-b'))
+    await Promise.all(pending)
+    expect(requests).toEqual([
+      { url: 'https://a.test/v1/chat/completions', model: 'model-a' },
+      { url: 'https://b.test/v1/chat/completions', model: 'model-b' },
+    ])
+    expect(currentExecSessionRoute()).toBeUndefined()
+  })
+
+  it('engram_ingest_history 将当前会话路由透传给 history.run', async () => {
+    const seen: unknown[] = []
+    const historyTools = new Map<string, ExecutableTool>(
+      createEngramTools({
+        language: 'zh',
+        openStore: async () => store,
+        resolveProjectStore: async () => store,
+        embedder: Promise.resolve(undefined),
+        call: undefined,
+        routeOverride: undefined,
+        queryRewrite: false,
+        exportDir: join(dir, 'exports'),
+        historyBackfill: {
+          run: async (_rules: unknown, _signal: AbortSignal, route: unknown) => {
+            seen.push(route)
+            throw new Error('stop-after-route')
+          },
+        } as never,
+      }).map(tool => [tool.name, tool]),
+    )
+    const exec = {
+      agent: {
+        id: 'sess-route',
+        session: {
+          id: 'sess-route',
+          snapshotEvents: () => [{ type: 'request/header', data: { header: { config: { provider: 'provider-a', model: 'model-a' } } } }],
+        },
+      },
+      signal: new AbortController().signal,
+    } as unknown as ToolRunContext
+    await expect(historyTools.get('engram_ingest_history')!.execute({ dryRun: false }, exec)).rejects.toThrow('stop-after-route')
+    expect(seen).toEqual([{ provider: 'provider-a', model: 'model-a' }])
   })
 
   it('engram_stats 的检索目录不列出只剩遗忘记录的房间', async () => {

@@ -13,12 +13,15 @@ import {
   systemOneEndpoint,
 } from '../src/jev/host.ts'
 import {
+  canInheritJevTestSessionModel,
   effectiveJevConfig,
   jevConfigView,
   jevOverridePath,
   loadJevOverride,
   parseJevPatch,
   resolveJevField,
+  selectJevTestEndpoint,
+  selectJevTestModel,
   saveJevOverride,
 } from '../src/jev/runtime.ts'
 
@@ -147,6 +150,12 @@ describe('readJevCatalog', () => {
     expect(catalog.providers[0]?.baseUrl).toBe('https://api.deepseek.com/v1')
     expect(catalog.providers[0]?.endpoint).toBe('https://api.deepseek.com/v1/systemone')
     expect(catalog.providers[0]?.chatEndpoint).toBe('https://api.deepseek.com/v1/chat/completions')
+    vi.stubGlobal('fetch', async (url: unknown) => {
+      if (String(url).endsWith('/models')) {
+        return { ok: true, status: 200, json: async () => ({ data: [{ id: 'jev-1.13', type: 'decision' }] }) }
+      }
+      throw new Error('unexpected request')
+    })
     const connection = await resolveJevConnection(host, 'deepseek', '', 3000)
     expect(connection).toEqual({
       endpoint: 'https://api.deepseek.com/v1/systemone',
@@ -204,6 +213,7 @@ describe('loadJevOverride', () => {
   })
 
   afterEach(async () => {
+    vi.unstubAllGlobals()
     await rm(dir, { recursive: true, force: true })
   })
 
@@ -273,6 +283,7 @@ describe('saveJevOverride', () => {
   })
 
   afterEach(async () => {
+    vi.unstubAllGlobals()
     await rm(dir, { recursive: true, force: true })
   })
 
@@ -305,8 +316,8 @@ describe('parseJevPatch', () => {
   })
 
   it('provider — пустая строка или пробелы: выбор снимается (Jev молча уходит в чистые правила)', () => {
-    expect(parseJevPatch(current, { provider: '' })).toEqual({ ...current, provider: undefined })
-    expect(parseJevPatch(current, { provider: '   ' })).toEqual({ ...current, provider: undefined })
+    expect(parseJevPatch(current, { provider: '' })).toEqual({ ...current, provider: undefined, model: undefined })
+    expect(parseJevPatch(current, { provider: '   ' })).toEqual({ ...current, provider: undefined, model: undefined })
   })
 
   it('provider непустой: сохраняется без крайних пробелов', () => {
@@ -359,10 +370,76 @@ describe('parseJevPatch', () => {
   })
 
   it('protocol 合法值写入;空串清除选择(跟随 yml)', () => {
-    expect(parseJevPatch(current, { protocol: 'chat' })).toEqual({ ...current, protocol: 'chat' })
+    expect(parseJevPatch(current, { protocol: 'chat' })).toEqual({ ...current, protocol: 'chat', model: undefined })
     expect(parseJevPatch(current, { protocol: ' systemone ' })).toEqual({ ...current, protocol: 'systemone' })
     const withProtocol = { ...current, protocol: 'chat' as const }
-    expect(parseJevPatch(withProtocol, { protocol: '' })).toEqual(current)
+    expect(parseJevPatch(withProtocol, { protocol: '' })).toEqual({ ...current, model: undefined })
+  })
+
+  it('provider/protocol değiştiğinde eski model temizlenir; aynı patchte yeni model verilirse korunur', () => {
+    expect(parseJevPatch(current, { provider: 'provider-b' })).toEqual({ ...current, provider: 'provider-b', model: undefined })
+    expect(parseJevPatch(current, { provider: 'provider-b', model: 'model-b' })).toEqual({ ...current, provider: 'provider-b', model: 'model-b' })
+    const chat = { ...current, protocol: 'chat' as const }
+    expect(parseJevPatch(chat, { protocol: 'systemone' })).toEqual({ ...chat, protocol: 'systemone', model: undefined })
+    expect(parseJevPatch(chat, { protocol: 'systemone', model: 'jev-model' })).toEqual({ ...chat, protocol: 'systemone', model: 'jev-model' })
+  })
+
+  it('以 base+override 的有效配置判断变更，不误删显式新 model', () => {
+    const base = { ...baseConfig, provider: 'provider-a', model: 'base-model', protocol: 'chat' as const }
+    const switched = parseJevPatch({}, { provider: 'provider-b', model: 'base-model', protocol: 'chat' }, base)
+    expect(typeof switched).not.toBe('string')
+    if (typeof switched !== 'string') {
+      expect(switched.model).toBeUndefined()
+      expect(effectiveJevConfig(base, switched).model).toBeUndefined()
+    }
+    const preserved = parseJevPatch({ model: 'explicit-model' }, { provider: 'provider-a', model: 'explicit-model', protocol: 'chat' }, base)
+    expect(typeof preserved).not.toBe('string')
+    if (typeof preserved !== 'string') expect(effectiveJevConfig(base, preserved).model).toBe('explicit-model')
+  })
+
+  it('空串覆盖项按清空后有效配置判断，不误删显式 model', () => {
+    const base = { ...baseConfig, provider: 'yaml-provider', model: 'yaml-model', protocol: 'systemone' as const }
+    const current = { model: 'explicit-model' }
+    for (const patch of [{ provider: '' }, { protocol: '' }]) {
+      const parsed = parseJevPatch(current, patch, base)
+      if (typeof parsed === 'string') throw new Error(parsed)
+      const after = effectiveJevConfig(base, parsed)
+      expect(after.provider).toBe('yaml-provider')
+      expect(after.protocol).toBe('systemone')
+      expect(after.model).toBe('explicit-model')
+    }
+  })
+
+  it('jev-test 切 provider/protocol 且 model 留空时让连接器选择', () => {
+    const base = { ...baseConfig, provider: 'provider-a', model: 'old-a', protocol: 'chat' as const }
+    expect(selectJevTestModel(base, { model: '' }, 'provider-b', 'chat')).toBe('')
+    expect(selectJevTestModel(base, { model: 'new-model' }, 'provider-b', 'chat')).toBe('new-model')
+    expect(selectJevTestModel(base, { model: '' }, 'provider-a', 'chat')).toBe('old-a')
+  })
+
+  it('jev-test session fallback 不误判 providerChanged，protocol 切换仍安全清空', () => {
+    const base = { ...baseConfig, provider: undefined, model: 'yaml-model', protocol: 'systemone' as const }
+    expect(selectJevTestModel(base, { model: '' }, 'session-provider', 'systemone', true)).toBe('yaml-model')
+    expect(selectJevTestModel(base, { model: '' }, 'session-provider', 'chat', true)).toBe('')
+  })
+
+  it('jev-test 显式空 endpoint 让连接器推导模板，缺省才沿用已保存 endpoint', () => {
+    const base = { ...baseConfig, endpoint: 'https://saved.test/v1/custom' }
+    expect(selectJevTestEndpoint(base, { endpoint: '' })).toBeUndefined()
+    expect(selectJevTestEndpoint(base, {})).toBe('https://saved.test/v1/custom')
+    expect(selectJevTestEndpoint(base, { endpoint: ' https://new.test/v1/custom ' })).toBe('https://new.test/v1/custom')
+  })
+
+  it('jev-test 会话 model 继承同时要求 YAML 与有效 protocol 一致且 provider 未切换', () => {
+    const yaml = { ...baseConfig, provider: 'p', model: 'm', protocol: 'chat' as const }
+    const panelSwitched = { ...yaml, protocol: 'systemone' as const }
+    expect(canInheritJevTestSessionModel(panelSwitched, yaml, 'p', 'chat', 'p', '')).toBe(false)
+    const yamlSystemOne = { ...baseConfig, provider: undefined, model: undefined, protocol: 'systemone' as const }
+    const panelChat = { ...yamlSystemOne, protocol: 'chat' as const }
+    expect(canInheritJevTestSessionModel(panelChat, yamlSystemOne, 'p', 'chat', 'p', '')).toBe(false)
+    const same = { ...baseConfig, provider: 'p', model: undefined, protocol: 'chat' as const }
+    expect(canInheritJevTestSessionModel(same, same, 'p', 'chat', 'p', '')).toBe(true)
+    expect(canInheritJevTestSessionModel(same, same, 'q', 'chat', 'q', '')).toBe(false)
   })
 })
 
@@ -417,6 +494,14 @@ describe('effectiveJevConfig', () => {
     const chatBase = { ...baseConfig, protocol: 'chat' as const }
     expect(effectiveJevConfig(chatBase, {}).protocol).toBe('chat')
   })
+
+  it('provider/protocol değiştiğinde baza modeli taşınmaz; explicite yeni model korunur', () => {
+    const base = { ...baseConfig, provider: 'provider-a', model: 'model-a', protocol: 'chat' as const }
+    expect(effectiveJevConfig(base, { provider: 'provider-a' }).model).toBe('model-a')
+    expect(effectiveJevConfig(base, { provider: 'provider-b' }).model).toBeUndefined()
+    expect(effectiveJevConfig(base, { protocol: 'systemone' }).model).toBeUndefined()
+    expect(effectiveJevConfig(base, { provider: 'provider-b', model: 'model-b' }).model).toBe('model-b')
+  })
 })
 
 describe('jevConfigView', () => {
@@ -452,6 +537,7 @@ describe('resolveJevField', () => {
   })
 
   afterEach(async () => {
+    vi.unstubAllGlobals()
     await rm(dir, { recursive: true, force: true })
   })
 
@@ -469,16 +555,30 @@ describe('resolveJevField', () => {
     expect(typeof field.resolveJudge()?.ask).toBe('function')
   })
 
-  it('наследование маршрута сессии: читатель провайдера спрашивается не при сборке судьи, а при вопросе', () => {
+  it('наследование маршрута сессии: читатель провайдера спрашивается не при сборке судьи, а при вопросе', async () => {
     let asked = 0
-    const field = resolveJevField(hostStub, { ...baseConfig, provider: undefined, model: undefined }, dir, () => {
+    const field = resolveJevField(hostWithCatalog(), { ...baseConfig, provider: undefined, model: undefined, protocol: 'chat' }, dir, () => {
       asked += 1
-      return 'from-session'
+      return 'aitunnel'
     })
-    // Реквизиты соединения собираются при первом вопросе, а не при сборке судьи,
-    // поэтому смена маршрута посреди сессии подхватывается сама.
-    expect(typeof field.resolveJudge()?.ask).toBe('function')
+    const judge = field.resolveJudge()
+    expect(typeof judge?.ask).toBe('function')
     expect(asked).toBe(0)
+    let body: { model?: unknown } = {}
+    let requestUrl = ''
+    vi.stubGlobal('fetch', async (url: unknown, init: { body?: unknown }) => {
+      requestUrl = String(url)
+      body = JSON.parse(String(init.body)) as { model?: unknown }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: '{"answers":{"q":{"p":0.5}}}' } }] }),
+      }
+    })
+    await expect(judge?.ask('state', [{ id: 'q', instructions: 'judge' }])).resolves.toEqual({ q: 0.5 })
+    expect(asked).toBe(1)
+    expect(requestUrl).toBe('https://api.aitunnel.ru/v1/chat/completions')
+    expect(body.model).toBe('jev-1.13')
   })
 
   it('панель выключает и включает тумблер: тот же поставщик следует за файлом, перезапуск не нужен', () => {
@@ -497,8 +597,256 @@ describe('resolveJevField', () => {
   })
 })
 
+describe('resolveJevField: 完整会话路由继承', () => {
+  let dir: string
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'engram-jev-session-route-'))
+  })
+
+  afterEach(async () => {
+    vi.unstubAllGlobals()
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  function stubJevResponse(protocol: 'chat' | 'systemone') {
+    const seen: { url: string; body: { model?: unknown } } = { url: '', body: {} }
+    vi.stubGlobal('fetch', async (url: unknown, init: { body?: unknown }) => {
+      seen.url = String(url)
+      seen.body = JSON.parse(String(init.body)) as { model?: unknown }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => protocol === 'chat'
+          ? { choices: [{ message: { content: '{"answers":{"q":{"p":0.5}}}' } }] }
+          : { answers: { q: { noul: 0.5 } } },
+      }
+    })
+    return seen
+  }
+
+  async function askWithRoute(
+    protocol: 'chat' | 'systemone',
+    route: () => { provider: string; model: string } | string,
+  ) {
+    const field = resolveJevField(
+      hostWithCatalog(),
+      { ...baseConfig, provider: undefined, model: undefined, protocol },
+      dir,
+      route,
+    )
+    return field.resolveJudge()?.ask('state', [{ id: 'q', instructions: 'judge' }])
+  }
+
+  it('chat 继承当前会话的完整 provider+model，并直接断言请求体 model', async () => {
+    const seen = stubJevResponse('chat')
+    const answers = await askWithRoute('chat', () => ({ provider: 'aitunnel', model: 'current-chat-model' }))
+    expect(answers).toEqual({ q: 0.5 })
+    expect(seen.url).toBe('https://api.aitunnel.ru/v1/chat/completions')
+    expect(seen.body.model).toBe('current-chat-model')
+  })
+
+  it('面板显式 provider/model/endpoint 覆盖会话路由', async () => {
+    saveJevOverride(dir, {
+      enabled: true,
+      provider: 'aitunnel',
+      model: 'panel-model',
+      endpoint: 'https://api.aitunnel.ru/v1/chat/completions',
+    })
+    const seen = stubJevResponse('chat')
+    const answers = await askWithRoute('chat', () => ({ provider: 'other-provider', model: 'current-chat-model' }))
+    expect(answers).toEqual({ q: 0.5 })
+    expect(seen.url).toBe('https://api.aitunnel.ru/v1/chat/completions')
+    expect(seen.body.model).toBe('panel-model')
+  })
+
+  it('仅显式 provider 且与会话 provider 不同时，不继承跨 provider model', async () => {
+    saveJevOverride(dir, { enabled: true, provider: 'aitunnel' })
+    const seen = stubJevResponse('chat')
+    const answers = await askWithRoute('chat', () => ({ provider: 'other-provider', model: 'current-chat-model' }))
+    expect(answers).toEqual({ q: 0.5 })
+    expect(seen.body.model).toBe('jev-1.13')
+  })
+
+  it('仅显式 model 时仍优先于会话 model', async () => {
+    saveJevOverride(dir, { enabled: true, model: 'panel-model' })
+    const seen = stubJevResponse('chat')
+    const answers = await askWithRoute('chat', () => ({ provider: 'aitunnel', model: 'current-chat-model' }))
+    expect(answers).toEqual({ q: 0.5 })
+    expect(seen.body.model).toBe('panel-model')
+  })
+
+  it('resolveJudge 后换路由，首次提问读取最新完整路由', async () => {
+    let current = { provider: 'aitunnel', model: 'first-model' }
+    const field = resolveJevField(
+      hostWithCatalog(),
+      { ...baseConfig, provider: undefined, model: undefined, protocol: 'chat' },
+      dir,
+      () => current,
+    )
+    const judge = field.resolveJudge()
+    current = { provider: 'aitunnel', model: 'second-model' }
+    const seen = stubJevResponse('chat')
+    const answers = await judge?.ask('state', [{ id: 'q', instructions: 'judge' }])
+    expect(answers).toEqual({ q: 0.5 })
+    expect(seen.body.model).toBe('second-model')
+  })
+
+  it('面板 protocol 从 systemone 切到 chat 时不继承旧会话 model', async () => {
+    const base = { ...baseConfig, provider: undefined, model: undefined, protocol: 'systemone' as const }
+    await saveJevOverride(dir, { protocol: 'chat' })
+    const field = resolveJevField(hostWithCatalog(), base, dir, () => ({ provider: 'aitunnel', model: 'jev-decision' }))
+    const seen = stubJevResponse('chat')
+    const answers = await field.resolveJudge()?.ask('state', [{ id: 'q', instructions: 'judge' }])
+    expect(answers).toEqual({ q: 0.5 })
+    expect(seen.body.model).toBe('jev-1.13')
+  })
+
+  it('systemone 不把不兼容的聊天模型写入请求体，保留 JEV 安全回落', async () => {
+    const seen: { url: string; body: { model?: unknown } } = { url: '', body: {} }
+    vi.stubGlobal('fetch', async (url: unknown, init: { body?: unknown }) => {
+      const target = String(url)
+      if (target.endsWith('/models')) {
+        return { ok: true, status: 200, json: async () => ({ data: [{ id: 'jev-1.13', type: 'decision' }] }) }
+      }
+      seen.url = target
+      seen.body = JSON.parse(String(init.body)) as { model?: unknown }
+      return { ok: true, status: 200, json: async () => ({ answers: { q: { noul: 0.5 } } }) }
+    })
+    const answers = await askWithRoute('systemone', () => ({ provider: 'aitunnel', model: 'chat-model' }))
+    expect(answers).toEqual({ q: 0.5 })
+    expect(seen.url).toBe('https://api.aitunnel.ru/v1/systemone')
+    expect(seen.body.model).toBe('jev-1.13')
+  })
+
+  it('systemone 不按名字绕过目录元数据校验', async () => {
+    const seen: { url: string; body: { model?: unknown } } = { url: '', body: {} }
+    vi.stubGlobal('fetch', async (url: unknown, init: { body?: unknown }) => {
+      const target = String(url)
+      if (target.endsWith('/models')) {
+        return { ok: true, status: 200, json: async () => ({ data: [{ id: 'chat-model', type: 'chat' }, { id: 'jev-1.13', type: 'decision' }] }) }
+      }
+      seen.url = target
+      seen.body = JSON.parse(String(init.body)) as { model?: unknown }
+      return { ok: true, status: 200, json: async () => ({ answers: { q: { noul: 0.5 } } }) }
+    })
+    const answers = await askWithRoute('systemone', () => ({ provider: 'aitunnel', model: 'jev-unlisted' }))
+    expect(answers).toEqual({ q: 0.5 })
+    expect(seen.url).toBe('https://api.aitunnel.ru/v1/systemone')
+    expect(seen.body.model).toBe('jev-1.13')
+  })
+
+  it('systemone 继承和回落都不把目录 type=chat 的模型写入请求体', async () => {
+    const requests: string[] = []
+    vi.stubGlobal('fetch', async (url: unknown, init: { method?: string }) => {
+      const method = init.method ?? 'GET'
+      requests.push(`${method} ${String(url)}`)
+      if (String(url).endsWith('/models')) {
+        return { ok: true, status: 200, json: async () => ({ data: [
+          { id: 'jev-chat', type: 'chat' },
+          { id: 'chat-model', type: 'chat' },
+        ] }) }
+      }
+      throw new Error('unexpected systemone request')
+    })
+    const host = hostWithCatalog({ models: [
+      { id: 'jev-chat', name: 'Jev Chat' },
+      { id: 'chat-model', name: 'Chat Model' },
+    ] })
+    const inheritedChat = await resolveJevConnection(host, 'aitunnel', 'chat-model', 3000, undefined, 'systemone', true)
+    const inheritedJevNamed = await resolveJevConnection(host, 'aitunnel', 'jev-chat', 3000, undefined, 'systemone', true)
+    expect(typeof inheritedChat).toBe('string')
+    expect(typeof inheritedJevNamed).toBe('string')
+    expect(requests.some(request => request.startsWith('POST'))).toBe(false)
+  })
+
+  it('systemone 目录先负后瞬时失败也不得按名字回落', async () => {
+    let catalogCalls = 0
+    const requests: string[] = []
+    vi.stubGlobal('fetch', async (url: unknown, init: { method?: string }) => {
+      const target = String(url)
+      if (target.endsWith('/models')) {
+        catalogCalls++
+        if (catalogCalls === 1) {
+          return { ok: true, status: 200, json: async () => ({ data: [
+            { id: 'jev-chat', type: 'chat' },
+            { id: 'chat-model', type: 'chat' },
+          ] }) }
+        }
+        throw new Error('transient catalog failure')
+      }
+      requests.push(`${init.method ?? 'GET'} ${target}`)
+      throw new Error('unexpected systemone request')
+    })
+    const host = hostWithCatalog({ models: [{ id: 'jev-chat', name: 'Jev Chat' }] })
+    const result = await resolveJevConnection(host, 'aitunnel', 'jev-chat', 3000, undefined, 'systemone', true)
+    expect(typeof result).toBe('string')
+    expect(catalogCalls).toBe(1)
+    expect(requests.some(request => request.startsWith('POST'))).toBe(false)
+  })
+
+  it('systemone 跨调用目录瞬时失败也 fail-closed', async () => {
+    let catalogCalls = 0
+    vi.stubGlobal('fetch', async (url: unknown) => {
+      if (String(url).endsWith('/models')) {
+        catalogCalls++
+        if (catalogCalls === 1) {
+          return { ok: true, status: 200, json: async () => ({ data: [{ id: 'jev-chat', type: 'chat' }] }) }
+        }
+        throw new Error('transient catalog failure')
+      }
+      throw new Error('unexpected systemone request')
+    })
+    const host = hostWithCatalog({ models: [{ id: 'jev-chat', name: 'Jev Chat' }] })
+    const first = await resolveJevConnection(host, 'aitunnel', 'jev-chat', 3000, undefined, 'systemone', true)
+    const second = await resolveJevConnection(host, 'aitunnel', 'jev-chat', 3000, undefined, 'systemone', true)
+    expect(typeof first).toBe('string')
+    expect(typeof second).toBe('string')
+    expect(catalogCalls).toBe(2)
+  })
+
+  it('systemone 回落可使用目录中但不在 settings 的 Compatible 模型', async () => {
+    vi.stubGlobal('fetch', async (url: unknown) => {
+      if (String(url).endsWith('/models')) {
+        return { ok: true, status: 200, json: async () => ({ data: [
+          { id: 'chat-model', type: 'chat' },
+          { id: 'jev-directory', type: 'decision' },
+        ] }) }
+      }
+      throw new Error('unexpected systemone request')
+    })
+    const host = hostWithCatalog({ models: [{ id: 'chat-model', name: 'Chat Model' }] })
+    const connection = await resolveJevConnection(host, 'aitunnel', 'chat-model', 3000, undefined, 'systemone', true)
+    expect(typeof connection).not.toBe('string')
+    if (typeof connection !== 'string') expect(connection.model).toBe('jev-directory')
+  })
+
+  it('systemone 继承目录 type=decision 的会话模型', async () => {
+    const seen: { url: string; body: { model?: unknown } } = { url: '', body: {} }
+    vi.stubGlobal('fetch', async (url: unknown, init: { body?: unknown }) => {
+      const target = String(url)
+      if (target.endsWith('/models')) {
+        return { ok: true, status: 200, json: async () => ({ data: [{ id: 'decision-model', type: 'decision' }] }) }
+      }
+      seen.url = target
+      seen.body = JSON.parse(String(init.body)) as { model?: unknown }
+      return { ok: true, status: 200, json: async () => ({ answers: { q: { noul: 0.5 } } }) }
+    })
+    const answers = await askWithRoute('systemone', () => ({ provider: 'aitunnel', model: 'decision-model' }))
+    expect(answers).toEqual({ q: 0.5 })
+    expect(seen.url).toBe('https://api.aitunnel.ru/v1/systemone')
+    expect(seen.body.model).toBe('decision-model')
+  })
+})
+
 describe('resolveJevConnection: провайдер и модель доопределяются лениво', () => {
-  it('модель не названа: берётся первая Jev-модель провайдера из его настроек', async () => {
+  it('модель не названа: берётся первый Compatible Jev-модель из каталога', async () => {
+    vi.stubGlobal('fetch', async (url: unknown) => {
+      if (String(url).endsWith('/models')) {
+        return { ok: true, status: 200, json: async () => ({ data: [{ id: 'jev-1.13', type: 'decision' }] }) }
+      }
+      throw new Error('unexpected request')
+    })
     const connection = await resolveJevConnection(hostWithCatalog(), 'aitunnel', '', 3000)
     expect(connection).toEqual({
       endpoint: 'https://api.aitunnel.ru/v1/systemone',
@@ -507,6 +855,32 @@ describe('resolveJevConnection: провайдер и модель доопре�
       timeoutMs: 3000,
       protocol: 'systemone',
     })
+  })
+
+  it('systemone 空 model 目录不可用时 fail-closed，不按名字选型', async () => {
+    vi.stubGlobal('fetch', async () => {
+      throw new Error('catalog down')
+    })
+    const host = hostWithCatalog({ models: [{ id: 'jev-chat', name: 'Jev Chat' }] })
+    const result = await resolveJevConnection(host, 'aitunnel', '', 3000)
+    expect(typeof result).toBe('string')
+  })
+
+  it('systemone 空 model 不按名字选目录 type=chat 的模型', async () => {
+    const requests: string[] = []
+    vi.stubGlobal('fetch', async (url: unknown, init: { method?: string }) => {
+      const method = init.method ?? 'GET'
+      requests.push(`${method} ${String(url)}`)
+      if (String(url).endsWith('/models')) {
+        return { ok: true, status: 200, json: async () => ({ data: [{ id: 'jev-chat', type: 'chat' }] }) }
+      }
+      throw new Error('unexpected systemone request')
+    })
+    const host = hostWithCatalog({ models: [{ id: 'jev-chat', name: 'Jev Chat' }] })
+    const result = await resolveJevConnection(host, 'aitunnel', '', 3000)
+    expect(typeof result).toBe('string')
+    expect(requests.some(request => request.endsWith('/models'))).toBe(true)
+    expect(requests.some(request => request.startsWith('POST'))).toBe(false)
   })
 
   it('модель названа вручную: подстановка не перебивает имя, данное пользователем', async () => {
@@ -572,6 +946,20 @@ describe('readProviderModels: в подсказки идут только Jev-м
     respond(['gpt-4o', 'jev-1.13'])
     const list = await readProviderModels(hostWithCatalog(), 'aitunnel')
     expect(list).toEqual({ models: ['jev-1.13'], filtered: true, error: undefined })
+  })
+
+  it('目录显式 type=chat 不因名字含 jev 而保留', async () => {
+    vi.stubGlobal('fetch', async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ data: [
+        { id: 'jev-chat', type: 'chat' },
+        { id: 'jev-decision', type: 'decision' },
+        { id: 'jev-untyped' },
+      ] }),
+    }))
+    const list = await readProviderModels(hostWithCatalog(), 'aitunnel')
+    expect(list.models).toEqual(['jev-decision', 'jev-untyped'])
   })
 
   it('Jev-моделей нет: не предлагается ничего — остальные протокол не понимают', async () => {
@@ -847,6 +1235,18 @@ describe('resolveJevConnection: OpenCode Go', () => {
     )
     expect(typeof result).toBe('string')
     expect(result).toContain('OPENCODE_GO_KEY')
+  })
+
+  it('OpenCode Go 空 model 即使目录有 decision 也不代换', async () => {
+    const requests: string[] = []
+    vi.stubGlobal('fetch', async (url: unknown) => {
+      requests.push(String(url))
+      return { ok: true, status: 200, json: async () => ({ data: [{ id: 'jev-directory', type: 'decision' }] }) }
+    })
+    const host = hostWithOpenCodeGo({ go: goConfig(), keys: GO_KEYS })
+    const result = await resolveJevConnection(host, 'dsh-opencode-go', '', 3000)
+    expect(typeof result).toBe('string')
+    expect(requests).toEqual([])
   })
 
   it('模型没填：不从设置里代换（插件设置里没有模型表），原因点名', async () => {

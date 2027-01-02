@@ -555,24 +555,29 @@ export async function readProviderModels(
     if (!response.ok) return { models: [], filtered: false, error: `HTTP ${response.status}` }
     const payload = (await response.json()) as { data?: unknown }
     const ids: string[] = []
-    const decisions = new Set<string>()
+    const modelTypes = new Map<string, string>()
     if (Array.isArray(payload.data)) {
       for (const entry of payload.data) {
         const record = asRecord(entry)
         const id = readString(record, 'id')
         if (id === undefined) continue
         ids.push(id)
+        const type = readString(record, 'type')
+        if (type !== undefined) modelTypes.set(id, type)
         // #79：目录自报 `type: "decision"` 的模型（OpenCode Go 的 gemini-decision-1 等）
-        // 懂 System One，即便名字里没有 jev。
-        if (readString(record, 'type') === 'decision') decisions.add(id)
+        // 懂 System One，即便名字里没有 jev；类型信息同时用于排除显式 chat 模型。
       }
     }
     ids.sort((left, right) => left.localeCompare(right))
     // chat：任何模型都能按 JSON 契约应答（见 ./client.ts），无需收窄；
-    // systemone：只留 Jev 模型与目录标为 decision 的模型。宁可空列表也不把不懂
+    // systemone：只留目录标为 decision 的模型，或目录未标类型且名字含 jev 的模型。
+    // 明确 type=chat 的模型即使名字含 jev 也必须排除。宁可空列表也不把不懂
     // System One 协议的模型端上来（见上方说明）。
     if (protocol === 'chat') return { models: ids, filtered: false, error: undefined }
-    const jevModels = ids.filter(id => /jev/i.test(id) || decisions.has(id))
+    const jevModels = ids.filter(id => {
+      const type = modelTypes.get(id)
+      return type === 'decision' || (type === undefined && /jev/i.test(id))
+    })
     return { models: jevModels, filtered: true, error: undefined }
   } catch (error) {
     return {
@@ -583,12 +588,18 @@ export async function readProviderModels(
   }
 }
 
+/** systemone 是否接受某个模型：完全由目录元数据判定。 */
+export async function isSystemOneModel(ctx: HostContext, providerId: string, modelId: string): Promise<boolean> {
+  const result = await readProviderModels(ctx, providerId, 'systemone')
+  return result.models.includes(modelId)
+}
+
 /**
  * 组装 Jev 连接：地址取 Jev 设置或按所选协议从提供商推导，密钥取宿主密钥库的
- * `apiKeyEnv` 引用，模型取 Jev 设置或提供商的第一台合适模型。
+ * `apiKeyEnv` 引用，模型取 Jev 设置或目录中 Compatible 的模型。
  * @param ctx - 插件上下文。
  * @param providerId - 所选 DSH 提供商；空 = 没有任何一方指定提供商。
- * @param model - 所选模型；空 = 用提供商的模型（见 `pickJevModel`）。
+ * @param model - 所选模型；空 = 用提供商的模型（见 `pickInheritedFallbackModel` / `pickFromCompatibleCatalog`）。
  * @param timeoutMs - 单次请求超时毫秒。
  * @param endpointOverride - Jev 设置里的地址；空 = 按提供商推导模板。
  * @param protocol - 裁决协议：systemone（默认）或 chat。
@@ -601,6 +612,7 @@ export async function resolveJevConnection(
   timeoutMs: number,
   endpointOverride?: string,
   protocol: JevProtocol = 'systemone',
+  inheritedModel = false,
 ): Promise<JevConnection | string> {
   // 提供商可能谁都没指定：面板、cordis.yml、会话路由都没有。
   if (providerId.trim() === '') return message('misc.jevProviderUnresolved')
@@ -609,7 +621,18 @@ export async function resolveJevConnection(
   // 模型字段留空 = 「用该提供商的模型」：systemone 下聊天模型答不了 System One
   // 协议，静默代换会把裁决悄悄配坏——不如让 Jev 带着可见原因回落纯规则；
   // chat 下任何模型都行，取其设置里的第一台。
-  const chosenModel = model.trim() !== '' ? model.trim() : pickJevModel(rekvisites.modelIds, protocol)
+  let chosenModel: string | undefined = model.trim()
+  if (chosenModel === '') chosenModel = await pickInheritedFallbackModel(ctx, providerId, rekvisites.modelIds, protocol)
+  else if (inheritedModel && protocol === 'systemone') {
+    // 只读取一次目录并复用结果：目录已明确不兼容时，不能因后续瞬时失败又按名字回落。
+    const catalog = await readProviderModels(ctx, providerId, 'systemone')
+    if (catalog.error !== undefined) {
+      // inheritedModel 在 systemone 下目录不可用也 fail-closed：不能按名字把未确认模型送进请求。
+      chosenModel = undefined
+    } else if (!catalog.models.includes(chosenModel)) {
+      chosenModel = pickFromCompatibleCatalog(catalog.models, rekvisites.modelIds)
+    }
+  }
   if (chosenModel === undefined) return message('misc.jevModelNotPicked', { provider: providerId })
   const chosen = endpointOverride !== undefined && endpointOverride.trim() !== ''
     ? endpointOverride.trim()
@@ -633,14 +656,21 @@ export async function resolveJevConnection(
   return { endpoint, apiKey: rekvisites.apiKey, model: chosenModel, timeoutMs, protocol }
 }
 
-/**
- * 提供商设置里第一台合适模型——模型字段留空时的代换值。
- * 顺序不重排：那是用户在 DSH 设置里亲自排的，选中的就该是他放在前面的那台。
- * @param modelIds - 提供商在 DSH 设置里的模型。
- * @param protocol - 裁决协议；systemone 找 Jev 模型，chat 取第一台。
- * @returns 模型名，或提供商没有合适模型时的 `undefined`。
- */
-function pickJevModel(modelIds: readonly string[], protocol: JevProtocol): string | undefined {
-  // chat：无需 jev 前缀——JSON 契约由客户端自己把守（见 ./client.ts）。
-  return protocol === 'chat' ? modelIds[0] : modelIds.find(id => /jev/i.test(id))
+/** 在目录 Compatible 列表中按 settings 顺序选模型；settings 为空时不代换。 */
+function pickFromCompatibleCatalog(models: readonly string[], modelIds: readonly string[]): string | undefined {
+  if (modelIds.length === 0) return undefined
+  const compatible = new Set(models)
+  return modelIds.find(id => compatible.has(id)) ?? models[0]
+}
+
+/** 继承模型 incompatible 后的回落：只从目录确认 Compatible 的模型中选。 */
+async function pickInheritedFallbackModel(ctx: HostContext, providerId: string, modelIds: readonly string[], protocol: JevProtocol): Promise<string | undefined> {
+  // settings 模型表为空 = 不代换（OpenCode Go 的特例 likewise）；只有 settings 有模型时
+  // 才允许从目录 Compatible 列表中回落，避免把未配置的模型静默送进请求。
+  if (modelIds.length === 0) return undefined
+  if (protocol === 'chat') return modelIds[0]
+  const result = await readProviderModels(ctx, providerId, 'systemone')
+  // systemone 空 model 同样 fail-closed：目录不可用时不能按名字把未确认模型送进请求。
+  if (result.error !== undefined) return undefined
+  return pickFromCompatibleCatalog(result.models, modelIds)
 }
