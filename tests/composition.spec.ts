@@ -988,6 +988,78 @@ describe('dsh-engram real Loader composition', () => {
     expect(JSON.stringify(llmCalls)).not.toContain('zai')
   })
 
+  it.each([
+    { label: '显式选择并去除首尾空白', selection: { provider: ' opencode-go ', model: ' deepseek-v4.1-flash ' }, provider: 'opencode-go' },
+    { label: '未选择时沿用默认路由', selection: {}, provider: 'workbuddy' },
+    { label: '空字符串沿用默认路由', selection: { provider: '', model: '' }, provider: 'workbuddy' },
+    { label: '纯空白沿用默认路由', selection: { provider: '  ', model: '\t' }, provider: 'workbuddy' },
+    { label: '非字符串沿用默认路由', selection: { provider: 123, model: null }, provider: 'workbuddy' },
+  ])('历史回填 HTTP 辅助模型（#119）：$label', { timeout: 60_000 }, async ({ selection, provider }) => {
+    const loaded = await loadComposition([
+      "    ingest: 'light'", "    provider: 'workbuddy'", "    model: 'deepseek-v4.1-flash'",
+    ])
+    const port = loaded.webServer.port
+    const sessionId = 'hist-selected-model'
+    const events = [
+      { type: 'turn/start', data: { turn: 1 }, seq: 1, time: Date.now() },
+      { type: 'user/message', data: { content: [{ type: 'text', text: '请记住会议室位置，方便下次安排会议。'.repeat(30) }] }, seq: 2, time: Date.now() },
+      { type: 'assistant/message', data: { content: [{ type: 'text', text: '已记录' }] }, seq: 3, time: Date.now() },
+      ...[0, 1, 2, 3, 4].map(index => ({ type: 'tool/result', data: { callId: `c${index}`, isError: false }, seq: 4 + index, time: Date.now() })),
+    ]
+    loaded.provide('sessionPersistence' as never, makePersistenceDouble(
+      { id: sessionId, createdAt: Date.now() - 1000, cwd: process.cwd() }, events,
+    ) as never)
+    llmCalls.length = 0
+    llmBehavior = { delayMs: 0, text: JSON.stringify([{ content: '会议室在 5 楼东侧', kind: 'fact', importance: 0.8 }]) }
+    try {
+      const started = await call(port, 'POST', '/api/engram/history-backfill/start',
+        { days: 7, maxTurnsPerSession: 1, maxTotalTurns: 1, ...selection })
+      expect(started.status).toBe(200)
+      await expect.poll(async () => {
+        const status = await call(port, 'GET', '/api/engram/history-backfill/status')
+        return (status.json as { progress: { state: string } }).progress.state
+      }).toBe('done')
+      const status = await call(port, 'GET', '/api/engram/history-backfill/status')
+      expect(status.json).toMatchObject({ progress: { turnsDone: 1, turnsFailed: 0, memoriesWritten: 1 }, failures: [] })
+      const backfillCalls = llmCalls.filter(params => params.sessionId === sessionId)
+      expect(backfillCalls.map(params => params.purpose)).toEqual(['engram-ingest', 'engram-session-summary'])
+      for (const params of backfillCalls) {
+        expect(params).toMatchObject({ provider, model: 'deepseek-v4.1-flash', sessionId })
+      }
+    } finally {
+      llmBehavior = undefined
+    }
+  })
+
+  it('历史回填 HTTP 辅助模型（#119）：估算与启动均拒绝不成对的选择', { timeout: 60_000 }, async () => {
+    const loaded = await loadComposition()
+    const port = loaded.webServer.port
+    llmCalls.length = 0
+    for (const selection of [
+      { provider: 'opencode-go' },
+      { model: 'deepseek-v4.1-flash' },
+      { provider: 'opencode-go', model: '  ' },
+      { provider: 123, model: 'deepseek-v4.1-flash' },
+    ]) {
+      const query = new URLSearchParams(Object.entries(selection).map(([key, value]) => [key, String(value)]))
+      const estimate = await call(port, 'GET', `/api/engram/history-backfill?${query}`)
+      if (typeof selection.provider === 'number') {
+        // URL 查询参数都是字符串，数值仅在 JSON body 中属于非法类型。
+        expect(estimate.status).toBe(200)
+      } else {
+        expect(estimate.status).toBe(500)
+        expect(estimate.json).toMatchObject({ error: expect.stringContaining('成对') })
+      }
+      const started = await call(port, 'POST', '/api/engram/history-backfill/start', selection)
+      expect(started.status).toBe(200)
+      await expect.poll(async () => {
+        const status = await call(port, 'GET', '/api/engram/history-backfill/status')
+        return status.json
+      }).toMatchObject({ progress: { state: 'failed' }, error: expect.stringContaining('成对') })
+    }
+    expect(llmCalls).toHaveLength(0)
+  })
+
   it('跨会话 pending 重放经持久化只读句柄读日志（load(id) 已移除）', { timeout: 60_000 }, async () => {
     // 回归：新版 dsh 的 sessionPersistence 只有句柄式 open(id,'read')+read()，已无 load(id)。
     // 适配层若还调 load，跨会话 pending 会被 catch 吞掉 TypeError 而永远保留（静默失效）。

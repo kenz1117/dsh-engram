@@ -8,6 +8,12 @@
 
 > **v0.x 阶段的版本约定**：`0.MINOR.PATCH` 里的 `MINOR` 是**功能批次**而不是稳定性刻度——0.7.x 整批是「记忆宫殿信息架构」，0.8.x 整批是「面板重构」，0.9.x 整批是「稳定性与可审计」，0.10.x 整批是「多语言与数据驱动」。同一批次内的 `PATCH` 位通常是修复与加固。
 
+## [0.14.1] - 2027-01-02
+
+### Fixed
+
+- 历史回填保留面板选择的辅助模型，摄取与会话摘要均使用所选 provider/model（#119）。估算与启动接口统一去除字段首尾空白，将空值或非字符串视为未选择，并由现有规则校验拒绝不成对的选择。
+
 ## [0.14.0] - 2027-01-01
 
 Engram 记忆宫殿全新界面。升级沿用现有记忆库和设置，无需迁移数据。
@@ -1002,7 +1008,8 @@ B 批第一刀（方案 §9 的 B1：请求层）。给面板换一套带缓存�
 
 - 首个可用版本：`engram_*` 工具集、插件入口、画像注入、SQLite + FTS5 + 关系边 + op log 的本地存储。
 
-[Unreleased]: https://github.com/kenz1117/dsh-engram/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/kenz1117/dsh-engram/compare/v0.14.1...HEAD
+[0.14.1]: https://github.com/kenz1117/dsh-engram/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/kenz1117/dsh-engram/compare/v0.13.29...v0.14.0
 [0.12.0]: https://github.com/kenz1117/dsh-engram/compare/v0.11.6...v0.12.0
 [0.11.6]: https://github.com/kenz1117/dsh-engram/compare/v0.11.5...v0.11.6

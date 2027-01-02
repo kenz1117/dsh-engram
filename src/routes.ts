@@ -295,6 +295,8 @@ function historyRulesOf(raw: Readonly<Record<string, unknown>>): HistoryBackfill
   const includeSubagents = toBoolean(raw.includeSubagents)
   const includeSeeded = toBoolean(raw.includeSeeded)
   const includeNoCwd = toBoolean(raw.includeNoCwd)
+  const provider = typeof raw.provider === 'string' && raw.provider.trim() !== '' ? raw.provider.trim() : undefined
+  const model = typeof raw.model === 'string' && raw.model.trim() !== '' ? raw.model.trim() : undefined
   return {
     ...(days === undefined ? {} : { days }),
     ...(maxTurnsPerSession === undefined ? {} : { maxTurnsPerSession }),
@@ -302,6 +304,8 @@ function historyRulesOf(raw: Readonly<Record<string, unknown>>): HistoryBackfill
     ...(includeSubagents === undefined ? {} : { includeSubagents }),
     ...(includeSeeded === undefined ? {} : { includeSeeded }),
     ...(includeNoCwd === undefined ? {} : { includeNoCwd }),
+    ...(provider === undefined ? {} : { provider }),
+    ...(model === undefined ? {} : { model }),
   }
 }
 
