@@ -299,12 +299,16 @@ export function createMemoryJudge(
   const connection = async (): Promise<JevConnection | string> => {
     if (cached !== undefined) return cached
     // Параллельные вопросы одной операции делят одну попытку, а не собирают каждый своё.
-    attempt ??= resolveConnection()
-    const resolved = await attempt
-    attempt = undefined
-    if (typeof resolved === 'string') return resolved
-    cached = resolved
-    return resolved
+    if (attempt === undefined) attempt = resolveConnection()
+    const current = attempt
+    try {
+      const resolved = await current
+      if (typeof resolved === 'string') return resolved
+      cached = resolved
+      return resolved
+    } finally {
+      if (attempt === current) attempt = undefined
+    }
   }
   return {
     deferMergeAbove: config.deferMergeAbove,

@@ -275,4 +275,31 @@ describe('按协议分派：createMemoryJudge.ask 与 testJevConnection', () => 
     expect(result.kind).toBe('http')
     expect(result.status).toBe(401)
   })
+
+  it('连接解析 reject 后下次 ask 会重试，不复用 rejected Promise', async () => {
+    let attempts = 0
+    const judge = createMemoryJudge(
+      {
+        enabled: true,
+        provider: 'chat-provider',
+        model: 'gpt-4o',
+        endpoint: undefined,
+        protocol: 'chat',
+        timeoutMs: 3000,
+        deferMergeAbove: 0.85,
+        deferAcceptBelow: 0.15,
+        contradictMinProbability: 0.8,
+      },
+      async () => {
+        attempts += 1
+        if (attempts === 1) throw new Error('host unavailable')
+        return chatConnection
+      },
+    )
+    const fetchMock = stubFetch(chatReply('{"answers":{"q":{"p":0.6}}}'))
+    await expect(judge.ask('s', [{ id: 'q', instructions: 'i' }])).rejects.toThrow('host unavailable')
+    await expect(judge.ask('s', [{ id: 'q', instructions: 'i' }])).resolves.toEqual({ q: 0.6 })
+    expect(attempts).toBe(2)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
 })

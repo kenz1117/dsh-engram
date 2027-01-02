@@ -45,7 +45,7 @@ import type { LocalModelChoice } from './embedder/select.ts'
 import type { EmbedderHandle, EngramEmbedder } from './embedder/interface.ts'
 import { FINAL_INGEST_TIMEOUT_MS, INGEST_DRAIN_TIMEOUT_MS, ensureSessionSummary, ingestFinalTurn, ingestPreviousTurn, ingestWriteRouting, lastTurnNumber, replayPendingIngests, userTexts } from './ingest/hook.ts'
 import { createInFlightTracker } from './ingest/inflight.ts'
-import { estimateHistoryBackfill, runHistoryBackfill } from './ingest/history.ts'
+import { estimateHistoryBackfill, runHistoryBackfill, selectHistoryFallbackRoute, selectHistoryJevRoute } from './ingest/history.ts'
 import type {
   HistoryBackfillDeps, HistoryBackfillRules, HistoryEstimate, HistoryLogSource, HistoryRunProgress, HistoryRunResult,
   HistorySessionHeader,
@@ -71,7 +71,7 @@ import type { ProjectPalace, WorkspaceRef } from './project/registry.ts'
 import { adoptLegacyDbDir } from './store/home-adoption.ts'
 import { openEngramStore, SCHEMA_VERSION } from './store/sqlite.ts'
 import type { EngramStore } from './store/interface.ts'
-import { createEngramTools } from './tools/create.ts'
+import { createEngramTools, currentExecSessionRoute } from './tools/create.ts'
 import { toolAvailability } from './tools/names.ts'
 import type { ToolAvailability } from './tools/names.ts'
 import { resolveJevField } from './jev/runtime.ts'
@@ -415,8 +415,8 @@ async function preStep(
         includeSubagents: resolved.ingestIncludeSubagents,
         routeOverride: resolved.routeOverride,
         ...(fallbackRoute === undefined ? {} : { fallbackRoute }),
-        // Провайдер Jev: панель → cordis.yml → маршрут этой сессии (тот же, что у извлечения).
-        ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => sessionState.route?.provider),
+        // Jev 路由：面板 → cordis.yml → 当前会话完整路由（与抽取链路一致）。
+        ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => sessionState.route),
         // 按每条 pending 所属的历史会话传递 sessionId，避免借用当前触发会话（#84/#87）。
         call: params => streamText(ctx, params),
         logRequest,
@@ -439,8 +439,8 @@ async function preStep(
         mode,
         routeOverride: resolved.routeOverride,
         ...(fallbackRoute === undefined ? {} : { fallbackRoute }),
-        // Провайдер Jev: панель → cordis.yml → маршрут этой сессии (тот же, что у извлечения).
-        ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => sessionState.route?.provider),
+        // Jev 路由：面板 → cordis.yml → 当前会话完整路由（与抽取链路一致）。
+        ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => sessionState.route),
         ...(resolved.ingestIncludeSubagents ? { ignoreSubagentSkip: true } : {}),
         call: params => streamText(ctx, { ...params, sessionId: agent.session.id }),
         logRequest,
@@ -1884,9 +1884,11 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
     .filter(pack => Object.keys(pack.entries).length > 0)
 
   /** 组装历史回填依赖；source 每次现取，兼容持久化服务在插件之后挂载的组合。 */
-  const buildHistoryDeps = (): HistoryBackfillDeps => {
-    const routeOverride = resolved.routeOverride ?? preStepState.route
-    const fallbackRoute = routeOverride === undefined ? liveDefaultRoute(ctx) : undefined
+  const buildHistoryDeps = (invokingRoute?: LlmRoute, allowSharedRoute = true): HistoryBackfillDeps => {
+    const routeOverride = invokingRoute ?? resolved.routeOverride ?? (allowSharedRoute ? preStepState.route : undefined)
+    const fallbackRoute = selectHistoryFallbackRoute(routeOverride, allowSharedRoute, liveDefaultRoute(ctx))
+    // Jev 在真正提问时重新读取当前路由源，避免 selectSessions 等待期间换路由后仍使用旧快照。
+    const currentJevRoute = () => selectHistoryJevRoute(invokingRoute, resolved.routeOverride, preStepState.route, allowSharedRoute, liveDefaultRoute(ctx))
     return {
       source: persistenceService(),
       resolveStore: openStoreForProjectCwd,
@@ -1901,7 +1903,7 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
       call: callParams => streamText(ctx, callParams),
       logRequest: logIngestRequest,
       // 面板覆盖免缓存装配：每次回填运行时读 jev-config.json，面板保存立即生效。
-      ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => (routeOverride ?? fallbackRoute)?.provider),
+      ...resolveJevField(ctx, resolved.jev, resolved.dbDir, currentJevRoute),
     }
   }
 
@@ -1939,8 +1941,8 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
     },
     estimate: (rules: HistoryBackfillRules): Promise<HistoryEstimate> =>
       estimateHistoryBackfill(buildHistoryDeps(), resolved.historyBackfill, rules),
-    run: (rules: HistoryBackfillRules, signal: AbortSignal): Promise<HistoryRunResult> =>
-      runHistoryBackfill(buildHistoryDeps(), resolved.historyBackfill, rules, () => { /* 同步运行不对外播报进度 */ }, signal),
+    run: (rules: HistoryBackfillRules, signal: AbortSignal, invokingRoute?: LlmRoute): Promise<HistoryRunResult> =>
+      runHistoryBackfill(buildHistoryDeps(invokingRoute, false), resolved.historyBackfill, rules, () => { /* 同步运行不对外播报进度 */ }, signal),
     /** 启动后台回填；已有任务在跑时拒绝（面板按钮据此禁用）。 */
     start: (rules: HistoryBackfillRules): { ok: boolean; reason?: string } => {
       if (backfillJob !== undefined && backfillJob.progress.state === 'running') {
@@ -2000,9 +2002,8 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
     routeOverride: resolved.routeOverride,
     // 面板覆盖免缓存装配：поставщик судьи читает jev-config.json в момент вызова инструмента,
     // поэтому сохранение в панели действует сразу, без перезапуска DSH.
-    // Читатель маршрута ленивый: инструменты регистрируются до первой сессии, и
-    // провайдер берётся в момент вопроса, а не в момент регистрации.
-    ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => preStepState.route?.provider),
+    // 路由读取保持 lazy：工具注册早于首个会话，.provider/model 在真正提问时才读取。
+    ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => currentExecSessionRoute()),
     queryRewrite: resolved.queryRewrite,
     exportDir: `${resolved.dbDir}/exports`,
     // 整理的衰减判准与定时器同源（#99）：engram_consolidate 与每日自动整理一套口径。
@@ -2134,11 +2135,12 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
       jev: {
         base: resolved.jev,
         dbDir: resolved.dbDir,
+        sessionRoute: () => resolved.routeOverride ?? preStepState.route ?? liveDefaultRoute(ctx),
         host: {
           catalog: () => readJevCatalog(ctx),
           models: (provider, protocol) => readProviderModels(ctx, provider, protocol),
-          connection: (provider, model, timeoutMs, endpoint, protocol) =>
-            resolveJevConnection(ctx, provider, model, timeoutMs, endpoint, protocol),
+          connection: (provider, model, timeoutMs, endpoint, protocol, inheritedModel = false) =>
+            resolveJevConnection(ctx, provider, model, timeoutMs, endpoint, protocol, inheritedModel),
         },
       },
       history: {
@@ -2198,7 +2200,7 @@ export async function apply(ctx: Context, config: EngramConfig = {}): Promise<vo
         mode,
         routeOverride: resolved.routeOverride,
         ...(fallbackRoute === undefined ? {} : { fallbackRoute }),
-        ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => (resolved.routeOverride ?? routeFromEvents(events))?.provider),
+        ...resolveJevField(ctx, resolved.jev, resolved.dbDir, () => resolved.routeOverride ?? routeFromEvents(events)),
         ...(resolved.ingestIncludeSubagents ? { ignoreSubagentSkip: true } : {}),
         call: params => streamText(ctx, { ...params, sessionId: session.id }),
         logRequest: logIngestRequest,

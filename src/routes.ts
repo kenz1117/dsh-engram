@@ -25,7 +25,8 @@ import type { ProjectPalaceKind } from './project/registry.ts'
 import type { BaseActionId, BaseStateId } from './registry/base-state.ts'
 import type { PalaceGuard } from './registry/palace-guard.ts'
 import type { JevProtocol, PanelAccessConfig, ResolvedHistoryRules, ResolvedJevConfig } from './config.ts'
-import { effectiveJevConfig, jevConfigView, loadJevOverride, parseJevPatch, saveJevOverride } from './jev/runtime.ts'
+import { canInheritJevTestSessionModel, effectiveJevConfig, jevConfigView, loadJevOverride, parseJevPatch, saveJevOverride, selectJevTestEndpoint, selectJevTestModel } from './jev/runtime.ts'
+import type { LlmRoute } from './llm/client.ts'
 import { testJevConnection } from './jev/client.ts'
 import type { JevCatalog, JevConnection, JevModelList } from './jev/host.ts'
 import { listJevObservations } from './jev/observe.ts'
@@ -288,7 +289,7 @@ function toBoolean(value: unknown): boolean | undefined {
 }
 
 /** 从 query 或 body 收敛历史回填规则（未给或非法的字段留给配置默认值）。 */
-function historyRulesOf(raw: Readonly<Record<string, unknown>>): HistoryBackfillRules {
+export function historyRulesOf(raw: Readonly<Record<string, unknown>>): HistoryBackfillRules {
   const days = toNumber(raw.days)
   const maxTurnsPerSession = toNumber(raw.maxTurnsPerSession)
   const maxTotalTurns = toNumber(raw.maxTotalTurns)
@@ -304,8 +305,7 @@ function historyRulesOf(raw: Readonly<Record<string, unknown>>): HistoryBackfill
     ...(includeSubagents === undefined ? {} : { includeSubagents }),
     ...(includeSeeded === undefined ? {} : { includeSeeded }),
     ...(includeNoCwd === undefined ? {} : { includeNoCwd }),
-    ...(provider === undefined ? {} : { provider }),
-    ...(model === undefined ? {} : { model }),
+    ...(provider !== undefined && model !== undefined ? { provider, model } : {}),
   }
 }
 
@@ -821,6 +821,8 @@ export interface RouteDeps {
   readonly jev: {
     /** Распознанная база из cordis.yml (адрес и ключ тут больше не хранятся — они у хоста). */
     readonly base: ResolvedJevConfig
+    /** 面板空 provider 时继承的当前会话路由。 */
+    readonly sessionRoute?: () => LlmRoute | undefined
     /** Каталог файла перекрытия: `<dbDir>/jev-config.json` (0600). */
     readonly dbDir: string
     /** Мост к хосту: список провайдеров DSH и сборка соединения (адрес и ключ — у хоста). */
@@ -835,6 +837,7 @@ export interface RouteDeps {
         timeoutMs: number,
         endpoint?: string,
         protocol?: JevProtocol,
+        inheritedModel?: boolean,
       ) => Promise<JevConnection | string>
     }
   }
@@ -1994,7 +1997,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             if (!guardWrite(req, res, lan, trustedHosts)) return
             const body = await readBody(req, res, deps.language)
             if (body === null) return
-            const parsed = parseJevPatch(loadJevOverride(deps.jev.dbDir), body)
+            const parsed = parseJevPatch(loadJevOverride(deps.jev.dbDir), body, deps.jev.base)
             if (typeof parsed === 'string') { json(res, 400, { error: parsed }); return }
             saveJevOverride(deps.jev.dbDir, parsed)
             const catalog = await deps.jev.host.catalog()
@@ -2012,21 +2015,23 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             const body = await readBody(req, res, deps.language)
             if (body === null) return
             const base = effectiveJevConfig(deps.jev.base, loadJevOverride(deps.jev.dbDir))
-            const provider = typeof body.provider === 'string' && body.provider.trim() !== ''
-              ? body.provider.trim()
-              : base.provider
-            const model = typeof body.model === 'string' && body.model.trim() !== ''
-              ? body.model.trim()
-              : base.model
+            const sessionRoute = deps.jev.sessionRoute?.()
+            const providerInput = typeof body.provider === 'string' ? body.provider.trim() : ''
+            const provider = providerInput !== '' ? providerInput : base.provider ?? sessionRoute?.provider
             // Адрес из поля панели; пусто — шаблон от провайдера (решает мост).
-            const endpoint = typeof body.endpoint === 'string' && body.endpoint.trim() !== ''
-              ? body.endpoint.trim()
-              : base.endpoint
+            const endpoint = selectJevTestEndpoint(base, body)
             // Протокол из поля панели; не назван или незнаком — действующая конфигурация.
             const protocol: JevProtocol = body.protocol === 'chat' || body.protocol === 'systemone'
               ? body.protocol
               : base.protocol
-            if (provider === undefined || model === undefined) {
+            const modelInput = typeof body.model === 'string' ? body.model.trim() : ''
+            const sessionModel = sessionRoute?.model.trim() ?? ''
+            const canInheritSessionModel = canInheritJevTestSessionModel(base, deps.jev.base, provider, protocol, sessionRoute?.provider, modelInput)
+            const model = canInheritSessionModel && sessionModel !== ''
+              ? sessionModel
+              : selectJevTestModel(base, body, provider, protocol, providerInput === '' && base.provider === undefined) ?? ''
+            const inheritedModel = canInheritSessionModel && sessionModel !== ''
+            if (provider === undefined) {
               json(res, 200, {
                 ok: false,
                 elapsedMs: 0,
@@ -2035,7 +2040,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
               })
               return
             }
-            const connection = await deps.jev.host.connection(provider, model, base.timeoutMs, endpoint, protocol)
+            const connection = await deps.jev.host.connection(provider, model, base.timeoutMs, endpoint, protocol, inheritedModel)
             if (typeof connection === 'string') {
               json(res, 200, { ok: false, elapsedMs: 0, probability: undefined, error: connection })
               return
@@ -2046,7 +2051,7 @@ export function registerEngramRoutes(ctx: Context, deps: RouteDeps): void {
             json(res, 200, {
               ...await testJevConnection(connection),
               endpoint: new URL(connection.endpoint).origin,
-              model,
+              model: connection.model,
               timeoutMs: base.timeoutMs,
             })
             return

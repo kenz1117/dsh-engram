@@ -146,9 +146,9 @@ export interface HistoryBackfillDeps {
   readonly call: (params: Parameters<IngestDeps['call']>[0] & { sessionId: string }) => Promise<string>
   readonly logRequest: IngestDeps['logRequest']
   /**
-   * Поставщик судьи Jev: спрашивается в начале прогона, поэтому включение Jev и выбор
-   * провайдера в панели действуют без перезапуска. Отсутствует или вернул undefined =
-   * судьи нет, чистые правила (DEFER пишется и сразу связывается).
+   * Поставщик судьи Jev: каждый ingestPreviousTurn lazily спрашивает его заново,
+   * поэтому вся серия не делит одно соединение и смена маршрута подхватывается.
+   * Отсутствует или вернул undefined = чистые правила.
    */
   readonly resolveJudge?: JudgeProvider
   /** 时间基准（测试可注入）。 */
@@ -216,6 +216,26 @@ export function mergeHistoryRules(defaults: ResolvedHistoryRules, overrides: His
     includeSeeded: overrides.includeSeeded ?? defaults.includeSeeded,
     includeNoCwd: overrides.includeNoCwd ?? defaults.includeNoCwd,
   }
+}
+
+/** 历史回填的 Jev 路由：工具禁共享模式下不得回落宿主默认路由。 */
+export function selectHistoryJevRoute(
+  invokingRoute: LlmRoute | undefined,
+  resolvedRoute: LlmRoute | undefined,
+  sharedRoute: LlmRoute | undefined,
+  allowSharedRoute: boolean,
+  defaultRoute: LlmRoute | undefined,
+): LlmRoute | undefined {
+  return invokingRoute ?? resolvedRoute ?? (allowSharedRoute ? sharedRoute ?? defaultRoute : undefined)
+}
+
+/** 历史回填的 model_not_found fallback：禁共享模式下不得使用宿主默认路由重试。 */
+export function selectHistoryFallbackRoute(
+  routeOverride: LlmRoute | undefined,
+  allowSharedRoute: boolean,
+  defaultRoute: LlmRoute | undefined,
+): LlmRoute | undefined {
+  return routeOverride === undefined && allowSharedRoute ? defaultRoute : undefined
 }
 
 /** 事件流里的轮次号（按出现顺序，缺 data.turn 的 turn/start 忽略）。 */
@@ -392,12 +412,9 @@ export async function runHistoryBackfill(
     ? { candidates: [] as CandidateSession[] }
     : await selectSessions(deps, rules)
   // 规则显式指定辅助模型时覆盖默认路由；否则沿用 deps 的路由（配置覆盖 > 当前在用的模型）。
-  const routeOverride = overrides.provider !== undefined && overrides.model !== undefined
+  const routeOverride = overrides.provider !== undefined && overrides.provider !== '' && overrides.model !== undefined && overrides.model !== ''
     ? { provider: overrides.provider, model: overrides.model }
     : deps.routeOverride
-  // Судья спрашивается в начале прогона: панель могла измениться после сборки плагина,
-  // а вопросы всего прогона делят одно соединение.
-  const judge = deps.resolveJudge?.()
   const failures: { sessionId: string; turn: number; reason: string }[] = []
   /** 内部可变累加器（对外以只读的 HistoryRunProgress 暴露）。 */
   const progress: {
@@ -465,7 +482,7 @@ export async function runHistoryBackfill(
           ...(routeOverride === undefined && deps.fallbackRoute !== undefined ? { fallbackRoute: deps.fallbackRoute } : {}),
           call,
           logRequest: deps.logRequest,
-          ...(judge === undefined ? {} : { judge }),
+          ...(deps.resolveJudge === undefined ? {} : { resolveJudge: deps.resolveJudge }),
           signal,
           // 历史轮次同样节流（省调用），且写入不进入复习调度。
           // 显式开启子代理回填时忽略实时过滤器写入的 `subagent` skip，保持与实时过滤独立（#84）。

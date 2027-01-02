@@ -21,6 +21,7 @@ import { message } from '../i18n/messages.ts'
 import { createMemoryJudge } from './client.ts'
 import { resolveJevConnection, type HostContext } from './host.ts'
 import { legacyJevFields, noteLegacyJevFields } from './stale.ts'
+import type { LlmRoute } from '../llm/client.ts'
 
 /** Поля Jev, которые правит панель; три порога остаются расширенной настройкой cordis.yml. */
 export interface JevOverride {
@@ -112,7 +113,7 @@ export function saveJevOverride(dbDir: string, override: JevOverride): void {
  * @param patch - сырой объект из тела POST.
  * @returns при годности — слитое перекрытие целиком; иначе текст ошибки с префиксом `invalid:`.
  */
-export function parseJevPatch(current: JevOverride, patch: Readonly<Record<string, unknown>>): JevOverride | string {
+export function parseJevPatch(current: JevOverride, patch: Readonly<Record<string, unknown>>, base?: ResolvedJevConfig): JevOverride | string {
   const merged: {
     enabled?: boolean
     provider?: string
@@ -164,6 +165,16 @@ export function parseJevPatch(current: JevOverride, patch: Readonly<Record<strin
     else if (trimmed !== 'systemone' && trimmed !== 'chat') return message('misc.jevProtocolMustBeKnown')
     else merged.protocol = trimmed
   }
+  // 先比较“清空后的有效配置”：空串只是取消覆盖项，未必改变有效 provider/protocol。
+  const effectiveOf = (override: JevOverride) => base === undefined
+    ? { provider: named(override.provider), model: named(override.model), protocol: override.protocol ?? 'systemone' }
+    : effectiveJevConfig(base, override)
+  const currentEffective = effectiveOf(current)
+  const candidateEffective = effectiveOf(merged)
+  const providerChanged = candidateEffective.provider !== currentEffective.provider
+  const protocolChanged = candidateEffective.protocol !== currentEffective.protocol
+  const modelExplicitlyChanged = patch.model !== undefined && typeof patch.model === 'string' && patch.model.trim() !== (currentEffective.model ?? '')
+  if ((providerChanged || protocolChanged) && !modelExplicitlyChanged) delete merged.model
   if (patch.timeoutMs !== undefined) {
     const value = patch.timeoutMs
     if (typeof value !== 'number' || !Number.isInteger(value) || value < 1000 || value > 60000) {
@@ -172,6 +183,51 @@ export function parseJevPatch(current: JevOverride, patch: Readonly<Record<strin
     merged.timeoutMs = value
   }
   return merged
+}
+
+/** jev-test：provider/protocol 真正变化且没有给出新 model 时，留空交给连接器安全选择。 */
+export function selectJevTestModel(
+  base: ResolvedJevConfig,
+  body: Readonly<Record<string, unknown>>,
+  provider: string | undefined,
+  protocol: JevProtocol,
+  providerFallback = false,
+): string | undefined {
+  const providerChanged = !providerFallback && provider !== base.provider
+  const protocolChanged = protocol !== base.protocol
+  const modelInput = typeof body.model === 'string' ? body.model.trim() : ''
+  const modelChanged = modelInput !== '' && modelInput !== (base.model ?? '')
+  if ((providerChanged || protocolChanged) && !modelChanged) return ''
+  return modelInput !== '' ? modelInput : base.model
+}
+
+/** jev-test：显式空 endpoint 表示按 provider/protocol 推导模板，缺省才沿用已保存 endpoint。 */
+export function selectJevTestEndpoint(
+  base: ResolvedJevConfig,
+  body: Readonly<Record<string, unknown>>,
+): string | undefined {
+  if (typeof body.endpoint === 'string') {
+    const value = body.endpoint.trim()
+    return value === '' ? undefined : value
+  }
+  return base.endpoint
+}
+
+/** jev-test 是否可继承会话 model：YAML 与有效 protocol 都未变，且 provider 未被显式切换。 */
+export function canInheritJevTestSessionModel(
+  base: ResolvedJevConfig,
+  yamlBase: ResolvedJevConfig,
+  provider: string | undefined,
+  protocol: JevProtocol,
+  sessionProvider: string | undefined,
+  modelInput: string,
+): boolean {
+  return modelInput === ''
+    && protocol === yamlBase.protocol
+    && protocol === base.protocol
+    && (base.provider === undefined || provider === base.provider)
+    && sessionProvider === provider
+    && (base.model === undefined || base.model === '')
 }
 
 /**
@@ -192,15 +248,23 @@ function named(value: string | undefined): string | undefined {
  * снимать его заранее значило бы терять наследование, которое видно лишь в момент вопроса.
  */
 export function effectiveJevConfig(base: ResolvedJevConfig, override: JevOverride): ResolvedJevConfig {
+  const overrideProvider = named(override.provider)
+  const baseProvider = named(base.provider)
+  const provider = overrideProvider ?? baseProvider
+  const protocol = override.protocol ?? base.protocol
+  const providerChanged = overrideProvider !== undefined && overrideProvider !== baseProvider
+  const protocolChanged = override.protocol !== undefined && override.protocol !== base.protocol
+  // База model принадлежит base provider/protocol: при их смене нельзя наследовать её.
+  const model = named(override.model) ?? ((providerChanged || protocolChanged) ? undefined : named(base.model))
   return {
     enabled: override.enabled ?? base.enabled,
-    provider: named(override.provider) ?? named(base.provider),
-    model: named(override.model) ?? named(base.model),
+    provider,
+    model,
     // Адрес хранится отдельно: пусто означает «подставить шаблон от провайдера».
     endpoint: override.endpoint ?? base.endpoint,
     // Протокол правит панелью; у базы из yml он уже разрешён (по умолчанию systemone),
     // поэтому перекрытие без ключа protocol просто наследует его.
-    protocol: override.protocol ?? base.protocol,
+    protocol,
     timeoutMs: override.timeoutMs ?? base.timeoutMs,
     deferMergeAbove: base.deferMergeAbove,
     deferAcceptBelow: base.deferAcceptBelow,
@@ -237,30 +301,40 @@ export function jevConfigView(base: ResolvedJevConfig, override: JevOverride): J
  * @param ctx - контекст плагина (доступ к сервисам хоста: llm, settings, credentials).
  * @param base - база из cordis.yml.
  * @param dbDir - каталог данных (там лежит файл перекрытия).
- * @param routeProvider - провайдер текущей сессии: подставляется, только если его не
- *   назвали ни панель, ни cordis.yml. Читается в момент вопроса, поэтому смена
- *   маршрута посреди сессии подхватывается сама.
+ * @param route - текущий маршрут сессии { provider, model }或旧的 provider-only callback。
+ *   仅在面板和 cordis.yml 都未显式指定时继承；在真正提问时读取，因此会话中途换路由也能跟随。
  */
 export function resolveJevField(
   ctx: HostContext,
   base: ResolvedJevConfig,
   dbDir: string,
-  routeProvider?: () => string | undefined,
+  route?: () => LlmRoute | string | undefined,
 ): { resolveJudge: JudgeProvider } {
   return {
     resolveJudge: () => {
       const config = effectiveJevConfig(base, loadJevOverride(dbDir))
       if (!config.enabled) return undefined
       const configured = config.provider
-      const model = config.model ?? ''
+      const configuredModel = (config.model ?? '').trim()
       const endpoint = config.endpoint
       const protocol = config.protocol
       const timeoutMs = config.timeoutMs
       return createMemoryJudge(config, () => {
-        const provider = configured !== undefined && configured !== ''
-          ? configured
-          : (routeProvider?.() ?? '')
-        return resolveJevConnection(ctx, provider, model, timeoutMs, endpoint, protocol)
+        const routed = route?.()
+        const routedProvider = typeof routed === 'string' ? routed : routed?.provider ?? ''
+        const routedModel = typeof routed === 'object' && routed !== null ? (routed.model ?? '').trim() : ''
+        // 面板/YAML 显式选择优先；仅未指定 provider 或显式 provider 与会话 provider 相同时，
+        // 才可继承会话 model，避免把另一个 provider 的模型混入请求。
+        const provider = configured !== undefined && configured !== '' ? configured : routedProvider
+        const canInheritSessionModel = (configured === undefined || configured === '') || routedProvider === provider
+        let inheritedModel = ''
+        let validateInheritedModel = false
+        if (configuredModel === '' && canInheritSessionModel && protocol === base.protocol && routedModel !== '' && provider !== '') {
+          inheritedModel = routedModel
+          validateInheritedModel = protocol === 'systemone'
+        }
+        const model = configuredModel !== '' ? configuredModel : inheritedModel
+        return resolveJevConnection(ctx, provider, model, timeoutMs, endpoint, protocol, validateInheritedModel)
       })
     },
   }
